@@ -9,6 +9,7 @@ import {
     signAndDispatchIntent, isUnsignedDialogIntent, IntentChangedError, withIntentSigningLock, withIntentEntityLock, handOverEarlierOfEntity,
     materializeOrSettle, isRefusedNoteIntent, refusalSettled,
 } from '@/lib/data/intentRecovery';
+import { noteIntentWaiting } from '@/lib/data/intentRetry';
 import { signAndDispatchDurably } from '@/lib/data/storageIntent';
 import {
     materializeMessageIntent, ensureOwnDialogKeyPublished, ownSenderMsgKey, trustedRowBase, noteMessageBase,
@@ -1025,6 +1026,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
             const refusedUnsettled = isRefusedNoteIntent(payload, e) && !refusalSettled(e);
             if (!durableOutboxId && (!permanent || refusedUnsettled) && await intentAwaitsRecovery(intentId, payload.ownerHash)) {
                 console.warn('[dialogs] dispatchMessageIntent left for recovery:', e);
+                noteIntentWaiting(payload.ownerHash);
                 onStatus?.('awaiting_recovery', e);
                 return;
             }
