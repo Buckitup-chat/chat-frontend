@@ -383,7 +383,10 @@ export async function materializeSignEnqueueStorageIntent(
 		try {
 			readyRow = await materialize(payload, token, excludeFromDependencies);
 		} catch (e) {
-			if (e instanceof BaseUnavailableError) return { kind: 'base-unavailable', message: e.message };
+			if (e instanceof BaseUnavailableError) {
+				noteIntentWaiting(userHash);
+				return { kind: 'base-unavailable', message: e.message };
+			}
 			if (e instanceof VaultLockedError) return { kind: 'awaiting-unlock', message: e.message };
 			if (e instanceof NothingToWriteError) {
 				// Settled only once that reads back: otherwise the next recovery plans it again.
