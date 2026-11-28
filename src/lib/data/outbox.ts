@@ -76,6 +76,13 @@ export interface OutboxEntry {
 	 */
 	approvalHeld?: ApprovalHold;
 	/**
+	 * A derived identity's card waits for the device to have an owner: the
+	 * first card the server takes would own it (ingest.ts, requireOwnerOrCard).
+	 * Neither failed nor refused; its retry schedule asks the server again, and
+	 * it goes once there is one. The rows that depend on it wait with it.
+	 */
+	ownerHeld?: { heldAt: number };
+	/**
 	 * Files the row's (encrypted) content cites: its dependencies include
 	 * their manifests, also when they are worked out again later.
 	 */
@@ -94,6 +101,7 @@ export type SendEntry = (mutations: unknown[], entry?: OutboxEntry) => Promise<u
 export type ReconcileEntry = (mutations: unknown[], result?: unknown, entry?: OutboxEntry) => Promise<void>;
 
 export const AWAITING_APPROVAL_MESSAGE = 'it waits for approval by the device owner';
+export const AWAITING_OWNER_MESSAGE = 'it goes out once the server has an owner';
 
 export type DependencyBlockReason =
 	| 'storage_unavailable'
@@ -774,6 +782,7 @@ export async function markServerAccepted(id: string | null): Promise<boolean> {
 	delete entry.nextAttemptAt;
 	delete entry.discoveryBlocked;
 	delete entry.approvalHeld;
+	delete entry.ownerHeld;
 	await sealFor(entry.userHash).set(id, JSON.stringify(entry));
 	notifyOutcomeChange(entry.userHash);
 	return true;
@@ -840,6 +849,13 @@ export async function recordFailure(id: string | null, error: unknown): Promise<
 		if (network) entry.lastErrorNetwork = true;
 		else delete entry.lastErrorNetwork;
 		const wasHeld = !!entry.approvalHeld;
+		if (error instanceof IngestError && error.ownerAwaited) {
+			// The server has no owner now, whatever it answered before: this hold replaces an approval hold.
+			entry.ownerHeld ??= { heldAt: Date.now() };
+			delete entry.approvalHeld;
+		} else {
+			delete entry.ownerHeld;
+		}
 		if (error instanceof IngestError && error.permanent) {
 			entry.status = 'quarantined';
 			entry.quarantinedAt = Date.now();
@@ -953,6 +969,11 @@ function invalidEntryReason(value: unknown, key: string): string | null {
 		if (status !== 'pending') return `status ${status} cannot carry approvalHeld`;
 		if (e.nextAttemptAt !== undefined) return 'approvalHeld cannot carry nextAttemptAt';
 		if (e.discoveryBlocked !== undefined) return 'approvalHeld cannot carry discoveryBlocked';
+	}
+	if (e.ownerHeld !== undefined) {
+		if (!isPlainObject(e.ownerHeld) || !isTimestamp(e.ownerHeld.heldAt)) return 'ownerHeld is malformed';
+		if (status !== 'pending') return `status ${status} cannot carry ownerHeld`;
+		if (e.discoveryBlocked !== undefined || e.approvalHeld !== undefined) return 'ownerHeld cannot carry another hold';
 	}
 	if (e.fileIds !== undefined && !(Array.isArray(e.fileIds) && e.fileIds.every(isNonEmptyString))) return 'fileIds is not a list of ids';
 	if (e.sourceIntentId !== undefined && !isNonEmptyString(e.sourceIntentId)) return 'sourceIntentId is not an id';
@@ -1543,6 +1564,21 @@ export function awaitingApprovalIds(entries: OutboxEntry[]): Set<string> {
 	return waiting;
 }
 
+/** The active entries held for the device's owner, and every active entry that depends on one, however indirectly. */
+export function awaitingOwnerIds(entries: OutboxEntry[]): Set<string> {
+	const waiting = new Set(entries.filter((e) => isActive(e) && e.ownerHeld).map((e) => e.id));
+	for (let grew = waiting.size > 0; grew;) {
+		grew = false;
+		for (const e of entries) {
+			if (!waiting.has(e.id) && isActive(e) && (e.dependsOn ?? []).some((dep) => waiting.has(dep))) {
+				waiting.add(e.id);
+				grew = true;
+			}
+		}
+	}
+	return waiting;
+}
+
 export function onApprovalHeldChange(handler: (userHash: string) => void): () => void {
 	approvalHeldListeners.add(handler);
 	return () => { approvalHeldListeners.delete(handler); };
@@ -1738,7 +1774,7 @@ function blockedIssuesOf(scan: OutboxScan): BlockedDependentIssue[] {
 
 export const STATE_UNCONFIRMED_MESSAGE = 'its stored state cannot be read right now — it is not sent until it can be';
 
-export type HeldReason = DependencyBlockReason | 'awaiting_approval';
+export type HeldReason = DependencyBlockReason | 'awaiting_approval' | 'awaiting_owner';
 
 export type HeldState =
 	| { kind: 'held'; reason: HeldReason; message: string }
@@ -1753,6 +1789,7 @@ export async function heldStateOf(id: string, userHash: string): Promise<HeldSta
 	if (result.kind === 'foreign') return { kind: 'unconfirmed', cause: 'foreign' };
 	if (result.entry.userHash !== userHash) return { kind: 'unconfirmed', cause: 'other_account' };
 	if (result.entry.approvalHeld) return { kind: 'held', reason: 'awaiting_approval', message: AWAITING_APPROVAL_MESSAGE };
+	if (result.entry.ownerHeld) return { kind: 'held', reason: 'awaiting_owner', message: AWAITING_OWNER_MESSAGE };
 	const block = result.entry.discoveryBlocked;
 	return block ? { kind: 'held', reason: block.reason, message: block.message } : { kind: 'clear' };
 }
@@ -2325,8 +2362,11 @@ export async function submitEntryToSender(
 	if (!sender) notifyOtherTabs(userHash);
 	const awaitingApproval = !attempting && (!!stored.entry.approvalHeld
 		|| awaitingApprovalIds(await entriesOf(userHash).catch(() => [])).has(outboxId));
+	const awaitingOwner = !attempting && !awaitingApproval
+		&& (!!stored.entry.ownerHeld || awaitingOwnerIds(await entriesOf(userHash).catch(() => [])).has(outboxId));
 	const held = awaitingApproval
 		? { reason: 'awaiting_approval' as const, message: AWAITING_APPROVAL_MESSAGE }
+		: awaitingOwner ? { reason: 'awaiting_owner' as const, message: AWAITING_OWNER_MESSAGE }
 		: block ? { reason: block.reason, message: block.message } : null;
 	if (attempting && observed.settled === null && !opts.targeted) {
 		let expected = expectedAttempts.get(userHash);

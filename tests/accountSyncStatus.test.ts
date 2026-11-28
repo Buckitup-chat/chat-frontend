@@ -204,6 +204,11 @@ describe('global sync status priority', () => {
 		expect(accountSyncState(true, { intents: 1, unfinished: 3, quarantined: 1 })).toBe('needs_attention');
 		expect(accountSyncState(true, { intents: 0, unfinished: 0, quarantined: 1 })).toBe('needs_attention');
 		expect(accountSyncState(true, { intents: 0, unfinished: 1, quarantined: 0 })).toBe('syncing');
+		// every unfinished write waits for the server's owner: not syncing, and nothing to attend to
+		expect(accountSyncState(true, { intents: 0, unfinished: 2, quarantined: 0, awaitingOwner: 2 })).toBe('awaiting_owner');
+		expect(accountSyncState(true, { intents: 0, unfinished: 2, quarantined: 0, awaitingOwner: 1 })).toBe('syncing');
+		expect(accountSyncState(true, { intents: 1, unfinished: 2, quarantined: 0, awaitingOwner: 2 })).toBe('syncing');
+		expect(accountSyncState(true, { intents: 0, unfinished: 2, quarantined: 1, awaitingOwner: 2 })).toBe('needs_attention');
 		expect(accountSyncState(true, { intents: 1, unfinished: 0, quarantined: 0 })).toBe('syncing');
 		expect(accountSyncState(true, { intents: 0, unfinished: 0, quarantined: 0 })).toBe('synced');
 	});

@@ -1,21 +1,24 @@
 import { ref, computed, watch, onScopeDispose, type ComputedRef } from 'vue';
-import { accountOutboxSnapshot, onOutboxChange } from '@/lib/data/outbox';
+import { accountOutboxSnapshot, awaitingOwnerIds, onOutboxChange } from '@/lib/data/outbox';
 import { intentsOf, onIntentChange } from '@/lib/data/intents';
 import { hasBlockedShapes, onBlockedChange } from '@/lib/data/accessGate';
 
-export type AccountSyncState = 'offline' | 'syncing' | 'needs_attention' | 'synced';
+export type AccountSyncState = 'offline' | 'syncing' | 'awaiting_owner' | 'needs_attention' | 'synced';
 
 export interface AccountQueueCounts {
 	intents: number;
 	unfinished: number;
 	quarantined: number;
 	discoveryBlocked?: number;
+	/** Unfinished writes that wait for the server to have an owner (outbox ownerHeld). */
+	awaitingOwner?: number;
 }
 
 export const accountSyncState = (online: boolean, counts: AccountQueueCounts | null): AccountSyncState => {
 	if (!online) return 'offline';
 	if (!counts) return 'syncing';
 	if (counts.quarantined > 0 || (counts.discoveryBlocked ?? 0) > 0) return 'needs_attention';
+	if (counts.intents === 0 && counts.unfinished > 0 && counts.unfinished === counts.awaitingOwner) return 'awaiting_owner';
 	return counts.intents > 0 || counts.unfinished > 0 ? 'syncing' : 'synced';
 };
 
@@ -38,9 +41,12 @@ export function useAccountSyncStatus(
 		try {
 			const intents = (await intentsOf(hash)).entries.length;
 			const { pending, quarantined, corrupt, blocked } = await accountOutboxSnapshot(hash);
+			const unfinished = pending.filter((e) => !e.reconciledAt);
+			const awaitingOwner = awaitingOwnerIds(pending);
 			next = {
 				intents,
-				unfinished: pending.filter((e) => !e.reconciledAt).length,
+				unfinished: unfinished.length,
+				awaitingOwner: unfinished.filter((e) => awaitingOwner.has(e.id)).length,
 				quarantined: quarantined.length + corrupt.length,
 				discoveryBlocked: blocked.filter((issue) => issue.discovery).length,
 			};

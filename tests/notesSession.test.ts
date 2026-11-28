@@ -54,6 +54,11 @@ const session = async () => {
 };
 
 const proofsBy = (author: string) => server.proofs.filter((p) => p.author === author).map((p) => ({ author: p.author, valid: proofIsValid(p) }));
+/** The reason a delivery is held for, or what it is when it is no delivery. */
+const held = async (publishing: ReturnType<Awaited<ReturnType<typeof session>>['publish']>) => {
+	const handle = await publishing;
+	return typeof handle === 'string' ? handle : handle.held?.reason ?? handle.phase;
+};
 const accepted = async (handle: Awaited<ReturnType<Awaited<ReturnType<typeof session>>['publish']>>) => {
 	if (typeof handle === 'string') throw new Error(`expected a delivery, got ${handle}`);
 	expect((await handle.acceptance).kind).toBe('accepted');
@@ -140,15 +145,22 @@ describe('the notes identity in the session', () => {
 });
 
 describe('a derived card', () => {
-	it('waits, unsent, while the device has no owner: the first card taken there would own it', async () => {
+	it('is held, unsent, while the device has no owner, and goes by itself once it has one: the first card taken there would own it', async () => {
 		await register(A);
 		const { em, publish } = await session();
 		deviceAdmin = null;
-		await expect(publish(NOTES)).rejects.toThrow(/no owner/);
+		expect(await held(publish(NOTES))).toBe('awaiting_owner');
 		expect(server.table('user_cards').has(em.notesUserHash)).toBe(false);
 		expect(proofsBy(em.notesUserHash)).toEqual([]);
-		expect(await A.app.outbox.pendingEntries(A.hash)).toHaveLength(1);
-	});
+		const [entry] = await A.app.outbox.pendingEntries(A.hash);
+		expect(entry.ownerHeld).toBeDefined();
+		expect(await A.app.outbox.heldStateOf(entry.id, A.hash)).toMatchObject({ kind: 'held', reason: 'awaiting_owner' });
+
+		deviceAdmin = OWNER;
+		await vi.waitFor(() => expect(server.table('user_cards').has(em.notesUserHash)).toBe(true), { timeout: 15_000, interval: 100 });
+		expect(proofsBy(em.notesUserHash)).toEqual([{ author: em.notesUserHash, valid: true }]);
+		await vi.waitFor(async () => expect(await A.app.outbox.pendingEntries(A.hash)).toEqual([]));
+	}, 30_000);
 
 	it('asks the server for its owner each time: a node reset while the tab is open leaves the server with none', async () => {
 		await register(A);
@@ -157,7 +169,7 @@ describe('a derived card', () => {
 
 		deviceAdmin = null;
 		server.table('user_cards').clear();
-		await expect(publish(NOTES)).rejects.toThrow(/no owner/);
+		expect(await held(publish(NOTES))).toBe('awaiting_owner');
 		expect(server.table('user_cards').has(em.notesUserHash)).toBe(false);
 		expect(proofsBy(em.notesUserHash)).toEqual([]);
 	});
@@ -171,8 +183,8 @@ describe('a derived card', () => {
 
 		deviceAdmin = null;
 		server.table('user_cards').clear();
-		// a card queued while it was there goes out now
-		await expect(publish(NOTES, async () => null)).rejects.toThrow(/no owner/);
+		// the card this tab verified is not 'present': one is queued, and held for the owner
+		expect(await held(publish(NOTES))).toBe('awaiting_owner');
 		expect(server.table('user_cards').has(em.notesUserHash)).toBe(false);
 		expect(proofsBy(em.notesUserHash)).toEqual([]);
 	});

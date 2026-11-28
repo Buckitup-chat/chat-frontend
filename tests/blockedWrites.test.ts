@@ -412,3 +412,30 @@ describe('an accepted write does not wait on a stream stopped for approval', () 
 		expect(outcome).toEqual({ visible: true });
 	});
 });
+
+describe('a write held for the device\'s owner', () => {
+	it('replaces an approval hold, stays a valid pending record, and holds every write that depends on it', async () => {
+		const { outbox, ingest } = tabs[0];
+		const first = (await outbox.enqueue(receipt('first'), USER))!;
+		const second = (await outbox.enqueue(receipt('second'), USER, { dependsOn: [first] }))!;
+		const third = (await outbox.enqueue(receipt('third'), USER, { dependsOn: [second] }))!;
+		await outbox.recordFailure(first, new ingest.IngestError('refused', { approvalBlocked: true }));
+		expect(entryOf('first').approvalHeld).toBeDefined();
+
+		// a node reset: the server has no owner now
+		await outbox.recordFailure(first, new ingest.IngestError('no owner', { ownerAwaited: true }));
+		const held = entryOf('first');
+		expect(held.approvalHeld).toBeUndefined();
+		expect(held.ownerHeld).toBeDefined();
+		expect(held.nextAttemptAt).toBeGreaterThan(Date.now());
+		const pending = await outbox.pendingEntries(USER);
+		expect(pending.map((e) => e.id).sort()).toEqual([first, second, third].sort());
+		expect([...outbox.awaitingOwnerIds(pending)].sort()).toEqual([first, second, third].sort());
+		expect(await outbox.heldStateOf(first, USER)).toMatchObject({ kind: 'held', reason: 'awaiting_owner' });
+
+		// any other answer ends the hold
+		await outbox.recordFailure(first, new ingest.IngestError('unavailable', { status: 503 }));
+		expect(entryOf('first').ownerHeld).toBeUndefined();
+		expect(outbox.awaitingOwnerIds(await outbox.pendingEntries(USER)).size).toBe(0);
+	});
+});
