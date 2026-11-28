@@ -849,12 +849,11 @@ export async function recordFailure(id: string | null, error: unknown): Promise<
 		if (network) entry.lastErrorNetwork = true;
 		else delete entry.lastErrorNetwork;
 		const wasHeld = !!entry.approvalHeld;
-		if (error instanceof IngestError && error.ownerAwaited) {
-			// The server has no owner now, whatever it answered before: this hold replaces an approval hold.
+		// Only an answer ends the owner hold: a failure that got none, or came
+		// after the owner check, says nothing about the owner, and acceptance
+		// clears it (markServerAccepted). An entry under another hold keeps that one.
+		if (error instanceof IngestError && error.ownerAwaited && !entry.approvalHeld && !entry.discoveryBlocked) {
 			entry.ownerHeld ??= { heldAt: Date.now() };
-			delete entry.approvalHeld;
-		} else {
-			delete entry.ownerHeld;
 		}
 		if (error instanceof IngestError && error.permanent) {
 			entry.status = 'quarantined';
@@ -862,17 +861,20 @@ export async function recordFailure(id: string | null, error: unknown): Promise<
 			delete entry.nextAttemptAt;
 			delete entry.discoveryBlocked;
 			delete entry.approvalHeld;
+			delete entry.ownerHeld;
 			console.warn(`[outbox] quarantined ${entry.relation} entry ${id}: ${entry.lastError}`);
 		} else if (error instanceof IngestError && error.approvalBlocked) {
 			entry.approvalHeld ??= { shape: shapeOfTable(entry.relation), heldAt: Date.now() };
 			delete entry.nextAttemptAt;
+			delete entry.ownerHeld;
 		} else if (entry.approvalHeld) {
 			delete entry.nextAttemptAt;
 		} else if (entry.status !== 'quarantined') {
 			// RETRYABLE_FAILURE carries the time of its next attempt (ADR §5),
 			// persisted so a reload resumes the schedule instead of resetting
 			// it. Exponential per entry, jittered so parallel clients spread.
-			const backoff = Math.min(RETRY_BASE_MS * 2 ** (entry.attempts - 1), network ? RETRY_NETWORK_MAX_MS : RETRY_MAX_MS);
+			// An owner hold asks as often as a network failure: the owner can appear any moment.
+			const backoff = Math.min(RETRY_BASE_MS * 2 ** (entry.attempts - 1), network || entry.ownerHeld ? RETRY_NETWORK_MAX_MS : RETRY_MAX_MS);
 			entry.nextAttemptAt = Date.now() + backoff + Math.floor(Math.random() * 1000);
 		}
 		await sealFor(entry.userHash).set(id, JSON.stringify(entry));
@@ -2351,7 +2353,7 @@ export async function submitEntryToSender(
 		|| (sender && (await readyEntries(userHash)).some((e) => e.id === outboxId))
 		|| underWay();
 	if (!sender) notifyOtherTabs(userHash);
-	const entries = attempting || stored.entry.approvalHeld ? [] : await entriesOf(userHash).catch(() => []);
+	const entries = attempting || stored.entry.approvalHeld || stored.entry.ownerHeld ? [] : await entriesOf(userHash).catch(() => []);
 	const awaitingApproval = !attempting && (!!stored.entry.approvalHeld || awaitingApprovalIds(entries).has(outboxId));
 	const awaitingOwner = !attempting && !awaitingApproval && (!!stored.entry.ownerHeld || awaitingOwnerIds(entries).has(outboxId));
 	const held = awaitingApproval
