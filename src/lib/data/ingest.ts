@@ -328,11 +328,9 @@ export async function sendMutationsAndAwaitShape(
 		case 'accepted':
 			return { outboxId, phase: 'accepted', result: attempt.result as SendResult, acceptance: awaitEntryOutcome(outboxId, owner) };
 		case 'failed':
-			if (attempt.error instanceof IngestError && attempt.error.approvalBlocked) {
-				return { ...queued(), held: { reason: 'awaiting_approval', message: AWAITING_APPROVAL_MESSAGE } };
-			}
-			if (attempt.error instanceof IngestError && attempt.error.ownerAwaited) {
-				return { ...queued(), held: { reason: 'awaiting_owner', message: AWAITING_OWNER_MESSAGE } };
+			if (attempt.error instanceof IngestError) {
+				if (attempt.error.approvalBlocked) return { ...queued(), held: { reason: 'awaiting_approval', message: AWAITING_APPROVAL_MESSAGE } };
+				if (attempt.error.ownerAwaited) return { ...queued(), held: { reason: 'awaiting_owner', message: AWAITING_OWNER_MESSAGE } };
 			}
 			throw attempt.error;
 		case 'fenced':

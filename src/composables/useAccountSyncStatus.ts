@@ -41,12 +41,11 @@ export function useAccountSyncStatus(
 		try {
 			const intents = (await intentsOf(hash)).entries.length;
 			const { pending, quarantined, corrupt, blocked } = await accountOutboxSnapshot(hash);
-			const unfinished = pending.filter((e) => !e.reconciledAt);
-			const awaitingOwner = awaitingOwnerIds(pending);
 			next = {
 				intents,
-				unfinished: unfinished.length,
-				awaitingOwner: unfinished.filter((e) => awaitingOwner.has(e.id)).length,
+				unfinished: pending.filter((e) => !e.reconciledAt).length,
+				// active entries only, all of them unfinished
+				awaitingOwner: awaitingOwnerIds(pending).size,
 				quarantined: quarantined.length + corrupt.length,
 				discoveryBlocked: blocked.filter((issue) => issue.discovery).length,
 			};

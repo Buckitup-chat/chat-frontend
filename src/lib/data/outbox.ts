@@ -1566,17 +1566,8 @@ export function awaitingApprovalIds(entries: OutboxEntry[]): Set<string> {
 
 /** The active entries held for the device's owner, and every active entry that depends on one, however indirectly. */
 export function awaitingOwnerIds(entries: OutboxEntry[]): Set<string> {
-	const waiting = new Set(entries.filter((e) => isActive(e) && e.ownerHeld).map((e) => e.id));
-	for (let grew = waiting.size > 0; grew;) {
-		grew = false;
-		for (const e of entries) {
-			if (!waiting.has(e.id) && isActive(e) && (e.dependsOn ?? []).some((dep) => waiting.has(dep))) {
-				waiting.add(e.id);
-				grew = true;
-			}
-		}
-	}
-	return waiting;
+	const active = entries.filter(isActive);
+	return transitiveDependencyClosure(active, active.filter((e) => e.ownerHeld).map((e) => e.id));
 }
 
 export function onApprovalHeldChange(handler: (userHash: string) => void): () => void {
@@ -2360,10 +2351,9 @@ export async function submitEntryToSender(
 		|| (sender && (await readyEntries(userHash)).some((e) => e.id === outboxId))
 		|| underWay();
 	if (!sender) notifyOtherTabs(userHash);
-	const awaitingApproval = !attempting && (!!stored.entry.approvalHeld
-		|| awaitingApprovalIds(await entriesOf(userHash).catch(() => [])).has(outboxId));
-	const awaitingOwner = !attempting && !awaitingApproval
-		&& (!!stored.entry.ownerHeld || awaitingOwnerIds(await entriesOf(userHash).catch(() => [])).has(outboxId));
+	const entries = attempting || stored.entry.approvalHeld ? [] : await entriesOf(userHash).catch(() => []);
+	const awaitingApproval = !attempting && (!!stored.entry.approvalHeld || awaitingApprovalIds(entries).has(outboxId));
+	const awaitingOwner = !attempting && !awaitingApproval && (!!stored.entry.ownerHeld || awaitingOwnerIds(entries).has(outboxId));
 	const held = awaitingApproval
 		? { reason: 'awaiting_approval' as const, message: AWAITING_APPROVAL_MESSAGE }
 		: awaitingOwner ? { reason: 'awaiting_owner' as const, message: AWAITING_OWNER_MESSAGE }
