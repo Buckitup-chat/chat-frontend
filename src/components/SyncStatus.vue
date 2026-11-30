@@ -13,6 +13,7 @@ const props = defineProps<{ state: AccountSyncState }>()
 const LABELS: Record<AccountSyncState, string> = {
   offline: 'Offline',
   syncing: 'Syncing',
+  awaiting_owner: 'Waits for the server\'s owner',
   needs_attention: 'Needs attention',
   synced: 'Synced',
 }

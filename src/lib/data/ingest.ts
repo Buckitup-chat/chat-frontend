@@ -19,7 +19,7 @@ import { readDeviceIdentity } from './deviceOwner';
 import { readShapeOnce } from './shapeRead';
 import {
 	enqueue, stopDrainLoop as stopOutboxLoop, awaitEntryOutcome, dependencyBlockFor, wakeAccountSender, releaseNetworkBackoffs,
-	approvalHeldShapes, approvalProbeCandidate, sendApprovalProbe, onApprovalHeldChange, AWAITING_APPROVAL_MESSAGE,
+	approvalHeldShapes, approvalProbeCandidate, sendApprovalProbe, onApprovalHeldChange, AWAITING_APPROVAL_MESSAGE, AWAITING_OWNER_MESSAGE,
 	awaitDeliveryVerdict, submitEntryToSender, SessionFencedError,
 	type HeldReason, type DeliveryVerdict, type DiscoveryOutcome, type EntryOutcome, type OutboxEntry,
 } from './outbox';
@@ -43,6 +43,8 @@ export class IngestError extends Error {
 	network: boolean;
 	approvalBlocked: boolean;
 	blockedIndexes: number[];
+	/** true when the write waits for the device to have an owner (requireOwnerOrCard) */
+	ownerAwaited: boolean;
 
 	constructor(
 		message: string,
@@ -55,6 +57,7 @@ export class IngestError extends Error {
 			network?: boolean;
 			approvalBlocked?: boolean;
 			blockedIndexes?: number[];
+			ownerAwaited?: boolean;
 		} = {}
 	) {
 		super(message);
@@ -67,6 +70,7 @@ export class IngestError extends Error {
 		this.network = opts.network ?? false;
 		this.approvalBlocked = opts.approvalBlocked ?? false;
 		this.blockedIndexes = opts.blockedIndexes ?? [];
+		this.ownerAwaited = opts.ownerAwaited ?? false;
 	}
 }
 
@@ -324,8 +328,9 @@ export async function sendMutationsAndAwaitShape(
 		case 'accepted':
 			return { outboxId, phase: 'accepted', result: attempt.result as SendResult, acceptance: awaitEntryOutcome(outboxId, owner) };
 		case 'failed':
-			if (attempt.error instanceof IngestError && attempt.error.approvalBlocked) {
-				return { ...queued(), held: { reason: 'awaiting_approval', message: AWAITING_APPROVAL_MESSAGE } };
+			if (attempt.error instanceof IngestError) {
+				if (attempt.error.approvalBlocked) return { ...queued(), held: { reason: 'awaiting_approval', message: AWAITING_APPROVAL_MESSAGE } };
+				if (attempt.error.ownerAwaited) return { ...queued(), held: { reason: 'awaiting_owner', message: AWAITING_OWNER_MESSAGE } };
 			}
 			throw attempt.error;
 		case 'fenced':
@@ -380,6 +385,8 @@ const replaySend = (account: string, signingKey: SigningKeySource) => async (mut
 // so that no identity derived from an account ends up owning a server. A card
 // the server already holds goes at once: the insert only meets it, which makes
 // no one the owner, and derivedRowAppliedOnServer settles that.
+// Waiting for an owner is a hold, not a failure (the entry's ownerHeld): the
+// retry schedule asks again, and the card goes once the device has one.
 // Both are asked of the server before each attempt, never remembered and never
 // taken from a card cache: a node reset leaves the server with neither, while
 // the tab and its caches stay as they were.
@@ -390,7 +397,7 @@ async function requireOwnerOrCard(cardHash: string): Promise<void> {
 		throw new IngestError(`the device's owner could not be read: a derived card waits for it (${device.error})`, { permanent: false, network: device.kind === 'no-answer' });
 	}
 	if (device.identity.adminHash || await serverHoldsCard(cardHash)) return;
-	throw new IngestError('the device has no owner yet: a derived card waits for one', { permanent: false });
+	throw new IngestError('the device has no owner yet: a derived card waits for one', { permanent: false, ownerAwaited: true });
 }
 
 /**
@@ -399,7 +406,7 @@ async function requireOwnerOrCard(cardHash: string): Promise<void> {
  * about the connection, and throws as one; a refused read tells nothing, and
  * counts as no.
  */
-async function serverHoldsCard(userHash: string): Promise<boolean> {
+export async function serverHoldsCard(userHash: string): Promise<boolean> {
 	try {
 		const rows = await readShapeOnce<{ user_hash?: unknown }>('user_cards', `user_hash='${userHash}'`);
 		return rows.some((r) => r.user_hash === userHash);

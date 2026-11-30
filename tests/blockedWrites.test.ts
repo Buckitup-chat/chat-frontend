@@ -412,3 +412,41 @@ describe('an accepted write does not wait on a stream stopped for approval', () 
 		expect(outcome).toEqual({ visible: true });
 	});
 });
+
+describe('a write held for the device\'s owner', () => {
+	it('stays a valid pending record that holds every write depending on it, and only an answer ends it', async () => {
+		const { outbox, ingest } = tabs[0];
+		const first = (await outbox.enqueue(receipt('first'), USER))!;
+		const second = (await outbox.enqueue(receipt('second'), USER, { dependsOn: [first] }))!;
+		const third = (await outbox.enqueue(receipt('third'), USER, { dependsOn: [second] }))!;
+		await outbox.recordFailure(first, new ingest.IngestError('no owner', { ownerAwaited: true }));
+		const held = entryOf('first');
+		expect(held.ownerHeld).toBeDefined();
+		// asked again sooner than an ordinary failure would be
+		expect(held.nextAttemptAt).toBeGreaterThan(Date.now());
+		const pending = await outbox.pendingEntries(USER);
+		expect(pending.map((e) => e.id).sort()).toEqual([first, second, third].sort());
+		expect([...outbox.awaitingOwnerIds(pending)].sort()).toEqual([first, second, third].sort());
+		expect(await outbox.heldStateOf(first, USER)).toMatchObject({ kind: 'held', reason: 'awaiting_owner' });
+
+		// no answer says nothing about the owner
+		await outbox.recordFailure(first, new ingest.IngestError('Failed to fetch', { network: true }));
+		expect(entryOf('first').ownerHeld).toEqual(held.ownerHeld);
+
+		// a refusal for approval is an answer, and its hold replaces this one
+		await outbox.recordFailure(first, new ingest.IngestError('refused', { approvalBlocked: true }));
+		expect(entryOf('first').ownerHeld).toBeUndefined();
+		expect(entryOf('first').approvalHeld).toBeDefined();
+		expect(outbox.awaitingOwnerIds(await outbox.pendingEntries(USER)).size).toBe(0);
+	});
+
+	it('is not added to an entry held for approval: the approval pause of its shape stays', async () => {
+		const { outbox, ingest } = tabs[0];
+		const first = (await outbox.enqueue(receipt('first'), USER))!;
+		await outbox.recordFailure(first, new ingest.IngestError('refused', { approvalBlocked: true }));
+		await outbox.recordFailure(first, new ingest.IngestError('no owner', { ownerAwaited: true }));
+		expect(entryOf('first').approvalHeld).toBeDefined();
+		expect(entryOf('first').ownerHeld).toBeUndefined();
+		expect((await outbox.pendingEntries(USER)).map((e) => e.id)).toEqual([first]);
+	});
+});
