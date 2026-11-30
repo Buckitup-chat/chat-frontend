@@ -5,7 +5,7 @@
 // patches like storageIntent, a sent message is readable in its dialog.
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { setActivePinia, createPinia } from 'pinia';
-import { reactive } from 'vue';
+import { reactive, computed } from 'vue';
 import { mergeJsonPatch, stripPatchDirectives } from '@/lib/data/storageIntent';
 import { legacyToSharedGallery } from '@/lib/avatars/sharedGalleryPublish';
 import { StorageNotOnServerError } from '@/lib/data/userStorage';
@@ -553,6 +553,28 @@ describe('photos as the screens draw them', () => {
 			dialogs.fetchResult = async () => new Uint8Array([1]);
 			await expect(store.loadPhoto(photo, PEER)).resolves.toMatch(/^blob:/);
 			expect(dialogs.fetches).toHaveLength(2);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('a drawn photo whose fetch failed is asked for again after its retry-after, with nothing else redrawing', async () => {
+		vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+		try {
+			const store = useAvatarsStore();
+			const photo = { ...photoOf, fileId: 'f_' + '6'.repeat(32) };
+			dialogs.fetchResult = async () => { throw new Error('chunk 0 unavailable'); };
+			const drawn = computed(() => store.photoUrl(photo, PEER));
+			expect(drawn.value).toBe('');
+			await vi.advanceTimersByTimeAsync(0);
+			expect(drawn.value).toBe('');
+			expect(dialogs.fetches).toHaveLength(1);
+			dialogs.fetchResult = async () => new Uint8Array([1]);
+			await vi.advanceTimersByTimeAsync(PHOTO_RETRY_AFTER_MS + 1);
+			expect(drawn.value).toBe('');
+			await vi.advanceTimersByTimeAsync(0);
+			expect(dialogs.fetches).toHaveLength(2);
+			expect(drawn.value).toMatch(/^blob:/);
 		} finally {
 			vi.useRealTimers();
 		}

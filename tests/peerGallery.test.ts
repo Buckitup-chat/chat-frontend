@@ -11,7 +11,7 @@ vi.mock('@/lib/data/readSession', () => ({
 	},
 }));
 
-const { readPeerGallery, fetchGalleryRow, forgetPeerGalleryReads, _setPeerGallerySignPkeyResolverForTests } = await import('@/lib/avatars/peerGallery');
+const { readPeerGallery, fetchGalleryRow, followGalleryRow, forgetPeerGalleryReads, _setPeerGallerySignPkeyResolverForTests } = await import('@/lib/avatars/peerGallery');
 const { sealSharedGallery } = await import('@/lib/avatars/sharedGallery');
 const { randomBytes } = await import('@noble/hashes/utils');
 const { _setActiveSessionForTests } = await import('@/lib/data/outbox');
@@ -25,6 +25,7 @@ const READER = 'u_' + 'a'.repeat(128);
 const OTHER_READER = 'u_' + 'b'.repeat(128);
 const UUID = '0b7e3a52-9c1d-4f6e-8a2b-3c4d5e6f7a8b';
 const NEW_UUID = '1c8f4b63-ad2e-4071-9b3c-4d5e6f7a8b9c';
+const FOLLOWED_UUID = '2d9a5c74-be3f-4182-8c4d-5e6f7a8b9cad';
 const KEY = randomBytes(32);
 const grant = { ownerHash: OWNER.userHash, galleryUuid: UUID, galleryKeyB64: toBase64Unpadded(KEY) };
 const id = (c: string) => c.repeat(32);
@@ -39,14 +40,31 @@ const electricBody = (rows: Row[]) => JSON.stringify([
 	{ headers: { control: 'up-to-date' } },
 ]);
 
-const fakeFetch = async (input: string | URL): Promise<Response> => {
+let liveTail: Array<(rows: Row[]) => void>;
+
+const electricHeaders = {
+	'content-type': 'application/json',
+	'electric-handle': 'h-1',
+	'electric-offset': '0_0',
+	'electric-schema': '{}',
+	'electric-up-to-date': '',
+	'electric-cursor': '1',
+};
+
+const fakeFetch = async (input: string | URL, init?: RequestInit): Promise<Response> => {
 	const url = new URL(String(input), 'http://host'); // the client may request a path on its own origin
 	const where = url.searchParams.get('where') ?? '';
+	if (url.searchParams.get('live') === 'true') {
+		return new Promise((resolve, reject) => {
+			init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+			liveTail.push((rows) => resolve(new Response(electricBody(rows), { status: 200, headers: electricHeaders })));
+		});
+	}
 	requests.push(where);
 	if (respond) return respond();
 	const wanted = Object.fromEntries([...where.matchAll(/(\w+)='([^']*)'/g)].map((m) => [m[1], m[2]]));
 	const rows = table.filter((r) => Object.entries(wanted).every(([k, v]) => r[k] === v));
-	return new Response(electricBody(rows), { status: 200 });
+	return new Response(electricBody(rows), { status: 200, headers: electricHeaders });
 };
 
 const galleryRow = async (ts: number, record = galleryRecord([id('a'), 1, 100]), { uuid = UUID, key = KEY } = {}) =>
@@ -61,6 +79,7 @@ const deferred = () => {
 beforeEach(() => {
 	table = [];
 	requests = [];
+	liveTail = [];
 	respond = null;
 	denyReadSession.value = false;
 	vi.stubGlobal('fetch', fakeFetch);
@@ -106,6 +125,25 @@ describe('no row, a blocked read and a failed read stay apart', () => {
 		expect(await readPeerGallery(READER, grant)).toEqual({ state: 'unavailable', reason: 'read_failed' });
 		respond = () => Promise.reject(new TypeError('network down'));
 		expect(await readPeerGallery(READER, grant)).toEqual({ state: 'unavailable', reason: 'read_failed' });
+	});
+});
+
+describe('a followed row', () => {
+	it('signals when the row arrives, and is read from the live shape without asking the server again', async () => {
+		const followed = { ...grant, galleryUuid: FOLLOWED_UUID };
+		const changes = vi.fn();
+		const stop = followGalleryRow(followed, changes);
+		await vi.waitFor(() => expect(liveTail).toHaveLength(1));
+		expect(await readPeerGallery(READER, followed)).toEqual({ state: 'missing' });
+		expect(changes).not.toHaveBeenCalled();
+		const asked = requests.length;
+		liveTail.shift()!([await galleryRow(10, undefined, { uuid: FOLLOWED_UUID })]);
+		await vi.waitFor(() => expect(changes).toHaveBeenCalled());
+		const state = await readPeerGallery(READER, followed, { fresh: true });
+		expect(state).toMatchObject({ state: 'gallery' });
+		expect(state.state === 'gallery' && state.entries.map((e) => e.avatarId)).toEqual([id('a')]);
+		expect(requests).toHaveLength(asked);
+		stop();
 	});
 });
 

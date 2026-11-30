@@ -202,6 +202,43 @@ export function resetUserStorageCollection() {
 	userStorageOwner = null;
 }
 
+const peerGalleryRows = new Map<string, ReturnType<typeof buildPeerGalleryRow>>();
+
+const buildPeerGalleryRow = (ownerHash: string, where: string) => {
+	const link = createShapeLink();
+	const coll = createCollection(
+		electricCollectionOptions<UserStorageRow>({
+			id: `us-gallery-${ownerHash.slice(0, 24)}`,
+			shapeOptions: {
+				url: electricUrl('/shapes'),
+				params: { table: 'user_storage', where },
+				...shapeDefaults,
+				headers: { Authorization: () => bearerFor('user_storage') },
+				...gatedStream(link, 'user_storage'),
+			},
+			getKey: (r) => `${r.user_hash}|${r.uuid}`,
+			gcTime: DIALOG_GC_MS,
+		}),
+	);
+	registerShapeLink(coll, link);
+	return coll;
+};
+
+export function getPeerGalleryRowCollection(ownerHash: string, where: string) {
+	const key = `${assertUserHash(ownerHash)}|${where}`;
+	let coll = peerGalleryRows.get(key);
+	if (!coll) {
+		coll = buildPeerGalleryRow(ownerHash, where);
+		peerGalleryRows.set(key, coll);
+	}
+	return coll;
+}
+
+export function readyPeerGalleryRowCollection(ownerHash: string, where: string) {
+	const coll = peerGalleryRows.get(`${ownerHash}|${where}`);
+	return coll?.isReady() ? coll : null;
+}
+
 // ---------- dialogs others opened with an account ----------
 
 // The dialog_keys rows naming an account as peer: who opened a dialog with it

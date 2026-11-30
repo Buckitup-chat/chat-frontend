@@ -760,6 +760,13 @@ export const useDialogsStore = defineStore('dialogs', () => {
     let ownSendHook = null;
     const onOwnSend = (hook) => { ownSendHook = hook; };
 
+    const followPeerMessages = (peerHash, onChange) => {
+        const dialogHash = getDialogHash(peerHash);
+        if (!dialogHash || peerHash === $userPQ.currentUserHash) return () => { };
+        const sub = getDialogCollections(dialogHash).messages.subscribeChanges((changes) => { if (changes.length) onChange(); });
+        return () => sub.unsubscribe();
+    };
+
     const intentAwaitsRecovery = async (intentId, ownerHash) => {
         const entry = await getIntent(intentId).catch(() => null);
         return !!entry && entry.userHash === ownerHash && entry.intent?.resolved !== true;
@@ -2188,6 +2195,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
         sendMessage,
         captureMessageIntent,
         onOwnSend,
+        followPeerMessages,
         ownDialogCarriesGrant,
         dispatchMessageIntent,
         editMessage,
