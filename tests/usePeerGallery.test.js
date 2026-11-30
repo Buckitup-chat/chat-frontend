@@ -12,7 +12,9 @@ const UUID = '0b7e3a52-9c1d-4f6e-8a2b-3c4d5e6f7a8b';
 const KEY = 'K'.repeat(42) + 'w';
 const NEWER_KEY = 'N'.repeat(42) + 'w';
 let user;
+let loaded;
 const checks = [];
+const follows = [];
 
 vi.mock('@/store/userPQ.store', () => ({ userPQStore: () => user }));
 vi.mock('@/lib/avatars/peerGallery', () => ({
@@ -20,14 +22,20 @@ vi.mock('@/lib/avatars/peerGallery', () => ({
 }));
 vi.mock('@/store/avatars.store', () => ({
 	useAvatarsStore: () => ({
-		photoUrl: (photo) => `url:${photo.fileId}`,
+		photoUrl: (photo) => (loaded.has(photo.fileId) ? `url:${photo.fileId}` : ''),
 		peerAvatarSrc: (peer, { fallback } = {}) => (fallback ? `cached:${fallback.id}` : ''),
+		peerAvatarPhoto: (peer, { fallback } = {}) => (fallback?.photo ? { avatarId: fallback.id, photo: fallback.photo } : null),
 		ownGallery: user.ownGallery,
 		checkPeerGallery: (peer, opts) => new Promise((resolve) => { checks.push({ peer, ...opts, resolve }); }),
+		followPeer: (peer, grant, onChange) => {
+			const f = { peer, grant, onChange, stopped: false };
+			follows.push(f);
+			return () => { f.stopped = true; };
+		},
 	}),
 }));
 
-const { usePeerGallery, INITIAL_CHECK_DELAY_MS } = await import('@/composables/usePeerGallery');
+const { usePeerGallery, INITIAL_CHECK_DELAY_MS, FOLLOW_DEBOUNCE_MS } = await import('@/composables/usePeerGallery');
 
 const id = (c) => c.repeat(32);
 const photo = (n) => ({ kind: 'image', widthAspect: 1, heightAspect: 1, thumbHashB64: '', name: `p${n}.jpg`, size: 1, mimeType: 'image/jpeg', createdAt: 0, fileId: `f_${n}`, encSecretB64: 'k' });
@@ -56,6 +64,8 @@ const tabReturns = () => { setVisibility('visible'); document.dispatchEvent(new 
 beforeEach(() => {
 	setActivePinia(createPinia());
 	checks.length = 0;
+	follows.length = 0;
+	loaded = reactive(new Set(['f_1', 'f_2', 'f_9']));
 	setVisibility('visible');
 	user = reactive({
 		currentUserHash: ME,
@@ -181,6 +191,144 @@ describe('usePeerGallery: the picture', () => {
 		expect(t.g.avatarUrl.value).toBe('');
 		expect(t.g.peerGallery.value).toEqual([]);
 		t.stop();
+	});
+});
+
+describe('usePeerGallery: the picture at full size', () => {
+	it('draws the kept photo at full size before the row answers, and the list thumbnail while it loads', async () => {
+		user.contactsMap[PEER].avatar = { id: id('z'), photo: photo(7) };
+		const t = setup([grantMsg(1)]);
+		await flush();
+		expect(t.g.avatarUrl.value).toBe(`cached:${id('z')}`);
+		loaded.add('f_7');
+		await flush();
+		expect(t.g.avatarUrl.value).toBe('url:f_7');
+		t.stop();
+	});
+
+	it('a new current photo shows its thumbnail until its full size arrives', async () => {
+		user.contactsMap[PEER].avatar = { id: id('z') };
+		const t = setup([grantMsg(1)]);
+		await opened();
+		answer(checks[0], gallery(entry('c', 3), entry('a', 1)));
+		await flush();
+		expect(t.g.avatarUrl.value).toBe(`cached:${id('z')}`);
+		loaded.add('f_3');
+		await flush();
+		expect(t.g.avatarUrl.value).toBe('url:f_3');
+		t.stop();
+	});
+});
+
+describe('usePeerGallery: live updates without a reload', () => {
+	const setupContact = () => {
+		const peerHash = ref(PEER);
+		const scope = effectScope();
+		const g = scope.run(() => usePeerGallery({ peerHash }));
+		return { peerHash, g, stop: () => scope.stop() };
+	};
+	const changed = async (follow) => { follow.onChange(); await new Promise((r) => setTimeout(r, FOLLOW_DEBOUNCE_MS + 10)); await flush(); };
+
+	it('without the dialog\'s messages, a grant arriving in the dialog is read and its gallery shown', async () => {
+		const t = setupContact();
+		await opened();
+		expect(follows.map((f) => [f.peer, f.grant])).toEqual([[PEER, null]]);
+		checks[0].resolve(null);
+		await flush();
+		expect(t.g.avatarUrl.value).toBe('');
+		await changed(follows[0]);
+		expect(checks[1]).toMatchObject({ peer: PEER, force: true, fresh: true });
+		answer(checks[1], gallery(entry('a', 1)));
+		await flush();
+		expect(t.g.avatarUrl.value).toBe('url:f_1');
+		expect(follows[0].stopped).toBe(true);
+		expect(follows[1]).toMatchObject({ peer: PEER, grant: grantOf(), stopped: false });
+		t.stop();
+		expect(follows[1].stopped).toBe(true);
+	});
+
+	it('a change to the followed gallery row reads it again and shows the new current photo', async () => {
+		const t = setup([grantMsg(1)]);
+		await opened();
+		expect(follows).toEqual([]);
+		answer(checks[0], gallery(entry('a', 1)));
+		await flush();
+		expect(follows.map((f) => f.grant)).toEqual([grantOf()]);
+		await changed(follows[0]);
+		answer(checks[1], gallery(entry('b', 2), entry('a', 1)));
+		await flush();
+		expect(t.g.avatarUrl.value).toBe('url:f_2');
+		t.stop();
+	});
+
+	it('changes in a burst read once', async () => {
+		const t = setup([grantMsg(1)]);
+		await opened();
+		answer(checks[0], gallery(entry('a', 1)));
+		await flush();
+		follows[0].onChange();
+		follows[0].onChange();
+		await changed(follows[0]);
+		expect(checks).toHaveLength(2);
+		t.stop();
+	});
+
+	it('another peer stops following the first one\'s row', async () => {
+		const t = setup([grantMsg(1)]);
+		await opened();
+		answer(checks[0], gallery(entry('a', 1)));
+		await flush();
+		t.peerHash.value = OTHER_PEER;
+		await flush();
+		expect(follows[0].stopped).toBe(true);
+		expect(follows.slice(1)).toEqual([]);
+		t.stop();
+	});
+});
+
+describe('usePeerGallery: a read that came too early or failed', () => {
+	const runAt = async (ms) => { await vi.advanceTimersByTimeAsync(ms); };
+
+	for (const [what, state] of [['premature', { state: 'missing' }], ['failed', { state: 'unavailable', reason: 'read_failed' }]]) {
+		it(`a ${what} read follows the row and reads it again when it arrives, with no timer`, async () => {
+			vi.useFakeTimers();
+			try {
+				const t = setup([grantMsg(1)]);
+				await runAt(INITIAL_CHECK_DELAY_MS);
+				answer(checks[0], state);
+				await runAt(0);
+				expect(follows.map((f) => f.grant)).toEqual([grantOf()]);
+				await runAt(10 * 60_000);
+				expect(checks).toHaveLength(1);
+				follows[0].onChange();
+				await runAt(FOLLOW_DEBOUNCE_MS);
+				expect(checks[1]).toMatchObject({ force: true, fresh: true });
+				answer(checks[1], gallery(entry('a', 1)));
+				await runAt(0);
+				expect(t.g.avatarUrl.value).toBe('url:f_1');
+				t.stop();
+				expect(follows[0].stopped).toBe(true);
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+	}
+
+	it('a row change after the chat closed or turned to another peer reads nothing', async () => {
+		vi.useFakeTimers();
+		try {
+			const t = setup([grantMsg(1)]);
+			await runAt(INITIAL_CHECK_DELAY_MS);
+			answer(checks[0], { state: 'missing' });
+			await runAt(0);
+			follows[0].onChange();
+			t.peerHash.value = OTHER_PEER;
+			await runAt(10 * 60_000);
+			expect(checks.map((c) => c.peer)).toEqual([PEER, OTHER_PEER]);
+			t.stop();
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });
 

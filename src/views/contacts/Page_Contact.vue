@@ -11,7 +11,8 @@
 		</template>
 		<template #content>
 			<div class="_full_width_block">
-				<Account_Info :account-in="contact" :avatar-editable="false" :avatar-url="contactAvatar" @update="updateContact" />
+				<Account_Info :account-in="contact" :avatar-editable="false" :avatar-url="avatarUrl" @update="updateContact"
+					@avatar-click="openGallery({ senderHash: contact.user_hash })" />
 
 				<div class="text-danger text-center fw-bold mt-2" v-if="contact.hidden">Contact is hidden in your list of contacts</div>
 
@@ -48,6 +49,8 @@
 
 				<ContactStorageAccess v-if="isContact" :user-hash="contact.user_hash" />
 			</div>
+			<GalleryViewer v-if="viewer.index.value !== null && viewer.frames.value.length" :frames="viewer.frames.value"
+				:index="viewer.index.value" count-join="of" @update:index="viewer.show" @close="viewer.close" />
 		</template>
 	</FullContentBlock>
 </template>
@@ -83,11 +86,10 @@ import { onMounted, inject, computed } from 'vue';
 import Account_Info from '@/components/Account_Info.vue';
 import FullContentBlock from '@/components/FullContentBlock.vue';
 import ContactStorageAccess from '@/components/ContactStorageAccess.vue';
-import { useAvatarsStore } from '@/store/avatars.store';
-import { usePeerGalleryRefresh } from '@/composables/usePeerGallery';
+import GalleryViewer from '@/components/GalleryViewer.vue';
+import { usePeerGallery } from '@/composables/usePeerGallery';
 
 const $userPQ = userPQStore();
-const $avatars = useAvatarsStore();
 const $swal = inject('$swal');
 const $route = inject('$route');
 const $router = inject('$router');
@@ -112,8 +114,7 @@ const contact = computed(() => {
 	return c;
 });
 
-usePeerGalleryRefresh(computed(() => contact.value?.user_hash ?? null));
-const contactAvatar = computed(() => $avatars.peerAvatarSrc(contact.value?.user_hash, { fallback: contact.value?.avatar }));
+const { avatarUrl, viewer, openGallery } = usePeerGallery({ peerHash: computed(() => contact.value?.user_hash ?? null) });
 
 const isContact = computed(() => {
 	return !!$userPQ.contacts.find((e) => e.user_hash === $route.params.address);

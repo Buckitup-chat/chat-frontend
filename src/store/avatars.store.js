@@ -18,7 +18,7 @@ import {
 } from '@/lib/avatars/gallery';
 import { createGrantDelivery, grantPartOf, isGrantPart } from '@/lib/avatars/galleryGrants';
 import { legacyToSharedGallery } from '@/lib/avatars/sharedGalleryPublish';
-import { readPeerGallery, isDisplayable } from '@/lib/avatars/peerGallery';
+import { readPeerGallery, isDisplayable, followGalleryRow } from '@/lib/avatars/peerGallery';
 import { StorageNotOnServerError } from '@/lib/data/userStorage';
 import { photoFromWire } from '@buckitup/pq-client/content';
 import { fromBase64 } from '@buckitup/pq-client/signature';
@@ -77,7 +77,9 @@ export const useAvatarsStore = defineStore('avatars', () => {
 				return putCachedMedia(key, bytes, imageMime(photo.mimeType));
 			}, (e) => {
 				// A refused file gets the same answer every time.
-				failedUntil.set(key, isRefusedFile(e) ? Infinity : Date.now() + PHOTO_RETRY_AFTER_MS);
+				const refused = isRefusedFile(e);
+				failedUntil.set(key, refused ? Infinity : Date.now() + PHOTO_RETRY_AFTER_MS);
+				if (!refused) setTimeout(() => { photoTick.value++; }, PHOTO_RETRY_AFTER_MS + 1);
 				console.warn('[avatars] photo not loaded:', e?.message ?? e);
 				throw e;
 			})
@@ -131,7 +133,10 @@ export const useAvatarsStore = defineStore('avatars', () => {
 		if (!thumbsAsked.has(asked)) {
 			thumbsAsked.add(asked);
 			loadThumb(owner, key, userHash, cached, fetch).catch(() => {
-				setTimeout(() => thumbsAsked.delete(asked), PHOTO_RETRY_AFTER_MS);
+				setTimeout(() => {
+					thumbsAsked.delete(asked);
+					thumbs.value = { ...thumbs.value };
+				}, PHOTO_RETRY_AFTER_MS);
 			});
 		}
 		return thumbDataUrl(cached.photo);
@@ -146,9 +151,7 @@ export const useAvatarsStore = defineStore('avatars', () => {
 	const peerAvatars = ref({});
 	const peerAvatarsRestored = new Set();
 
-	const peerAvatarSrc = (peerHash, { fallback = null, ...options } = {}) => {
-		const owner = $userPQ.currentUserHash;
-		if (!owner || !peerHash) return '';
+	const keptPeerAvatar = (owner, peerHash, fallback) => {
 		const key = `${owner}|${peerHash}`;
 		if (!(key in peerAvatars.value) && !peerAvatarsRestored.has(`${signIn}|${key}`)) {
 			peerAvatarsRestored.add(`${signIn}|${key}`);
@@ -158,7 +161,19 @@ export const useAvatarsStore = defineStore('avatars', () => {
 				peerAvatars.value = { ...peerAvatars.value, [key]: stored };
 			}).catch((e) => console.warn('[avatars] kept peer photo not read:', e?.message ?? e));
 		}
-		return contactAvatarSrc(key in peerAvatars.value ? peerAvatars.value[key] : fallback, peerHash, options);
+		return key in peerAvatars.value ? peerAvatars.value[key] : fallback;
+	};
+
+	const peerAvatarSrc = (peerHash, { fallback = null, ...options } = {}) => {
+		const owner = $userPQ.currentUserHash;
+		if (!owner || !peerHash) return '';
+		return contactAvatarSrc(keptPeerAvatar(owner, peerHash, fallback), peerHash, options);
+	};
+
+	const peerAvatarPhoto = (peerHash, { fallback = null } = {}) => {
+		const owner = $userPQ.currentUserHash;
+		if (!owner || !peerHash) return null;
+		return cachedPhotoOf(keptPeerAvatar(owner, peerHash, fallback));
 	};
 
 	const followContactAvatar = async (peerHash, current) => {
@@ -199,6 +214,12 @@ export const useAvatarsStore = defineStore('avatars', () => {
 				.catch((e) => console.warn('[avatars] contact avatar cache not updated:', e?.message ?? e));
 		}
 		return { grant: current, state };
+	};
+
+	const followPeer = (peerHash, grant, onChange) => {
+		const owner = $userPQ.currentUserHash;
+		if (!owner || !peerHash || peerHash === owner) return () => {};
+		return grant ? followGalleryRow(grant, onChange) : $dialogs.followPeerMessages(peerHash, onChange);
 	};
 
 	// ---------- the owner's gallery ----------
@@ -570,8 +591,10 @@ export const useAvatarsStore = defineStore('avatars', () => {
 		loadPhoto,
 		contactAvatarSrc,
 		peerAvatarSrc,
+		peerAvatarPhoto,
 		forgetContactThumb,
 		checkPeerGallery,
+		followPeer,
 		shareGallery,
 	};
 });

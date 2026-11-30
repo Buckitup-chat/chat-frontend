@@ -8,12 +8,13 @@ import { useGalleryViewer } from '@/composables/useGalleryViewer';
 const grantKey = (grant) => (grant ? `${grant.galleryUuid}|${grant.galleryKeyB64}` : '');
 
 export const INITIAL_CHECK_DELAY_MS = 150;
+export const FOLLOW_DEBOUNCE_MS = 300;
 
-export function usePeerGalleryRefresh(peerHash, dialogGrant = computed(() => null)) {
+export function usePeerGalleryRefresh(peerHash, dialogGrant = computed(() => null), { followDialog = false } = {}) {
 	const $userPQ = userPQStore();
 	const $avatars = useAvatarsStore();
 	const shown = ref(null);
-	let readGrant = '';
+	const readGrant = ref(null);
 	let started = 0;
 	let applied = 0;
 	let initialTimer = null;
@@ -25,7 +26,7 @@ export function usePeerGalleryRefresh(peerHash, dialogGrant = computed(() => nul
 			if (!result || result.state.state === 'superseded') return result?.state ?? null;
 			if (peerHash.value !== peer || id < applied) return result.state;
 			applied = id;
-			readGrant = grantKey(result.grant);
+			if (grantKey(readGrant.value) !== grantKey(result.grant)) readGrant.value = result.grant;
 			if (isDisplayable(result.state)) shown.value = result.state;
 			return result.state;
 		} catch (e) {
@@ -46,7 +47,7 @@ export function usePeerGalleryRefresh(peerHash, dialogGrant = computed(() => nul
 
 	watch([() => $userPQ.currentUserHash, peerHash], ([reader, peer], _before, onCleanup) => {
 		shown.value = null;
-		readGrant = '';
+		readGrant.value = null;
 		if (!reader || !peer) return;
 		initialTimer = setTimeout(() => {
 			initialTimer = null;
@@ -63,8 +64,24 @@ export function usePeerGalleryRefresh(peerHash, dialogGrant = computed(() => nul
 		});
 	}, { immediate: true });
 
+	watch([() => $userPQ.currentUserHash, peerHash, () => grantKey(readGrant.value)], ([reader, peer], _before, onCleanup) => {
+		if (!reader || !peer || (!readGrant.value && !followDialog)) return;
+		let followTimer = null;
+		const stop = $avatars.followPeer(peer, readGrant.value, () => {
+			clearTimeout(followTimer);
+			followTimer = setTimeout(() => {
+				followTimer = null;
+				if (!initialTimer) void check(peer, { force: true, fresh: true });
+			}, FOLLOW_DEBOUNCE_MS);
+		});
+		onCleanup(() => {
+			clearTimeout(followTimer);
+			stop();
+		});
+	}, { immediate: true });
+
 	watch(() => grantKey(dialogGrant.value), (key) => {
-		if (key && key !== readGrant && peerHash.value && !initialTimer) void check(peerHash.value, { force: true });
+		if (key && key !== grantKey(readGrant.value) && peerHash.value && !initialTimer) void check(peerHash.value, { force: true });
 	});
 
 	return { shown, checkNow };
@@ -74,22 +91,27 @@ export function usePeerGalleryRefresh(peerHash, dialogGrant = computed(() => nul
  * A dialog's profile photos as its reader sees them: the peer's gallery from
  * their shared gallery row, the peer's current photo, and the gallery viewer.
  *
- * `messages`: the page's decrypted messages.
+ * `messages`: the page's decrypted messages; without them the dialog is
+ * followed for the grant.
  */
-export function usePeerGallery({ peerHash, messages }) {
+export function usePeerGallery({ peerHash, messages = null }) {
 	const $userPQ = userPQStore();
 	const $avatars = useAvatarsStore();
 
-	const dialogGrant = computed(() => (peerHash.value ? grantFromMessages(messages.value, peerHash.value) : null));
-	const { shown, checkNow } = usePeerGalleryRefresh(peerHash, dialogGrant);
+	const dialogGrant = computed(() => (peerHash.value && messages ? grantFromMessages(messages.value, peerHash.value) : null));
+	const { shown, checkNow } = usePeerGalleryRefresh(peerHash, dialogGrant, { followDialog: !messages });
 	const peerGallery = computed(() => (shown.value?.state === 'gallery' ? shown.value.entries : []));
 
-	/** The peer's current photo from their gallery, or until it is read the one cached next to the contact. */
+	/**
+	 * The peer's current photo at full size: from their gallery, or until it is
+	 * read the one kept on this device; its list thumbnail while it loads.
+	 */
 	const avatarUrl = computed(() => {
-		const current = peerGallery.value[0];
-		if (current) return $avatars.photoUrl(current.photo, peerHash.value);
-		if (shown.value) return '';
-		return $avatars.peerAvatarSrc(peerHash.value, { fallback: $userPQ.contactsMap?.[peerHash.value]?.avatar });
+		const peer = peerHash.value;
+		const fallback = $userPQ.contactsMap?.[peer]?.avatar;
+		const current = shown.value ? peerGallery.value[0] : $avatars.peerAvatarPhoto(peer, { fallback });
+		if (!current) return shown.value ? '' : $avatars.peerAvatarSrc(peer, { fallback });
+		return $avatars.photoUrl(current.photo, peer) || $avatars.peerAvatarSrc(peer, { fallback });
 	});
 
 	// The viewer: the gallery of whoever's picture or photo line was tapped.

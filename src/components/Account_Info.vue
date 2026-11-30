@@ -8,7 +8,8 @@
 					<div class="_img_wrap">
 						<Avatar :name="account.user_hash || 'User'" variant="bauhaus" v-if="!avatarSrc" />
 
-						<img loading="lazy" :src="avatarSrc" v-if="avatarSrc" />
+						<img loading="lazy" :src="avatarSrc" v-if="avatarSrc" :class="{ _pointer: !avatarEditable }"
+							@click="!avatarEditable && emit('avatar-click')" />
 					</div>
 
 					<template v-if="avatarEditable">
@@ -85,7 +86,7 @@ const $user = userPQStore();
 const maxNameLength = MAX_NAME_LENGTH;
 const maxNotesLength = MAX_NOTES_LENGTH;
 
-const emit = defineEmits(['update', 'avatar-draft']);
+const emit = defineEmits(['update', 'avatar-draft', 'avatar-click']);
 const account = ref();
 const avatarDataUrl = ref(null);
 const avatarSrc = computed(() =>

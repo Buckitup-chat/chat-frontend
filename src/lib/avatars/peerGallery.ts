@@ -5,6 +5,7 @@ import { currentSessionToken, sameSessionToken, type SessionToken } from '@/lib/
 import type { SignPkeyResolver } from '@/lib/data/rowVerification';
 import { pinActiveSession, SessionFencedError } from '@/lib/data/sessionGuard';
 import { readShapeOnce } from '@/lib/data/shapeRead';
+import { getPeerGalleryRowCollection, readyPeerGalleryRowCollection } from '@/lib/data/collections';
 import type { UserStorageRow } from '@buckitup/pq-client/types';
 import { shapeOfTable } from '@/lib/data/writeContracts';
 import {
@@ -38,14 +39,26 @@ const assertGalleryAddress = ({ ownerHash, galleryUuid }: GalleryAddress): void 
 	if (!isGalleryUuid(galleryUuid)) throw new TypeError('not a gallery uuid');
 };
 
-export const fetchGalleryRow = async ({ ownerHash, galleryUuid }: GalleryAddress): Promise<GalleryRowRead> => {
+const galleryRowWhere = ({ ownerHash, galleryUuid }: GalleryAddress): string => {
 	assertGalleryAddress({ ownerHash, galleryUuid });
+	return `user_hash='${ownerHash}' AND uuid='${galleryUuid}'`;
+};
+
+export const fetchGalleryRow = async (address: GalleryAddress): Promise<GalleryRowRead> => {
+	const where = galleryRowWhere(address);
+	const live = readyPeerGalleryRowCollection(address.ownerHash, where);
+	if (live) return { kind: 'rows', rows: live.toArray };
 	try {
-		const rows = await readShapeOnce<UserStorageRow>('user_storage', `user_hash='${ownerHash}' AND uuid='${galleryUuid}'`);
+		const rows = await readShapeOnce<UserStorageRow>('user_storage', where);
 		return { kind: 'rows', rows };
 	} catch {
 		return isShapeBlocked(shapeOfTable('user_storage')) ? { kind: 'blocked' } : { kind: 'failed' };
 	}
+};
+
+export const followGalleryRow = (address: GalleryAddress, onChange: () => void): (() => void) => {
+	const sub = getPeerGalleryRowCollection(address.ownerHash, galleryRowWhere(address)).subscribeChanges((changes) => { if (changes.length) onChange(); });
+	return () => sub.unsubscribe();
 };
 
 interface Entry {
