@@ -16,6 +16,7 @@ import {
 import { VaultLockedError } from '@/lib/data/keyCustody';
 import { holdSessionIdentities, isDerivedSigner, releaseSessionIdentities } from '@/lib/data/sessionIdentities';
 import { accountNotes } from '@buckitup/pq-client/notes';
+import { noteDialogContext, recoveredNoteDialogContext } from '@buckitup/pq-client/noteDialog';
 import { signedUserCard, wipeIdentity } from '@buckitup/pq-client/derivedIdentity';
 import { generateIdentityKeys, cardKeyFields } from '@buckitup/pq-client/identity';
 import { writeIdentityKeys } from '@buckitup/pq-client/vault';
@@ -32,7 +33,7 @@ import { getLiveServerState, entityKeyFor } from '@/lib/data/userStorageBase';
 import { getAccepted } from '@/lib/data/acceptedSnapshot';
 import { verifyReplicatedRow } from '@/lib/data/rowVerification';
 import { getVerifiedSignPkey } from '@/lib/data/cardRegistry';
-import { SessionFencedError } from '@/lib/data/sessionGuard';
+import { SessionFencedError, pinActiveSession, assertSessionUnchanged } from '@/lib/data/sessionGuard';
 import { wireBool } from '@buckitup/pq-client/schema';
 import { obtainGalleryMapping, initialGalleryMapping } from '@/lib/avatars/galleryMapping';
 import { setStorageJsonCodec } from '@/lib/data/storageIntent';
@@ -762,6 +763,50 @@ export class EncryptionManagerPQ extends EventTarget {
   /** The peer of note `noteId`: the other side of the note's dialog. */
   notePeerHash(noteId) {
     return this.#openNotes().peerHash(noteId);
+  }
+
+  // The open account's notes as the SDK's note dialog contexts read them,
+  // pinned to this session (sessionGuard.ts): every use opens them again, so
+  // a context holds no key of its own. After logout or an account switch it
+  // throws SessionFencedError, even once the same account signs in again: it
+  // never reads wiped keys, another account's, or a later session's.
+  // The session wipes its notes (#dropNotes); a context never does.
+  #sessionNotes(step) {
+    const account = this.#currentUserHash;
+    this.#openNotes(account);
+    const session = pinActiveSession(account, step);
+    const open = () => {
+      assertSessionUnchanged(session, step);
+      return this.#openNotes(account);
+    };
+    return Object.freeze({
+      get identity() { return open().identity; },
+      peerHash: (noteId) => open().peerHash(noteId),
+      peer: (noteId) => open().peer(noteId),
+      peerSignSkey: (noteId) => open().peerSignSkey(noteId),
+      wipe: () => {},
+    });
+  }
+
+  /**
+   * The dialog of note `noteId` for the open account (SDK noteDialog): the
+   * same on every device of the account. VaultLockedError while no account is
+   * open; usable only within the session it was made in, SessionFencedError
+   * after it: a later session makes its own.
+   * @returns {import('@buckitup/pq-client/noteDialog').NoteDialogContext}
+   */
+  noteDialog(noteId) {
+    return noteDialogContext(this.#sessionNotes('noteDialog'), noteId);
+  }
+
+  /**
+   * The dialog with a note peer known only by its hash, from a `dialog_keys`
+   * row of the notes identity: reading and deletion only, no note id. Bound
+   * to the session as noteDialog is.
+   * @returns {import('@buckitup/pq-client/noteDialog').NoteDialogContext}
+   */
+  recoveredNoteDialog(peerHash) {
+    return recoveredNoteDialogContext(this.#sessionNotes('recoveredNoteDialog'), peerHash);
   }
 
   /** The card of a derived identity of the open account (sessionIdentities.ts): its signer, its user_hash, and the row signed for a timestamp. */
