@@ -50,6 +50,7 @@ import {
     decryptContent,
 } from '@buckitup/pq-client/dialogs';
 import { EncryptionManagerPQ } from '@/libs/EncryptionManagerPQ';
+import { contactDialogIdentity, noteDialogIdentity } from '@/lib/data/dialogIdentity';
 import { decodeHexOrBase64 } from '@/libs/enigma';
 
 const safeBase64Decode = (str, fieldName) => {
@@ -85,12 +86,39 @@ export const useDialogsStore = defineStore('dialogs', () => {
     // (message_id, sign_hash). An edit produces a new sign_hash → new entry.
     const decryptedRefsCache = new Map();
 
+    // --- session fencing of reads ---
+    // A key, and content decrypted with one, belongs to the session it was
+    // read in (the outbox session token, sessionGuard.ts). An async read pins
+    // the token when it starts and gives nothing out, nor caches anything, if
+    // the session changed meanwhile. The caches of keys and decrypted content
+    // belong to one session and are emptied the moment another reads them,
+    // without waiting for the account watcher below. Signed out, the token is
+    // null: reads then share that one null session.
+    const sameReadSession = (a, b) => (a === null && b === null) || sameSessionToken(a, b);
+    const readSessionEnded = (pinned) => !sameReadSession(pinned, currentSessionToken());
+    let cachesSession = null;
+    /** The key cache of `session`, emptied with every session-scoped cache when it is not the one they hold. */
+    const sessionCaches = (session) => {
+        if (!sameReadSession(cachesSession, session)) {
+            senderMsgKeys.value = {};
+            for (const key of Object.keys(peerKeyRowSigns)) delete peerKeyRowSigns[key];
+            decryptedRefsCache.clear();
+            firstRevisions.clear();
+            noteIdentities.clear();
+            for (const key of Object.keys(pendingKeys)) delete pendingKeys[key];
+            cachesSession = session;
+        }
+        return senderMsgKeys.value;
+    };
+
     // Returns null for "unknown" (key not here yet / undecryptable blob) —
     // never cached, so the refs are retried once the key arrives. Caching a
     // failure as {} used to be permanent: the cache key is the immutable
     // revision, while messages DO recover on key arrival, so the two states
     // diverged forever and every later send shipped inflated tails.
     const decryptRefsOf = async (row, colls = null) => {
+        const session = currentSessionToken();
+        sessionCaches(session);
         const cacheKey = `${row.message_id}|${row.sign_hash}`;
         if (decryptedRefsCache.has(cacheKey)) return decryptedRefsCache.get(cacheKey);
 
@@ -105,6 +133,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
 
         try {
             const json = await decryptContent(key, row.refs_map_b64);
+            if (readSessionEnded(session)) return null;
             const refs = json ? JSON.parse(json) : {};
             decryptedRefsCache.set(cacheKey, refs);
             return refs;
@@ -126,10 +155,14 @@ export const useDialogsStore = defineStore('dialogs', () => {
     // The gate distinguishes "no key yet" (normal right after joining) from
     // "key present but the blob will not decrypt" (only reachable through a
     // sender bug, since the signature covers the ciphertext).
+    // A read whose session ended meanwhile is no verdict on the blob: it is
+    // `no_key`, asked again, never the `error` that refuses the row for good.
     const decryptRefsVerdict = async (row, colls = null) => {
+        const session = currentSessionToken();
         const key = await getSenderMsgKey(row.dialog_hash, row.sender_hash, colls);
         if (!key) return 'no_key';
         const refs = await decryptRefsOf(row, colls);
+        if (readSessionEnded(session)) return 'no_key';
         return refs === null ? 'error' : refs;
     };
 
@@ -564,9 +597,38 @@ export const useDialogsStore = defineStore('dialogs', () => {
         cleanup?.catch((e) => console.warn('[dialogs] could not discard quarantined entry for', id, e));
     };
 
-    const getDialogHash = (peerHash) => {
+    // The note dialogs of this session, by dialog hash (dialogIdentity.ts). A
+    // dialog not here is a contact dialog of the signed-in account, as every
+    // dialog was before notes. One of the session-scoped caches (sessionCaches),
+    // so a note's identity never outlives the session its context was made in.
+    const noteIdentities = new Map();
+
+    /**
+     * Who "me" is in a dialog: `peerHash` names a contact dialog, `{ noteId }`
+     * a note of the signed-in account. Null while signed out. A note's identity
+     * is remembered for the session: rows of its dialog decrypt and count as
+     * own under the notes identity from then on.
+     */
+    const getDialogIdentity = (target) => {
+        const owner = $userPQ.currentUserHash;
+        if (!owner) return null;
+        if (typeof target === 'string') return contactDialogIdentity(owner, target);
+        const identity = noteDialogIdentity(owner, EncryptionManagerPQ.getInstance().noteDialog(target.noteId));
+        sessionCaches(currentSessionToken());
+        noteIdentities.set(identity.dialogHash, identity);
+        return identity;
+    };
+
+    /** The author of this side's rows in `dialogHash`: the notes identity in a note known to this session, the account otherwise. */
+    const selfHashOf = (dialogHash) => {
+        sessionCaches(currentSessionToken());
+        return noteIdentities.get(dialogHash)?.selfHash ?? $userPQ.currentUserHash;
+    };
+
+    const getDialogHash = (target) => {
         if (!$userPQ.currentUserHash) return null;
-        return computeDialogHash($userPQ.currentUserHash, peerHash);
+        if (typeof target !== 'string') return getDialogIdentity(target).dialogHash;
+        return computeDialogHash($userPQ.currentUserHash, target);
     };
 
     // In-flight guard for dialog-key creation. Keyed by the PK of the row
@@ -609,11 +671,13 @@ export const useDialogsStore = defineStore('dialogs', () => {
     const initDialogKeysUnguarded = async (peerHash, dialogHash, myHash) => {
         const cacheKey = `${dialogHash}_${myHash}`;
 
-        if (senderMsgKeys.value[cacheKey]) return dialogHash;
+        if (sessionCaches(currentSessionToken())[cacheKey]) return dialogHash;
 
         const token = pinActiveSession(myHash, 'initDialogKeys:start');
         await ensureOwnDialogKeyPublished(peerHash, dialogHash, myHash, token);
-        senderMsgKeys.value[cacheKey] = await ownSenderMsgKey(peerHash);
+        const key = await ownSenderMsgKey(peerHash);
+        assertSessionUnchanged(token, 'initDialogKeys:beforeCache');
+        sessionCaches(token)[cacheKey] = key;
         return dialogHash;
     };
 
@@ -634,14 +698,30 @@ export const useDialogsStore = defineStore('dialogs', () => {
         }
     };
 
+    // A key read in one session is kept and given out only while that session
+    // is current: a read still running when it ends returns null and caches
+    // nothing, and a later session never joins it (pendingKeys by session).
     const getSenderMsgKey = async (dialogHash, authorHash, colls = null) => {
+        const session = currentSessionToken();
+        const cache = sessionCaches(session);
         const cacheKey = `${dialogHash}_${authorHash}`;
-        if (senderMsgKeys.value[cacheKey] && peerKeyRowChanged(dialogHash, authorHash, colls, cacheKey)) {
-            delete senderMsgKeys.value[cacheKey];
+        if (cache[cacheKey] && peerKeyRowChanged(dialogHash, authorHash, colls, cacheKey)) {
+            delete cache[cacheKey];
             delete peerKeyRowSigns[cacheKey];
         }
-        if (senderMsgKeys.value[cacheKey]) return senderMsgKeys.value[cacheKey];
-        if (pendingKeys[cacheKey]) return pendingKeys[cacheKey];
+        if (cache[cacheKey]) return cache[cacheKey];
+        const pending = pendingKeys[cacheKey];
+        if (pending && sameReadSession(pending.session, session)) return pending.promise;
+
+        // Read once, at the start: the account and the note this read is for.
+        const me = $userPQ.currentUserHash;
+        const note = noteIdentities.get(dialogHash);
+        const keep = (key, keyRowSign = null) => {
+            if (readSessionEnded(session)) return null;
+            sessionCaches(session)[cacheKey] = key;
+            if (keyRowSign) peerKeyRowSigns[cacheKey] = keyRowSign;
+            return key;
+        };
 
         const promise = (async () => {
             const dialogColls = colls ?? getDialogCollections(dialogHash);
@@ -665,20 +745,25 @@ export const useDialogsStore = defineStore('dialogs', () => {
             if ((await verifyReplicatedRow('dialog_keys', keyRow, getVerifiedSignPkey)).status !== 'verified') return null;
             if (keyRow.deleted_flag) return null;
 
+            // A note's rows are all the notes identity's, under the key its
+            // session's context derives; the note peer writes nothing.
+            if (note) {
+                if (authorHash !== note.selfHash || keyRow.peer_hash !== note.peerHash) return null;
+                return keep(await note.ownSenderMsgKey());
+            }
+
             // Is it our own key?
-            if (authorHash === $userPQ.currentUserHash) {
+            if (authorHash === me) {
                 const em = EncryptionManagerPQ.getInstance();
                 const keys = await em.exportVaultKeys();
                 const signSkey = safeBase64Decode(keys.sign_skey, 'sign_skey');
                 const kemSkey = safeBase64Decode(keys.crypt_skey, 'crypt_skey');
 
-                const senderMsgKey = deriveSenderMsgKey(signSkey, kemSkey, keyRow.peer_hash);
-                senderMsgKeys.value[cacheKey] = senderMsgKey;
-                return senderMsgKey;
+                return keep(deriveSenderMsgKey(signSkey, kemSkey, keyRow.peer_hash));
             }
 
             // It's a peer's key, we need to decap and unwrap — only one wrapped for us
-            if (keyRow.peer_hash !== $userPQ.currentUserHash) return null;
+            if (keyRow.peer_hash !== me) return null;
             const em = EncryptionManagerPQ.getInstance();
             const keys = await em.exportVaultKeys();
             const cryptSkey = safeBase64Decode(keys.crypt_skey, 'crypt_skey');
@@ -689,14 +774,14 @@ export const useDialogsStore = defineStore('dialogs', () => {
                 keyRow.peer_wrapped_msg_key_b64
             );
 
-            senderMsgKeys.value[cacheKey] = unwrapped;
-            peerKeyRowSigns[cacheKey] = keyRow.sign_b64;
-            return unwrapped;
+            return keep(unwrapped, keyRow.sign_b64);
         })();
 
-        pendingKeys[cacheKey] = promise;
-        promise.finally(() => { delete pendingKeys[cacheKey]; });
-        return promise;
+        const entry = { session, promise };
+        pendingKeys[cacheKey] = entry;
+        promise.finally(() => { if (pendingKeys[cacheKey] === entry) delete pendingKeys[cacheKey]; }).catch(() => {});
+        const key = await promise;
+        return readSessionEnded(session) ? null : key;
     };
 
      const captureMessageIntent = async (peerHash, content, messageId = null, ownerTimestamp = null, kind = 'message') => {
@@ -1161,7 +1246,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
             const memoKey = `${me}|${dialogHash}`;
             let ownKey;
             if (requireOwnKey) {
-                ownKey = senderMsgKeys.value[`${dialogHash}_${me}`]
+                ownKey = sessionCaches(currentSessionToken())[`${dialogHash}_${me}`]
                     ? true
                     : (await liveWithinBudget(colls.keys)) ? !!colls.keys.get(`${dialogHash}|${me}`) : null;
                 if (ownKey !== true) return { ownKey, carries: null, confirmed: false };
@@ -1212,12 +1297,17 @@ export const useDialogsStore = defineStore('dialogs', () => {
      * Decrypt a message row
      */
     const decryptMessageRow = async (row, colls = null) => {
+        // Content decrypted for a session that has ended is not given out:
+        // the row reads as waiting for its key, as it would in the next one.
+        const session = currentSessionToken();
+        const waiting = () => ({ ...row, decrypted: false, awaitingKey: true, text: "Waiting for keys..." });
         try {
             const key = await getSenderMsgKey(row.dialog_hash, row.sender_hash, colls);
             // Not a verdict: the key may still arrive.
-            if (!key) return { ...row, decrypted: false, awaitingKey: true, text: "Waiting for keys..." };
+            if (!key) return waiting();
 
             const jsonStr = await decryptContent(key, row.content_b64);
+            if (readSessionEnded(session)) return waiting();
             // Deletion tombstones carry empty content by design (07: an empty
             // content_b64 is only valid alongside deleted_flag) — not a format error.
             // A file is its sender's: its manifest and chunks must be signed by
@@ -1231,9 +1321,10 @@ export const useDialogsStore = defineStore('dialogs', () => {
                 decrypted: true,
                 parts,
                 text: contentToText(parts),
-                isMine: row.sender_hash === $userPQ.currentUserHash
+                isMine: row.sender_hash === selfHashOf(row.dialog_hash)
             };
         } catch (e) {
+            if (e instanceof SessionFencedError || readSessionEnded(session)) return waiting();
             const unsupported = e instanceof ContentDecodeError;
             if (!unsupported) console.error("Decrypt error", e);
             return {
@@ -1257,6 +1348,8 @@ export const useDialogsStore = defineStore('dialogs', () => {
      */
     const firstRevisions = new Map();
     const firstRevisionsOf = async (dialogHash, messageIds) => {
+        const session = currentSessionToken();
+        sessionCaches(session);
         const out = new Map();
         const wanted = new Set();
         for (const id of messageIds) {
@@ -1285,6 +1378,8 @@ export const useDialogsStore = defineStore('dialogs', () => {
                 const json = key && row.content_b64 ? await decryptContent(key, row.content_b64).catch(() => null) : null;
                 if (json) parts = decodeContent(json);
             }
+            // Read for a session that has ended: nothing of it is kept or given out.
+            if (readSessionEnded(session)) return new Map([...messageIds].map((messageId) => [messageId, null]));
             if (parts) {
                 firstRevisions.set(`${dialogHash}|${id}`, parts);
                 out.set(id, parts);
@@ -1305,6 +1400,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
      * a gap in history is itself information.
      */
     const getMessageHistory = async (dialogHash, messageId) => {
+        const session = currentSessionToken();
         const colls = getDialogCollections(dialogHash);
         let rows;
         try {
@@ -1341,6 +1437,8 @@ export const useDialogsStore = defineStore('dialogs', () => {
                 text: verified ? (decrypted ? text : 'Waiting for keys…') : 'Unverifiable revision',
             });
         }
+        // Read for a session that has ended: no history is given out.
+        if (readSessionEnded(session)) return [];
         // Newest first; the current tip is already on screen and is not repeated here.
         out.sort((a, b) => b.ownerTimestamp - a.ownerTimestamp);
         return out;
@@ -1369,6 +1467,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
     watch(() => $userPQ.currentUserHash, () => {
         checkpointAlerts.value = new Map();
         senderMsgKeys.value = {};
+        noteIdentities.clear();
         for (const key of Object.keys(peerKeyRowSigns)) delete peerKeyRowSigns[key];
         decryptedRefsCache.clear();
         firstRevisions.clear();
@@ -2190,6 +2289,8 @@ export const useDialogsStore = defineStore('dialogs', () => {
 
     return {
         getDialogHash,
+        getDialogIdentity,
+        selfHashOf,
         initDialogKeys,
         getSenderMsgKey,
         sendMessage,
