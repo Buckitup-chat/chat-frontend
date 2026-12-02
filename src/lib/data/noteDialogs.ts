@@ -7,22 +7,75 @@
 // replays and reconciles those before any note is opened. It stays marked: a
 // note's dialog never becomes anyone else's.
 const noteDialogHashes = new Set<string>();
+// The identities of notes known on this device: the notes identity and the
+// note peers. Both parties of a note's dialog are derived from the account,
+// which never signs a row into a dialog with one of them, as a contact or
+// otherwise (contactPeer in dialogs.store.js, the account's sends in
+// ingest.ts). Marked with their dialogs; they stay marked.
+const noteIdentityHashes = new Set<string>();
 
-export function markNoteDialog(dialogHash: string): void {
-	noteDialogHashes.add(dialogHash);
+export function markNoteIdentity(userHash: string): void {
+	noteIdentityHashes.add(userHash);
 }
 
+export function markNoteDialog(dialogHash: string, identities: readonly string[] = []): void {
+	noteDialogHashes.add(dialogHash);
+	for (const hash of identities) markNoteIdentity(hash);
+}
+
+export function isNoteIdentity(userHash: string): boolean {
+	return noteIdentityHashes.has(userHash);
+}
+
+// What each identity of a note writes: the notes identity its card, the
+// note's dialog key and its messages; a note peer only its card.
+const NOTE_SIGNER_RELATIONS: Record<string, readonly string[]> = {
+	notes: ['user_cards', 'dialog_keys', 'dialog_messages'],
+	'note-peer': ['user_cards'],
+};
+
+type NoteMutation = { modified?: SignedRow; changes?: SignedRow; syncMetadata?: { relation?: unknown } } | null;
+
 /**
- * Marks the dialogs of rows signed by an identity derived from the account
- * (`signer` from their outbox entry or intent). Only a note's rows have one,
- * and only a note's dialog rows carry a dialog_hash; a card carries none.
+ * Why these rows may not be sent, or null: an account-signed row in a note's
+ * dialog or to an identity of a note, or a row a note's identity does not
+ * write (a reaction, a receipt). Checked on every send, a replay's included.
+ */
+export function noteWriteRefusal(mutations: readonly unknown[], signer: { kind?: unknown } | null | undefined): string | null {
+	for (const m of mutations as NoteMutation[]) {
+		const row = m?.modified ?? m?.changes;
+		const relation = String(m?.syncMetadata?.relation ?? '');
+		if (!signer) {
+			if (accountRowInNote(row)) return 'the account does not sign rows into a note\'s dialog';
+			continue;
+		}
+		if (!NOTE_SIGNER_RELATIONS[String(signer.kind)]?.includes(relation)) return `a note's ${String(signer.kind)} identity writes no ${relation}`;
+	}
+	return null;
+}
+
+/** Whether an account-signed row would land in a note's dialog, or open a dialog with an identity of a note. */
+export function accountRowInNote(row: { dialog_hash?: unknown; peer_hash?: unknown } | null | undefined): boolean {
+	return (typeof row?.dialog_hash === 'string' && isNoteDialog(row.dialog_hash))
+		|| (typeof row?.peer_hash === 'string' && isNoteIdentity(row.peer_hash));
+}
+
+type SignedRow = { dialog_hash?: unknown; user_hash?: unknown; peer_hash?: unknown; sender_hash?: unknown };
+
+/**
+ * Marks the dialogs and identities of rows signed by an identity derived from
+ * the account (`signer` from their outbox entry or intent). Only a note's rows
+ * have one: a card names its identity, a dialog row its note's dialog and the
+ * note's identities in it.
  */
 export function markSignedRows(mutations: readonly unknown[], signer: unknown): void {
 	if (!signer) return;
 	for (const m of mutations) {
-		const row = (m as { modified?: { dialog_hash?: unknown }; changes?: { dialog_hash?: unknown } } | null)?.modified
-			?? (m as { changes?: { dialog_hash?: unknown } } | null)?.changes;
-		if (typeof row?.dialog_hash === 'string') markNoteDialog(row.dialog_hash);
+		const row = (m as { modified?: SignedRow; changes?: SignedRow } | null)?.modified
+			?? (m as { changes?: SignedRow } | null)?.changes;
+		const identities = [row?.user_hash, row?.peer_hash, row?.sender_hash].filter((h): h is string => typeof h === 'string');
+		if (typeof row?.dialog_hash === 'string') markNoteDialog(row.dialog_hash, identities);
+		else for (const hash of identities) markNoteIdentity(hash);
 	}
 }
 

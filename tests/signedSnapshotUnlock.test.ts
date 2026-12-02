@@ -336,3 +336,34 @@ describe('the session hands the sender a key reader, never the key', () => {
 		expect(reader).toMatch(/return this\.#signSkey;/); // read at call time, not captured
 	});
 });
+
+// A row of the account that names a dialog is checked against every note the
+// queue names (ingest.ts markQueuedNotes): a queue that cannot be read whole
+// is never taken for one with no notes in it.
+describe('the note rules read the whole queue', () => {
+	it('a record that cannot be read leaves them unproven: nothing is sent, the entry is not refused', async () => {
+		const id = (await outbox.enqueue(receipt('A'), USER))!;
+		const unreadable = (await outbox.enqueue(receipt('U'), USER))!;
+		raw.failGet = (k) => (k === unreadable ? new Error('disk read error') : null);
+
+		await pass();
+		expect(http.bodies).toEqual([]);
+		const entry = await entryOf(id);
+		expect(['accepted', 'quarantined']).not.toContain(entry.status);
+		expect(entry.attempts).toBeGreaterThan(0);
+		expect(await outbox.quarantinedEntries(USER)).toEqual([]);
+	});
+
+	it('read while the account is locked, it is the same non-attempt as a locked key: not a byte changes', async () => {
+		await outbox.enqueue(receipt('A'), USER);
+		const unreadable = (await outbox.enqueue(receipt('U'), USER))!;
+		raw.failGet = (k) => (k === unreadable ? new Error('disk read error') : null);
+		const before = rawSnapshot();
+		keyLocked = 'locked';
+
+		await pass();
+		await pass();
+		expect(http.bodies).toEqual([]);
+		expect(rawSnapshot()).toBe(before);
+	});
+});

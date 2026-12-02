@@ -7,7 +7,7 @@ import { enqueueIntent, updateIntent, getIntent, intentsOf, resolveIntent, onInt
 import { saveProjection, updateProjection, removeProjection, projectionsOf } from '@/lib/data/messageProjections';
 import {
     signAndDispatchIntent, isUnsignedDialogIntent, IntentChangedError, withIntentSigningLock, withIntentEntityLock, handOverEarlierOfEntity,
-    materializeOrSettle,
+    materializeOrSettle, isRefusedNoteIntent, refusalSettled,
 } from '@/lib/data/intentRecovery';
 import { signAndDispatchDurably } from '@/lib/data/storageIntent';
 import {
@@ -54,6 +54,7 @@ import {
 } from '@buckitup/pq-client/dialogs';
 import { EncryptionManagerPQ } from '@/libs/EncryptionManagerPQ';
 import { contactDialogIdentity, noteDialogIdentity } from '@/lib/data/dialogIdentity';
+import { isNoteIdentity } from '@/lib/data/noteDialogs';
 import { decodeHexOrBase64 } from '@/libs/enigma';
 
 const safeBase64Decode = (str, fieldName) => {
@@ -401,7 +402,27 @@ export const useDialogsStore = defineStore('dialogs', () => {
 
     const messageIdOfRow = (m) => (m?.modified ?? m?.changes)?.message_id;
 
-    const lifecycleOfProjections = async (owner, ids) => {
+    // A note's message keeps no accepted snapshot: its author is the notes
+    // identity, not the account. Its row on the shape is the evidence it was
+    // delivered: that message, in the projection's dialog, by the notes
+    // identity of the account signed in now, verified under its key. A note
+    // identity merely known on this device (another account's) never is.
+    const deliveredNoteRevision = async (row, { messageId, dialogHash }) => {
+        let notesHash = null;
+        try {
+            notesHash = EncryptionManagerPQ.getInstance().notesUserHash;
+        } catch {
+            return null;
+        }
+        if (!row || !notesHash || row.sender_hash !== notesHash || row.message_id !== messageId || row.dialog_hash !== dialogHash) return null;
+        const verdict = await verifyReplicatedRow('dialog_messages', row, getVerifiedSignPkey).catch(() => null);
+        return verdict?.status === 'verified' ? row : null;
+    };
+
+    // `projections`: { id, dialogHash } of each, the dialog it was written in.
+    const lifecycleOfProjections = async (owner, projections) => {
+        const ids = projections.map((p) => p.id);
+        const dialogOf = new Map(projections.map((p) => [p.id, p.dialogHash]));
         const want = new Set(ids);
         const out = new Map();
         const [pending, quarantined, intents] = await Promise.all([
@@ -435,7 +456,14 @@ export const useDialogsStore = defineStore('dialogs', () => {
         for (const id of want) {
             if (out.has(id)) continue;
             const accepted = await getAccepted('dialog_messages', id, owner);
-            if (accepted?.sign_hash) out.set(id, { status: 'synced', signHash: accepted.sign_hash });
+            if (accepted?.sign_hash) {
+                out.set(id, { status: 'synced', signHash: accepted.sign_hash });
+                continue;
+            }
+            const noteRow = owner === $userPQ.currentUserHash && dialogOf.get(id)
+                ? await deliveredNoteRevision(await readDialogRow('dialog_messages', id).catch(() => null), { messageId: id, dialogHash: dialogOf.get(id) })
+                : null;
+            if (noteRow) out.set(id, { status: 'synced', signHash: noteRow.sign_hash ?? null });
         }
         return out;
     };
@@ -443,7 +471,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
     const refreshProjectionStatuses = async (owner) => {
         const hydrated = [...optimisticItems.value.values()].filter((i) => i.type === 'message' && i.hydrated);
         if (!hydrated.length) return;
-        const lifecycle = await lifecycleOfProjections(owner, hydrated.map((i) => i.id));
+        const lifecycle = await lifecycleOfProjections(owner, hydrated.map((i) => ({ id: i.id, dialogHash: i.dialogHash })));
         if ($userPQ.currentUserHash !== owner) return;
         for (const item of hydrated) {
             const state = lifecycle.get(item.id);
@@ -480,7 +508,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
                 const { projections } = await projectionsOf(owner);
                 if ($userPQ.currentUserHash !== owner) return;
                 const pending = projections.filter((p) => !optimisticItems.value.has(p.messageId));
-                const lifecycle = pending.length ? await lifecycleOfProjections(owner, pending.map((p) => p.messageId)) : new Map();
+                const lifecycle = pending.length ? await lifecycleOfProjections(owner, pending.map((p) => ({ id: p.messageId, dialogHash: p.dialogHash }))) : new Map();
                 if ($userPQ.currentUserHash !== owner) return;
                 for (const p of pending) {
                     const state = lifecycle.get(p.messageId);
@@ -523,8 +551,8 @@ export const useDialogsStore = defineStore('dialogs', () => {
             if (p.dialogHash !== dialogHash) continue;
             const row = canonicalRows.get(id);
             if (!row) continue;
-            const decision = await projectionReplacement('dialog_messages', id, owner, row, getVerifiedSignPkey)
-                .catch((e) => {
+            const decision = owner === $userPQ.currentUserHash && await deliveredNoteRevision(row, { messageId: id, dialogHash }) ? { replace: true }
+                : await projectionReplacement('dialog_messages', id, owner, row, getVerifiedSignPkey).catch((e) => {
                     console.warn('[dialogs] projection kept — its lifecycle could not be read:', id, e?.message ?? e);
                     return { replace: false };
                 });
@@ -650,6 +678,19 @@ export const useDialogsStore = defineStore('dialogs', () => {
         return noteIdentities.get(dialogHash)?.selfHash ?? $userPQ.currentUserHash;
     };
 
+    // A contact of the account: neither a note (`{ noteId }`) nor an identity
+    // of the account's notes (noteDialogs.ts). What only a contact's dialog
+    // takes — reactions, receipts, checkpoints, the account's dialog key,
+    // gallery grants and reads — is refused or skipped for anything else,
+    // whoever asks; a note's message and its revisions take `{ noteId }`.
+    const isContact = (target) => typeof target === 'string' && !isNoteIdentity(target);
+    const contactPeer = (target, what) => {
+        if (isContact(target)) return target;
+        throw Object.assign(new Error(typeof target === 'string'
+            ? `This is an identity of the account's notes, not a contact: it takes no ${what}`
+            : `A note takes no ${what}`), { permanent: true });
+    };
+
     const getDialogHash = (target) => {
         if (!$userPQ.currentUserHash) return null;
         if (typeof target !== 'string') return getDialogIdentity(target).dialogHash;
@@ -667,7 +708,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
     const pendingDialogInit = new Map();
 
     const initDialogKeys = async (peerHash) => {
-        const dialogHash = getDialogHash(peerHash);
+        const dialogHash = getDialogHash(contactPeer(peerHash, 'dialog key of the account'));
         if (!dialogHash) throw new Error("Not logged in");
 
         // Capture once: reading the store repeatedly could straddle an account
@@ -815,6 +856,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
         const parts = typeof content === 'string' ? [{ kind: 'text', text: content }] : content;
         const ownerHash = $userPQ.currentUserHash;
         const note = typeof target === 'string' || !ownerHash ? null : getDialogIdentity(target);
+        if (!note) contactPeer(target, 'message from the account');
         if (note && kind !== 'message') throw new Error(`A note takes messages only, not ${kind}`);
         if (note && parts.some((p) => p.kind !== 'text')) throw new Error('A note takes text only for now');
         const peerHash = note ? note.peerHash : target;
@@ -882,6 +924,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
     const onOwnSend = (hook) => { ownSendHook = hook; };
 
     const followPeerMessages = (peerHash, onChange) => {
+        if (!isContact(peerHash)) return () => { };
         const dialogHash = getDialogHash(peerHash);
         if (!dialogHash || peerHash === $userPQ.currentUserHash) return () => { };
         const sub = getDialogCollections(dialogHash).messages.subscribeChanges((changes) => { if (changes.length) onChange(); });
@@ -908,7 +951,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
             assertSessionUnchanged(token, 'dispatchMessageIntent:start');
             onStatus?.('syncing');
             const { dispatchPromise } = await withIntentEntityLock(payload, async () => {
-                const readyRow = await materializeMessageIntent(payload, token);
+                const readyRow = await materializeOrSettle(intentId, payload, token, materializeMessageIntent);
                 assertSessionUnchanged(token, 'dispatchMessageIntent:beforeSigning');
                 const signSkey = await getSignSkeyBytes().catch((e) => {
                     throw new VaultLockedError(String(e?.message ?? e));
@@ -956,7 +999,10 @@ export const useDialogsStore = defineStore('dialogs', () => {
                 return;
             }
             const permanent = e?.permanent === true || e instanceof DurabilityError;
-            if (!durableOutboxId && !permanent && await intentAwaitsRecovery(intentId, payload.ownerHash)) {
+            // A note's message refused for good is an error once it is settled;
+            // until then it stays stored, and the next recovery settles it.
+            const refusedUnsettled = isRefusedNoteIntent(payload, e) && !refusalSettled(e);
+            if (!durableOutboxId && (!permanent || refusedUnsettled) && await intentAwaitsRecovery(intentId, payload.ownerHash)) {
                 console.warn('[dialogs] dispatchMessageIntent left for recovery:', e);
                 onStatus?.('awaiting_recovery', e);
                 return;
@@ -1081,6 +1127,8 @@ export const useDialogsStore = defineStore('dialogs', () => {
             queuedOutcome ? () => resolve('queued') : undefined);
         awaitsUnlock(run).then((locked) => resolve(locked ? 'awaiting_unlock' : 'dispatched'), async (e) => {
             if (queuedOutcome && await durablyQueued(intentId, token.userHash, e)) resolve('queued');
+            // refused, but still stored: reported refused once recovery settles it
+            else if (queuedOutcome && e?.permanent === true && !refusalSettled(e) && await intentAwaitsRecovery(intentId, token.userHash)) resolve('awaiting_recovery');
             else reject(e);
         });
     });
@@ -1109,6 +1157,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
     const revisionTarget = (target) => {
         const myHash = $userPQ.currentUserHash;
         const note = typeof target === 'string' || !myHash ? null : getDialogIdentity(target);
+        if (!note) contactPeer(target, 'revision from the account');
         return {
             myHash,
             note,
@@ -1328,6 +1377,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
      * read only when the key is there.
      */
     const ownDialogCarriesGrant = (peerHash, grant, { requireOwnKey = false } = {}) => {
+        if (!isContact(peerHash)) return Promise.resolve(null);
         // A dialog's carrying a grant implies this account has sent there.
         const known = `${$userPQ.currentUserHash}|${getDialogHash(peerHash)}`;
         if (carriesMemo.get(known)?.has(grant.galleryUuid)) {
@@ -1635,6 +1685,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
      * checkpoint of this user's — nothing was confirmed, so nothing can differ.
      */
     const refreshCheckpointAlert = async (peerHash) => {
+        if (!isContact(peerHash)) return null;
         const dialogHash = getDialogHash(peerHash);
         if (!dialogHash) return null;
 
@@ -1739,7 +1790,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
         const indexed = await pointerDialogs(me);
         if (indexed === null || $userPQ.currentUserHash !== me) return null;
         return peerHashes.filter((peerHash) => {
-            if (!peerHash || peerHash === me) return false;
+            if (!peerHash || peerHash === me || !isContact(peerHash)) return false;
             const dialogHash = getDialogHash(peerHash);
             return !!dialogHash && indexed.has(dialogHash);
         });
@@ -1785,6 +1836,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
     const PEER_READ_BUDGET_MS = 15_000;
     const readPeerParts = async (peerHash, kinds, { deliveredOf = [], newestMatch = null, after = null, requireComplete = false } = {}) => {
         const me = $userPQ.currentUserHash;
+        if (!isContact(peerHash)) return null;
         const dialogHash = getDialogHash(peerHash);
         if (!dialogHash || !peerHash || peerHash === me) return null;
         const wanted = (p) => kinds.includes(p.kind) && (!newestMatch || newestMatch(p));
@@ -1896,7 +1948,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
      */
     const createDialogCheckpoint = async (peerHash) => {
         const ownerHash = $userPQ.currentUserHash;
-        const dialogHash = getDialogHash(peerHash);
+        const dialogHash = getDialogHash(contactPeer(peerHash, 'checkpoints'));
         if (!dialogHash) throw new Error('Not logged in');
         const token = pinActiveSession(ownerHash, 'createDialogCheckpoint:start');
         const { state, rows, unadmitted } = await computeDialogViewState(dialogHash);
@@ -2195,6 +2247,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
     // flip it in place — one record, its final state, across a reload too.
     // Once signed, the next toggle is a revision of its own, built on it.
     const toggleReaction = async (peerHash, { messageId, messageSignHash, emoji, active }) => {
+        contactPeer(peerHash, 'reactions');
         if (!messageSignHash) {
             throw new Error('Cannot react: message revision is not synced yet');
         }
@@ -2293,6 +2346,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
     };
 
     const sendReceipt = async (peerHash, { messageId, messageSignHash }, type) => {
+        contactPeer(peerHash, 'receipts');
         if (!messageSignHash) {
             throw new Error('Cannot acknowledge: message revision is not synced yet');
         }

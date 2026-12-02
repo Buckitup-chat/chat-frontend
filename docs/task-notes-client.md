@@ -140,9 +140,21 @@ message, offline, or after a failed attempt the outbox retries;
 when nothing is left to send.
 
 **Refused for good.** A revision the client refuses when it is built (the
-message was retracted meanwhile, or the row is not the note's) is settled as
-`refused` (`intentRecovery.ts` `materializeOrSettle`): recovery does not build
-it again, and the later writes of its message are not held behind it.
+message was retracted meanwhile, or the row is not the note's) is settled as a
+note's message is (Rules, below). Until it is, the call returns
+`awaiting_recovery`.
+
+### A message's bubble
+
+A note's message keeps no accepted snapshot: its author is the notes
+identity. Its row on the shape is the evidence it was delivered
+(`dialogs.store` `deliveredNoteRevision`) when it is that message, in the
+dialog the bubble was written in, by the notes identity of the account signed
+in now, and verifies under its key. A note identity merely known on this
+device, another account's, never confirms a bubble. The bubble is retired by
+that row, and after a reload reads as delivered from the cached row. A message the server refuses reads as failed from its
+quarantined entry, after a reload too, and is discarded with it. One the
+client refuses for good leaves no bubble (Rules).
 
 ### Reads
 
@@ -156,21 +168,58 @@ a ready-row intent. A reload's replay therefore reads it as a note's before
 any note is opened.
 
 ### Rules
+
+The dialog engine enforces these whoever calls it; the UI does not have to.
+
 - **No reactions in a note.** The server refuses a reaction to one's own
   message and one by a user with no `dialog_keys` row in the dialog
   (`Chat.Data.Dialog.Guards`, `chat` `main`). Every message of a note is the
   notes identity's, so the server refuses any reaction in a note. The SDK's
   `checkNoteWrite` allows them; the client's `checkNoteRow` refuses them,
   withdrawals included, before anything is signed or queued.
-- **No receipts in a note, ever.** `Page_Chat.vue` acknowledges every row whose
-  `sender_hash` is not the current user (lines ~223 and ~307): in a note it would
-  sign a delivered receipt as the account into the note dialog. This is the
-  worst possible leak. The page must take "me" from `selfHashOf` before it
-  shows a note (PR 4).
-- **Firewall before enqueue:** every note row passes `checkNoteRow`: the
-  author must match the note, and receipts and reactions are refused.
-- Account-signed side paths must not run for notes:
-  `scanCheckpointAlerts`, gallery reads, read sessions.
+- **No receipts in a note, ever.** A receipt of the account in a note's dialog
+  would tie the account to the note. `Page_Chat.vue` acknowledges every row
+  whose `sender_hash` is not the current user (lines ~223 and ~307); the page
+  must take "me" from `selfHashOf` before it shows a note (PR 4). The engine
+  refuses such a receipt regardless (below).
+- **Contact-only operations refuse a note.** `dialogs.store` `contactPeer`:
+  `toggleReaction`, `sendReadReceipt`, `sendDeliveredReceipt`,
+  `createDialogCheckpoint` and `initDialogKeys` refuse `{ noteId }` before
+  anything is stored. A note's message is text only, never a checkpoint.
+- **No contact side paths for a note.** `ownDialogCarriesGrant`,
+  `readPeerParts`, `refreshCheckpointAlert` answer `null`, `checkpointPeers`
+  and so `scanCheckpointAlerts` skip it, `followPeerMessages` follows nothing,
+  and the own-send hook (gallery grants) does not run. A note's dialog opens
+  no read session of the account (Reads).
+- **A note's identities are no contacts.** The notes identity and every note
+  peer are derived from the account (`noteDialogs.ts` `isNoteIdentity`). The
+  notes identity is known from sign-in; a note peer once its note's context
+  is made or a durable record of the note names it. As a contact `peerHash`
+  they take no message, revision, reaction, receipt, checkpoint or account
+  dialog key.
+- **The send path holds the note rules, a replay's included.** `noteDialogs.ts`
+  `noteWriteRefusal`: the account signs no row into a note's dialog and no
+  dialog key to an identity of a note; the notes identity writes only its
+  card, the note's dialog key and its messages, a note peer only its card.
+  `ingest.ts` checks it before a write is stored
+  (`sendMutationsAndAwaitShape`) and on every attempt to send an entry
+  (`replaySend`): an entry stored by another build is refused for good, never
+  sent. An account row that names a dialog or a peer is checked against every
+  note the queue names, so a reload checks it before any note is opened. That
+  read is of the whole queue: a queue that cannot be read whole is never taken
+  for one with no notes in it. Nothing is sent, and the attempt fails and is
+  retried; while the account is locked it is the non-attempt a locked signing
+  key is.
+- **Every note row passes `checkNoteRow`** before it is signed: the author
+  must match the note, and receipts and reactions are refused.
+- **A note's write refused for good is settled.** A message or revision the
+  client refuses when it is built (the note was deleted, the message
+  retracted, the row is not the note's) is settled as `refused`
+  (`intentRecovery.ts` `materializeOrSettle`), and a refused message's
+  bubble is dropped. Recovery does not build it again, and the later writes
+  of its message are not held behind it. A refusal is settled only once the
+  intent reads back resolved from storage. Until then it is reported as
+  `awaiting_recovery` and stays stored, and the next recovery settles it.
 
 ## PR 3: the note list
 

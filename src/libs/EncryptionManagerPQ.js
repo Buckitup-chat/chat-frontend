@@ -17,7 +17,7 @@ import { VaultLockedError } from '@/lib/data/keyCustody';
 import { holdSessionIdentities, isDerivedSigner, releaseSessionIdentities } from '@/lib/data/sessionIdentities';
 import { accountNotes } from '@buckitup/pq-client/notes';
 import { noteDialogContext, recoveredNoteDialogContext } from '@buckitup/pq-client/noteDialog';
-import { markNoteDialog } from '@/lib/data/noteDialogs';
+import { markNoteDialog, markNoteIdentity } from '@/lib/data/noteDialogs';
 import { signedUserCard, wipeIdentity } from '@buckitup/pq-client/derivedIdentity';
 import { generateIdentityKeys, cardKeyFields } from '@buckitup/pq-client/identity';
 import { writeIdentityKeys } from '@buckitup/pq-client/vault';
@@ -715,6 +715,13 @@ export class EncryptionManagerPQ extends EventTarget {
     // Before the auth event: a listener may write as a derived identity at once.
     this.#dropNotes();
     holdSessionIdentities(userHash, (signer) => this.#derivedSigner(userHash, signer));
+    // The notes identity is known from the start, never taken for a contact
+    // (noteDialogs.ts). A device with no crypt key has no notes to know.
+    try {
+      this.#openNotes(userHash);
+    } catch {
+      // no notes on this device
+    }
     this.#dispatchAuthChange();
 
     // Writes queued before a reload/crash can replay now that the signing key
@@ -738,7 +745,11 @@ export class EncryptionManagerPQ extends EventTarget {
     if (!(this.#cryptSkey instanceof Uint8Array)) {
       throw new Error('this device holds no crypt key of the account: its notes are not available here');
     }
-    this.#notes ??= accountNotes({ signSkey: this.#signSkey, cryptSkey: this.#cryptSkey });
+    if (!this.#notes) {
+      this.#notes = accountNotes({ signSkey: this.#signSkey, cryptSkey: this.#cryptSkey });
+      // Never a contact of the account (noteDialogs.ts).
+      markNoteIdentity(this.#notes.identity.userHash);
+    }
     return this.#notes;
   }
 
@@ -798,7 +809,7 @@ export class EncryptionManagerPQ extends EventTarget {
    */
   noteDialog(noteId) {
     const ctx = noteDialogContext(this.#sessionNotes('noteDialog'), noteId);
-    markNoteDialog(ctx.dialogHash);
+    markNoteDialog(ctx.dialogHash, [ctx.authorHash, ctx.peerHash]);
     return ctx;
   }
 
@@ -810,7 +821,7 @@ export class EncryptionManagerPQ extends EventTarget {
    */
   recoveredNoteDialog(peerHash) {
     const ctx = recoveredNoteDialogContext(this.#sessionNotes('recoveredNoteDialog'), peerHash);
-    markNoteDialog(ctx.dialogHash);
+    markNoteDialog(ctx.dialogHash, [ctx.authorHash, ctx.peerHash]);
     return ctx;
   }
 

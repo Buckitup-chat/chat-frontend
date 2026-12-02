@@ -14,6 +14,7 @@ import {
 import type { ContentPart } from '@buckitup/pq-client/content';
 import { derivedSigner, type DerivedSigner } from './sessionIdentities';
 import { markSignedRows } from './noteDialogs';
+import { removeProjection } from './messageProjections';
 
 export interface SignedMutationRecord {
 	type?: string;
@@ -424,17 +425,26 @@ async function handOverDurably(intentId: string, readyRow: ReadyRowIntent, signS
  * unsigned intents of the same entity captured before `intentId`, so a later
  * action never goes out ahead of an earlier one whichever path runs it.
  */
-const isRefusedNoteRevision = (payload: unknown, e: unknown): boolean => {
+/** A note's message or revision the client refuses for good: built again, it is refused again. */
+export const isRefusedNoteIntent = (payload: unknown, e: unknown): boolean => {
 	const stored = payload as { kind?: unknown; noteId?: unknown } | null;
-	return (stored?.kind === 'edit' || stored?.kind === 'delete') && stored.noteId !== undefined
+	return (stored?.kind === 'message' || stored?.kind === 'edit' || stored?.kind === 'delete') && stored.noteId !== undefined
 		&& (e as { permanent?: unknown } | null)?.permanent === true;
 };
 
+const settledRefusals = new WeakSet<object>();
+
+/** Whether this refusal's intent was settled, and read back settled from storage. */
+export const refusalSettled = (e: unknown): boolean => typeof e === 'object' && e !== null && settledRefusals.has(e);
+
 /**
- * Builds a stored dialog intent. A note's revision the client refuses for
- * good (a retracted message, a row that is not the note's) is settled as
- * `refused` before the refusal is rethrown: no recovery builds it again, and
- * the later writes of its message are not held behind it.
+ * Builds a stored dialog intent. A note's message or revision the client
+ * refuses for good (a deleted note, a retracted message, a row that is not
+ * the note's) is settled as `refused` before the refusal is rethrown: no
+ * recovery builds it again, and the later writes of its message are not held
+ * behind it. The refusal counts as settled (`refusalSettled`) only once the
+ * intent reads back resolved; otherwise it stays stored, and the next
+ * recovery refuses and settles it again.
  */
 export async function materializeOrSettle(
 	intentId: string,
@@ -445,7 +455,18 @@ export async function materializeOrSettle(
 	try {
 		return await materialize(payload, token);
 	} catch (e) {
-		if (isRefusedNoteRevision(payload, e)) await resolveIntent(intentId, { outcome: 'refused' });
+		if (isRefusedNoteIntent(payload, e) && typeof e === 'object' && e !== null && await resolveIntent(intentId, { outcome: 'refused' })) {
+			// gone, or resolved: nothing is left to build again
+			const after = await getIntent<{ resolved?: unknown }>(intentId).catch(() => undefined);
+			if (after === null || after?.intent?.resolved === true) {
+				settledRefusals.add(e);
+				// a message that will never be sent leaves no bubble to restore
+				const messageId = (payload as { kind?: unknown; messageId?: unknown }).kind === 'message' ? (payload as { messageId?: unknown }).messageId : null;
+				if (typeof messageId === 'string') {
+					await removeProjection(messageId).catch((err) => console.warn('[intents] the refused message\'s projection was left behind (never shown):', messageId, err));
+				}
+			}
+		}
 		throw e;
 	}
 }
@@ -473,7 +494,7 @@ export async function handOverEarlierOfEntity(
 		try {
 			readyRow = await materializeOrSettle(earlier.id, earlier.intent, token, materialize);
 		} catch (e) {
-			if (isRefusedNoteRevision(earlier.intent, e)) continue;
+			if (refusalSettled(e)) continue;
 			throw e;
 		}
 		if (readyRow === null) {
@@ -565,8 +586,12 @@ export async function recoverIntents(
 							await awaitUnlock(entry, e);
 							return 'next';
 						}
-						if (isRefusedNoteRevision(current, e)) {
-							console.warn('[intents] a note\'s revision is refused for good and settled; it is not built again:', entry.id, e);
+						if (refusalSettled(e)) {
+							console.warn('[intents] a note\'s write is refused for good and settled; it is not built again:', entry.id, e);
+							return 'next';
+						}
+						if (isRefusedNoteIntent(current, e)) {
+							console.warn('[intents] a note\'s write is refused for good, but could not be settled durably; the next recovery settles it:', entry.id, e);
 							return 'next';
 						}
 						throw e;

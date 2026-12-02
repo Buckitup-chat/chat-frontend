@@ -17,11 +17,11 @@ import { VaultLockedError, AccountMismatchError, resolveSigningKey, type Signing
 import { derivedSigner, sessionAccount, type DerivedSigner } from './sessionIdentities';
 import { readDeviceIdentity } from './deviceOwner';
 import { readShapeOnce } from './shapeRead';
-import { markSignedRows } from './noteDialogs';
+import { markSignedRows, noteWriteRefusal } from './noteDialogs';
 import {
 	enqueue, stopDrainLoop as stopOutboxLoop, awaitEntryOutcome, dependencyBlockFor, wakeAccountSender, releaseNetworkBackoffs,
 	approvalHeldShapes, approvalProbeCandidate, sendApprovalProbe, onApprovalHeldChange, AWAITING_APPROVAL_MESSAGE, AWAITING_OWNER_MESSAGE,
-	awaitDeliveryVerdict, submitEntryToSender, SessionFencedError,
+	awaitDeliveryVerdict, submitEntryToSender, SessionFencedError, dependencyCandidates, DependencyDiscoveryError,
 	type HeldReason, type DeliveryVerdict, type DiscoveryOutcome, type EntryOutcome, type OutboxEntry,
 } from './outbox';
 import { setWriteProber, syncBlockedWrites } from './accessGate';
@@ -296,6 +296,11 @@ export async function sendMutationsAndAwaitShape(
 	if (opts.signer && derivedSigner(owner, opts.signer).userHash !== ownerOf(mutations)) {
 		throw new Error('sendMutationsAndAwaitShape: the rows are not the derived signer\'s');
 	}
+	// Whatever the caller, the account never signs a row into a note's dialog,
+	// nor opens a dialog with an identity of a note, and a note's identity
+	// writes only its own rows (noteDialogs.ts). Refused before it is stored.
+	const refusal = noteWriteRefusal(mutations, opts.signer);
+	if (refusal) throw Object.assign(new Error(`sendMutationsAndAwaitShape: ${refusal}`), { permanent: true });
 	let discovery: DiscoveryOutcome;
 	try {
 		discovery = await discoverDependencies(mutations, owner, opts.excludeFromDependencies, opts.fileIds ? { fileIds: opts.fileIds } : {});
@@ -362,6 +367,32 @@ export async function sendMutationsAndAwaitShape(
  * it would tie the two. The key is taken when the request is made, so a
  * locked account throws VaultLockedError before anything is sent.
  */
+const namesDialogOrPeer = (m: unknown): boolean => {
+	const row = (m as { modified?: Record<string, unknown>; changes?: Record<string, unknown> } | null)?.modified
+		?? (m as { changes?: Record<string, unknown> } | null)?.changes;
+	return typeof row?.dialog_hash === 'string' || typeof row?.peer_hash === 'string';
+};
+
+/**
+ * Marks every note the account's queue names, from a complete read of it. A
+ * queue that cannot be read whole leaves the note rules unproven: never "no
+ * notes". While the account is locked that is the non-attempt a locked
+ * signing key is (VaultLockedError); otherwise the attempt fails, nothing is
+ * sent, and the schedule retries it.
+ */
+async function markQueuedNotes(account: string, signingKey: SigningKeySource): Promise<void> {
+	let entries: OutboxEntry[];
+	try {
+		({ entries } = await dependencyCandidates(account));
+	} catch (e) {
+		// A locked account throws VaultLockedError here, as at the signing key below.
+		await resolveSigningKey(signingKey);
+		const reason = e instanceof DependencyDiscoveryError ? e.reason : String((e as Error)?.message ?? e);
+		throw new IngestError(`outbox: the note rules cannot be checked, the queue cannot be read whole (${reason})`, { permanent: false });
+	}
+	for (const e of entries) markSignedRows(e.mutations, e.signer);
+}
+
 const replaySend = (account: string, signingKey: SigningKeySource) => async (mutations: unknown[], entry?: OutboxEntry) => {
 	// Its confirmation reads the row's dialog: a note's is read as a note's (noteDialogs.ts).
 	markSignedRows(mutations, entry?.signer);
@@ -370,6 +401,13 @@ const replaySend = (account: string, signingKey: SigningKeySource) => async (mut
 	if (author !== (signer?.userHash ?? account)) {
 		throw new IngestError('outbox: the rows were not written by the account or the identity of it the entry names', { permanent: true });
 	}
+	// The note rules hold on every attempt: an entry stored before them, or by
+	// another build, is refused for good rather than sent. An account row
+	// naming a dialog or a peer is checked against every note the queue names,
+	// so a reload checks it before any note is opened.
+	if (!signer && mutations.some(namesDialogOrPeer)) await markQueuedNotes(account, signingKey);
+	const refusal = noteWriteRefusal(mutations, entry?.signer);
+	if (refusal) throw new IngestError(`outbox: ${refusal}`, { permanent: true });
 	if (signer && entry?.relation === 'user_cards') await requireOwnerOrCard(author);
 	const key = signer ? await signer.signingKey() : await resolveSigningKey(signingKey);
 	try {
