@@ -17,6 +17,7 @@ import { VaultLockedError } from '@/lib/data/keyCustody';
 import { holdSessionIdentities, isDerivedSigner, releaseSessionIdentities } from '@/lib/data/sessionIdentities';
 import { accountNotes } from '@buckitup/pq-client/notes';
 import { noteDialogContext, recoveredNoteDialogContext } from '@buckitup/pq-client/noteDialog';
+import { markNoteDialog } from '@/lib/data/noteDialogs';
 import { signedUserCard, wipeIdentity } from '@buckitup/pq-client/derivedIdentity';
 import { generateIdentityKeys, cardKeyFields } from '@buckitup/pq-client/identity';
 import { writeIdentityKeys } from '@buckitup/pq-client/vault';
@@ -796,7 +797,9 @@ export class EncryptionManagerPQ extends EventTarget {
    * @returns {import('@buckitup/pq-client/noteDialog').NoteDialogContext}
    */
   noteDialog(noteId) {
-    return noteDialogContext(this.#sessionNotes('noteDialog'), noteId);
+    const ctx = noteDialogContext(this.#sessionNotes('noteDialog'), noteId);
+    markNoteDialog(ctx.dialogHash);
+    return ctx;
   }
 
   /**
@@ -806,7 +809,9 @@ export class EncryptionManagerPQ extends EventTarget {
    * @returns {import('@buckitup/pq-client/noteDialog').NoteDialogContext}
    */
   recoveredNoteDialog(peerHash) {
-    return recoveredNoteDialogContext(this.#sessionNotes('recoveredNoteDialog'), peerHash);
+    const ctx = recoveredNoteDialogContext(this.#sessionNotes('recoveredNoteDialog'), peerHash);
+    markNoteDialog(ctx.dialogHash);
+    return ctx;
   }
 
   /** The card of a derived identity of the open account (sessionIdentities.ts): its signer, its user_hash, and the row signed for a timestamp. */

@@ -8,6 +8,8 @@
 // verify by comparing signatures — a retry re-sends the same signed object.
 import { getDialogCollections, getUserCardsCollection, getUserStorageCollection } from './collections';
 import { toBytes } from '@buckitup/pq-client/signature';
+import { wireBool } from '@buckitup/pq-client/rows';
+import { markSignedRows } from './noteDialogs';
 import { verifyUserCard } from '@buckitup/pq-client/verifyCard';
 import type { UserCardRow } from '@buckitup/pq-client/types';
 
@@ -99,15 +101,38 @@ export async function mutationAppliedOnServer(mutation: MutationLike, opts: { at
  * account (sessionIdentities.ts). Every device derives the same identity but
  * signs its own card, so for a card any valid one under the same user_hash —
  * the same key, the hash being its digest — is the one this device meant.
+ * A note's dialog key likewise, when this one is a live key being inserted:
+ * every device wraps the same sender_msg_key, derived from the note, so any
+ * verified live row of the same author to the same peer carries what this one
+ * would. Any other change of a key — its deletion above all — stands only as
+ * the exact row.
  */
 export async function derivedRowAppliedOnServer(mutation: MutationLike): Promise<boolean> {
-	if (mutation.syncMetadata?.relation !== 'user_cards') return mutationAppliedOnServer(mutation);
-	return rowStandsOnServer(mutation, (remote) => verifyUserCard(remote as UserCardRow).status === 'verified');
+	// A derived identity's dialog row is a note's: its dialog is read as a
+	// note's, even on a reload's replay before any note is opened (noteDialogs.ts).
+	markSignedRows([mutation], true);
+	const relation = mutation.syncMetadata?.relation;
+	if (relation === 'user_cards') {
+		return rowStandsOnServer(mutation, (remote) => verifyUserCard(remote as UserCardRow).status === 'verified');
+	}
+	if (relation === 'dialog_keys' && isLiveKeyInsert(mutation)) {
+		return rowStandsOnServer(mutation, async (remote, row) => {
+			if (remote.peer_hash !== row.peer_hash || wireBool(remote.deleted_flag)) return false;
+			const [{ verifyReplicatedRow }, { getVerifiedSignPkey }] = await Promise.all([import('./rowVerification'), import('./cardRegistry')]);
+			return (await verifyReplicatedRow('dialog_keys', remote, getVerifiedSignPkey)).status === 'verified';
+		});
+	}
+	return mutationAppliedOnServer(mutation);
 }
+
+const isLiveKeyInsert = (mutation: MutationLike): boolean => {
+	const row = rowOf(mutation);
+	return mutation.type === 'insert' && !!row && !wireBool(row.deleted_flag);
+};
 
 async function rowStandsOnServer(
 	mutation: MutationLike,
-	matches: (remote: Record<string, unknown>, row: Record<string, unknown>) => boolean,
+	matches: (remote: Record<string, unknown>, row: Record<string, unknown>) => boolean | Promise<boolean>,
 	opts: { attempts?: number; delayMs?: number } = {},
 ): Promise<boolean> {
 	const { attempts = 4, delayMs = 500 } = opts;
@@ -118,7 +143,7 @@ async function rowStandsOnServer(
 	for (let i = 0; i < attempts; i++) {
 		try {
 			const remote = await lookup(relation, row);
-			if (remote) return matches(remote, row);
+			if (remote) return await matches(remote, row);
 		} catch (e) {
 			console.warn('[data] confirm lookup failed:', e);
 		}

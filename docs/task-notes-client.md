@@ -20,14 +20,13 @@ your other devices.").
 | PR 1: session identities and per-signer outbox | Merged, #89 |
 | Review follow-ups of PR 1 | Issue #107. Items 2, 4, 5 merged in #130: fresh owner/server-card checks before replay, quarantined-card queue checks, and distinct device-read failure outcomes. Item 1 merged in #151. Item 3 is decided, below |
 | Note dialog contexts in the session | `EncryptionManagerPQ.noteDialog`, `recoveredNoteDialog`, bound to the session; `noteWrites.ts` `checkNoteRow` |
-| PR 2: notes dialogs in `dialogs.store` | To do |
+| PR 2: notes dialogs in `dialogs.store` | Reading and sending text done; editing and retracting a message to do |
 | PR 3: the note list | To do |
 | PR 4: UI | To do |
 | PR 5: guarded mode | To do |
 
-`ensureDerivedCard` and the note dialog contexts have no production call
-sites yet. Notes dialogs, the note list and the UI remain to be wired in
-PRs 2–4.
+Notes dialogs are reachable through `dialogs.store` only: no view opens a
+note yet. The note list and the UI remain to be wired in PRs 3–4.
 
 ## The session
 
@@ -72,15 +71,56 @@ SDK's `checkNoteWrite`, with reactions refused (below).
 
 ## PR 2: notes dialogs in `dialogs.store`
 
-- "Me" in a note is the notes identity, not `currentUserHash`: a `selfFor(peer)`
-  (or a `useDialogIdentity` composable supplying `selfHash`) used for the
-  dialog hash, keys, edit, delete and `isMine`.
-- The dialog of a note is `EncryptionManagerPQ.noteDialog(noteId)`; rows come
-  from the SDK's `noteDialog` builders.
-- Keys: `sender_msg_key` from the notes identity and the note peer, the SDK's
-  derivation (no `evm_skey`); a `dialog_keys` row from the notes identity
-  wrapped to the peer's `crypt_pkey`. The server takes a message only from a
-  sender with a `dialog_keys` row in the dialog, so that row goes first.
+### Who "me" is
+
+`dialogs.store` `getDialogIdentity(target)` (`src/lib/data/dialogIdentity.ts`)
+takes a contact's `peerHash` or `{ noteId }`. In a note "me" is the notes
+identity: the dialog hash, the sender key, `isMine` (`selfHashOf`) and
+decryption come from it, and rows by anyone else are not read as own. A
+note's identity is registered for the session. Keys, decrypted content,
+note registrations and pending key reads are session-scoped: the first read
+of another session empties them, and a read that outlives its session gives
+nothing out and caches nothing.
+
+### Sending text
+
+`sendMessage({ noteId }, text)` stores a durable message intent that records
+the note id. Text only for now; a checkpoint is refused. Building it
+(`messageIntent.ts`):
+
+1. Unless the notes identity's key row is on the server (verified, live) or
+   queued: the notes identity's card and the note peer's (`ensureDerivedCard`),
+   then the key row (`buildNoteDialogKeyRow`), wrapped to the peer's
+   `crypt_pkey`. The server takes a message only from a sender with a
+   `dialog_keys` row in the dialog.
+2. The message (`buildNoteMessageRow`), checked by `checkNoteRow`. Its refs
+   cite the note's rows the receive gate admitted as presented
+   (`isRowAdmitted`): a note's own rows keep no accepted snapshot.
+
+Each row is a ready row naming its `signer`. `signAndDispatchIntent` signs it
+with that identity's key, and its outbox entry carries the signer, so the
+request is proven by the rows' author: live, on retry and after a reload. The
+outbox orders them: a key after its author's and its peer's queued cards
+(`coordinator.ts`), a message after its dialog's queued key. A write that
+failed after it was stored still goes; what depends on it waits for it.
+
+A key another device of the account published first: every device wraps the
+same `sender_msg_key`, so `derivedRowAppliedOnServer` takes a verified live key
+of the same author to the same peer as this device's live insert. Any other
+change of a key stands only as the exact row.
+
+### Reads
+
+A note's dialog is read with no credential of the account
+(`src/lib/data/noteDialogs.ts`): its shapes send no read-session bearer, and a
+401 marks it unavailable without opening a session of the account.
+`serverHoldsCard` reads a derived card anonymously. A dialog is marked as a
+note's when its context is made and from every durable record that names a
+derived signer: an outbox entry when it is sent, confirmed or reconciled, and
+a ready-row intent. A reload's replay therefore reads it as a note's before
+any note is opened.
+
+### Rules
 - **No reactions in a note.** The server refuses a reaction to one's own
   message and one by a user with no `dialog_keys` row in the dialog
   (`Chat.Data.Dialog.Guards`, `chat` `main`). Every message of a note is the
@@ -90,14 +130,10 @@ SDK's `checkNoteWrite`, with reactions refused (below).
 - **No receipts in a note, ever.** `Page_Chat.vue` acknowledges every row whose
   `sender_hash` is not the current user (lines ~223 and ~307): in a note it would
   sign a delivered receipt as the account into the note dialog. This is the
-  worst possible leak.
-- **Firewall before enqueue:** refuse a row whose author does not match the
-  note-ness of its dialog; refuse every receipt and reaction in a note dialog
-  (`checkNoteRow`).
-- Note shapes get no account read-session bearer (`collections.ts`
-  `dialogShape`, `gatedStream`'s 401 path); a 401 marks the note unavailable.
-- The note peer's card is a dependency of the dialog rows (published lazily
-  with the first message of the first note, `ensureDerivedCard`).
+  worst possible leak. The page must take "me" from `selfHashOf` before it
+  shows a note (PR 4).
+- **Firewall before enqueue:** every note row passes `checkNoteRow`: the
+  author must match the note, and receipts and reactions are refused.
 - Account-signed side paths must not run for notes:
   `scanCheckpointAlerts`, gallery reads, read sessions.
 

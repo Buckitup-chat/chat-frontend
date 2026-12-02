@@ -17,6 +17,7 @@ import { VaultLockedError, AccountMismatchError, resolveSigningKey, type Signing
 import { derivedSigner, sessionAccount, type DerivedSigner } from './sessionIdentities';
 import { readDeviceIdentity } from './deviceOwner';
 import { readShapeOnce } from './shapeRead';
+import { markSignedRows } from './noteDialogs';
 import {
 	enqueue, stopDrainLoop as stopOutboxLoop, awaitEntryOutcome, dependencyBlockFor, wakeAccountSender, releaseNetworkBackoffs,
 	approvalHeldShapes, approvalProbeCandidate, sendApprovalProbe, onApprovalHeldChange, AWAITING_APPROVAL_MESSAGE, AWAITING_OWNER_MESSAGE,
@@ -290,6 +291,7 @@ export async function sendMutationsAndAwaitShape(
 ): Promise<DeliveryHandle> {
 	// A derived identity's write is the account's record: it queues, seals and
 	// replays in the account's outbox, which keeps who signs it (sessionIdentities.ts).
+	markSignedRows(mutations, opts.signer);
 	const owner = opts.signer ? sessionAccount() : ownerOf(mutations);
 	if (opts.signer && derivedSigner(owner, opts.signer).userHash !== ownerOf(mutations)) {
 		throw new Error('sendMutationsAndAwaitShape: the rows are not the derived signer\'s');
@@ -361,6 +363,8 @@ export async function sendMutationsAndAwaitShape(
  * locked account throws VaultLockedError before anything is sent.
  */
 const replaySend = (account: string, signingKey: SigningKeySource) => async (mutations: unknown[], entry?: OutboxEntry) => {
+	// Its confirmation reads the row's dialog: a note's is read as a note's (noteDialogs.ts).
+	markSignedRows(mutations, entry?.signer);
 	const author = ownerOf(mutations) || account;
 	const signer = entry?.signer ? derivedSigner(account, entry.signer) : null;
 	if (author !== (signer?.userHash ?? account)) {
@@ -404,11 +408,12 @@ async function requireOwnerOrCard(cardHash: string): Promise<void> {
  * Whether the server holds a row of `userHash`'s card now, deleted or not: any
  * row means the insert only meets it. A read that got no answer is a fact
  * about the connection, and throws as one; a refused read tells nothing, and
- * counts as no.
+ * counts as no. Read with no credential of the account: the card is a derived
+ * identity's, and the account's read session would link the two.
  */
 export async function serverHoldsCard(userHash: string): Promise<boolean> {
 	try {
-		const rows = await readShapeOnce<{ user_hash?: unknown }>('user_cards', `user_hash='${userHash}'`);
+		const rows = await readShapeOnce<{ user_hash?: unknown }>('user_cards', `user_hash='${userHash}'`, undefined, { anonymous: true });
 		return rows.some((r) => r.user_hash === userHash);
 	} catch (e) {
 		if (unanswered(e)) throw new IngestError(`whether the server holds the card could not be read: a derived card waits for it (${e})`, { permanent: false, network: true });
@@ -420,7 +425,7 @@ export async function serverHoldsCard(userHash: string): Promise<boolean> {
 // snapshot is kept for them (they are never edited on top of one).
 const senderHooks = {
 	reconcile: (mutations: unknown[], result?: unknown, entry?: OutboxEntry) =>
-		reconcileAccepted(mutations, result, entry?.signer ? { recordAcceptedSnapshot: false } : {}),
+		reconcileAccepted(mutations, result, entry?.signer ? { recordAcceptedSnapshot: false, derived: true } : {}),
 	rediscover: (entry: OutboxEntry) => rediscoverDependencies(entry),
 };
 

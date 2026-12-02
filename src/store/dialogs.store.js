@@ -257,9 +257,10 @@ export const useDialogsStore = defineStore('dialogs', () => {
     };
 
 
-    const verifiedRefsOf = async (row, ownerHash) => {
+    // `selfHash`: the author of this side's rows, whose recorded tails are its own.
+    const verifiedRefsOf = async (row, selfHash) => {
         if (!row.refs_map_b64) return {};
-        if (row.sender_hash === ownerHash) {
+        if (row.sender_hash === selfHash) {
             const own = await getOwnObservedTails(row.message_id);
             if (own) return own;
         }
@@ -267,19 +268,40 @@ export const useDialogsStore = defineStore('dialogs', () => {
         return decryptedRefsCache.has(cacheKey) ? decryptedRefsCache.get(cacheKey) : null;
     };
 
-    const captureObservedTails = async (dialogHash, ownerHash) => {
+    // `selfHash` is the author of this side's rows: the account, or the notes identity in a note.
+    const captureObservedTails = async (dialogHash, ownerHash, selfHash = ownerHash) => {
         const colls = getDialogCollections(dialogHash);
         const resident = colls.messages.toArray.filter((r) => r.sign_hash);
-        const loaded = resident.filter((r) => isMessageAdmitted(dialogHash, r.message_id, r.sign_hash));
+        // A note cites the very rows the gate admitted (isRowAdmitted), not any
+        // presentation sharing an admitted revision's reference.
+        const inNote = selfHash !== ownerHash;
+        const admittedHere = (r) => (inNote ? isRowAdmitted(dialogHash, r) : isMessageAdmitted(dialogHash, r.message_id, r.sign_hash));
+        const loaded = resident.filter(admittedHere);
 
         const knownIds = new Set(loaded.map((r) => r.message_id));
         const accepted = await getAllAcceptedForRelation('dialog_messages');
         const extra = accepted.filter((r) =>
-            r.dialog_hash === dialogHash && r.sender_hash === ownerHash &&
+            r.dialog_hash === dialogHash && r.sender_hash === selfHash &&
             r.sign_hash && !knownIds.has(r.message_id) &&
             !isRevisionTerminal(dialogHash, r.message_id, r.sign_hash)
         );
         for (const r of extra) knownIds.add(r.message_id);
+
+        // A note's own rows keep no accepted snapshot (a derived signer's never
+        // do, ingest.ts): its rows in the shape stand in for them once the
+        // receive gate admits them, as every cited revision must be — a
+        // signature alone does not settle a row whose parents are missing.
+        const extraOwn = [];
+        if (inNote && await liveWithinBudget(colls.messages)) {
+            for (const r of colls.messages.toArray) {
+                if (r.sender_hash !== selfHash || !r.sign_hash || knownIds.has(r.message_id)) continue;
+                if (isRevisionTerminal(dialogHash, r.message_id, r.sign_hash)) continue;
+                if ((await admitMessageRow(r, colls)).status !== 'verified') continue;
+                if (!admittedHere(r)) continue;
+                knownIds.add(r.message_id);
+                extraOwn.push(r);
+            }
+        }
 
         const pending = await pendingEntries(ownerHash);
         const extraPending = [];
@@ -287,7 +309,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
             if (entry.relation !== 'dialog_messages') continue;
             for (const mutation of entry.mutations) {
                 const row = mutation?.modified ?? mutation?.changes ?? null;
-                if (!row || row.dialog_hash !== dialogHash || row.sender_hash !== ownerHash) continue;
+                if (!row || row.dialog_hash !== dialogHash || row.sender_hash !== selfHash) continue;
                 if (!row.sign_hash || knownIds.has(row.message_id)) continue;
                 if (isRevisionTerminal(dialogHash, row.message_id, row.sign_hash)) continue;
                 knownIds.add(row.message_id);
@@ -296,10 +318,10 @@ export const useDialogsStore = defineStore('dialogs', () => {
         }
 
         const withRefs = await Promise.all(
-            [...loaded, ...extra, ...extraPending].map(async (r) => ({
+            [...loaded, ...extra, ...extraOwn, ...extraPending].map(async (r) => ({
                 message_id: r.message_id,
                 sign_hash: r.sign_hash,
-                refs: await verifiedRefsOf(r, ownerHash),
+                refs: await verifiedRefsOf(r, selfHash),
             }))
         );
         return computeTails(withRefs);
@@ -784,23 +806,30 @@ export const useDialogsStore = defineStore('dialogs', () => {
         return readSessionEnded(session) ? null : key;
     };
 
-     const captureMessageIntent = async (peerHash, content, messageId = null, ownerTimestamp = null, kind = 'message') => {
+    // `target` is a contact's peerHash, or `{ noteId }` for a note of the
+    // account: its message is the notes identity's, text only for now.
+     const captureMessageIntent = async (target, content, messageId = null, ownerTimestamp = null, kind = 'message') => {
+        const parts = typeof content === 'string' ? [{ kind: 'text', text: content }] : content;
+        const ownerHash = $userPQ.currentUserHash;
+        const note = typeof target === 'string' || !ownerHash ? null : getDialogIdentity(target);
+        if (note && kind !== 'message') throw new Error(`A note takes messages only, not ${kind}`);
+        if (note && parts.some((p) => p.kind !== 'text')) throw new Error('A note takes text only for now');
+        const peerHash = note ? note.peerHash : target;
+        const dialogHash = note ? note.dialogHash : getDialogHash(target);
+        if (!dialogHash) throw new Error('Not logged in');
+
         const projectionCreatedAt = kind === 'message'
             ? (lastProjectionCreatedAt = Math.max(Date.now(), lastProjectionCreatedAt + 1))
             : null;
-        const parts = typeof content === 'string' ? [{ kind: 'text', text: content }] : content;
         if (!messageId) {
             const { v7 } = await import('uuid');
             messageId = "dmsg_" + v7();
         }
 
-        const ownerHash = $userPQ.currentUserHash;
-        const dialogHash = getDialogHash(peerHash);
-        if (!dialogHash) throw new Error('Not logged in');
         const token = pinActiveSession(ownerHash, 'captureMessageIntent:start');
         const nowSec = ownerTimestamp || nextOwnerTimestamp();
 
-        const observedTails = await captureObservedTails(dialogHash, ownerHash);
+        const observedTails = await captureObservedTails(dialogHash, ownerHash, note?.selfHash);
         assertSessionUnchanged(token, 'captureMessageIntent:beforeCommit');
 
         await recordOwnObservedTails(messageId, observedTails, ownerHash);
@@ -820,7 +849,10 @@ export const useDialogsStore = defineStore('dialogs', () => {
             sessionProjections.set(messageId, { dialogHash, signHash: null });
         }
 
-        const payload = { kind, relation: 'dialog_messages', peerHash, dialogHash, messageId, ownerHash, ownerTimestamp: nowSec, parts, observedTails };
+        const payload = {
+            kind, relation: 'dialog_messages', peerHash, dialogHash, messageId, ownerHash, ownerTimestamp: nowSec, parts, observedTails,
+            ...(note ? { noteId: note.noteId } : {}),
+        };
         const intentId = await enqueueIntent(payload, ownerHash, 'dialog_messages');
         if (intentId === null) {
             await discardOwnObservedTails(messageId, ownerHash);
@@ -832,7 +864,8 @@ export const useDialogsStore = defineStore('dialogs', () => {
         }
         trackOwnSentMessage(dialogHash, messageId);
         try {
-            ownSendHook?.(peerHash, parts, ownerHash);
+            // The hook serves contact dialogs (gallery grants); a note has no contact.
+            if (!note) ownSendHook?.(peerHash, parts, ownerHash);
         } catch (e) {
             console.warn('[dialogs] own-send hook failed:', e);
         }
@@ -930,8 +963,9 @@ export const useDialogsStore = defineStore('dialogs', () => {
         }
     };
 
-    const sendMessage = async (peerHash, content, onStatus, messageId = null, ownerTimestamp = null, kind = 'message') => {
-        const { intentId, payload, token } = await captureMessageIntent(peerHash, content, messageId, ownerTimestamp, kind);
+    // `target`: a contact's peerHash, or `{ noteId }` (captureMessageIntent).
+    const sendMessage = async (target, content, onStatus, messageId = null, ownerTimestamp = null, kind = 'message') => {
+        const { intentId, payload, token } = await captureMessageIntent(target, content, messageId, ownerTimestamp, kind);
         dispatchMessageIntent(intentId, payload, token, onStatus);
         return payload.messageId;
     };

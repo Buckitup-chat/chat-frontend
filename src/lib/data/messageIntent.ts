@@ -17,6 +17,11 @@ import type { UserCardRow } from '@buckitup/pq-client/types';
 import { EncryptionManagerPQ } from '@/libs/EncryptionManagerPQ';
 import { decodeHexOrBase64 } from '@/libs/enigma';
 import { fileRefsOf, type ContentPart } from '@buckitup/pq-client/content';
+import { buildNoteDialogKeyRow, buildNoteMessageRow, type NoteDialogContext } from '@buckitup/pq-client/noteDialog';
+import { ensureDerivedCard, type DerivedCard } from '@/lib/notes/derivedCard';
+import { checkNoteRow } from '@/lib/notes/noteWrites';
+import { pendingCardWrites } from './outbox';
+import type { DerivedSigner } from './sessionIdentities';
 import {
 	buildDialogKeyRow, buildMessageRow, buildRevisionRow, deriveSenderMsgKey, encryptContent, reactionHash as computeReactionHash, wrapSenderMsgKey,
 	type DialogRowCrypto,
@@ -320,10 +325,112 @@ async function materializeUnkeyed(
 	}
 }
 
+// ---------- notes (pq_notes_to_self.proposed.md) ----------
+//
+// A note's message is the notes identity's, to the note peer. What it needs
+// goes through the account's outbox, each row proven by its own author: the
+// notes identity's card and the note peer's (derivedCard.ts), the notes
+// identity's dialog key wrapped to the peer, then the message. The outbox
+// orders them (coordinator.ts: a key after its author's and its peer's queued
+// cards, a message after its dialog's queued key), so the message is built
+// and stored even while none of them has gone out.
+
+const NOTES_SIGNER: DerivedSigner = { kind: 'notes' };
+
+/** The note's context for this session (EncryptionManagerPQ.noteDialog), checked against what the intent recorded. */
+function noteContextFor(payload: MessageIntentPayload): NoteDialogContext {
+	const em = EncryptionManagerPQ.getInstance() as unknown as { noteDialog(noteId: string): NoteDialogContext };
+	const ctx = em.noteDialog(payload.noteId!);
+	if (ctx.dialogHash !== payload.dialogHash || ctx.peerHash !== payload.peerHash) {
+		throw new Error(`materializeMessageIntent: the note ${payload.noteId} is not the dialog this message was written for`);
+	}
+	return ctx;
+}
+
+/** A write that failed once it was stored in the outbox still goes: what depends on it waits there for it. */
+async function storedDespite(e: unknown, stored: () => Promise<boolean>): Promise<void> {
+	if (e instanceof SessionFencedError || e instanceof VaultLockedError || !(await stored())) throw e;
+}
+
+async function ensureNoteCards(ctx: NoteDialogContext, noteId: string, owner: string, token: SessionToken): Promise<void> {
+	const em = EncryptionManagerPQ.getInstance() as unknown as { derivedCard(signer: DerivedSigner): DerivedCard };
+	for (const signer of [NOTES_SIGNER, { kind: 'note-peer', noteId } as DerivedSigner]) {
+		assertSessionUnchanged(token, 'materializeNoteMessage:beforeCard');
+		const card = em.derivedCard(signer);
+		try {
+			await ensureDerivedCard(card, signSkeyBytes);
+		} catch (e) {
+			await storedDespite(e, async () => (await pendingCardWrites(owner, card.userHash)).length > 0);
+		}
+	}
+}
+
+/**
+ * The notes identity's dialog key of the note, unless a verified one is on
+ * the server or one is queued. Any of them carries the same sender_msg_key,
+ * derived from the note: a second row only meets the first.
+ */
+async function ensureNoteDialogKey(ctx: NoteDialogContext, owner: string, token: SessionToken): Promise<void> {
+	const keyId = `${ctx.dialogHash}|${ctx.authorHash}`;
+	if (await ownPendingRowOf('dialog_keys', keyId, owner)) return;
+	const colls = getDialogCollections(ctx.dialogHash);
+	const keysState = await settled(colls.keys as unknown as Parameters<typeof settled>[0]);
+	const stored = (colls.keys.get(keyId) ?? (keysState.state === 'failed' ? await readDialogRow('dialog_keys', keyId) : null)) as Row | null | undefined;
+	assertSessionUnchanged(token, 'materializeNoteMessage:afterKeyRead');
+	if (stored) {
+		const verdict = await verifyReplicatedRow('dialog_keys', stored, getVerifiedSignPkey);
+		if (verdict.status !== 'verified') {
+			throw new Error(`The note's dialog key cannot be verified (${verdict.status}) — the message waits for recovery`);
+		}
+		if (!stored.deleted_flag) return;
+		throw Object.assign(new Error('This note has been deleted: nothing was sent'), { permanent: true });
+	}
+
+	// A key needs both cards on the server: its author's, which verifies it, and its peer's.
+	await ensureNoteCards(ctx, ctx.noteId!, owner, token);
+	const readyRow: ReadyRowIntent = {
+		kind: 'ready-row', relation: 'dialog_keys', mutationType: 'insert', signer: NOTES_SIGNER,
+		row: await buildNoteDialogKeyRow(ctx, nextOwnerTimestamp(), dialogRowCrypto),
+	};
+	requireNoteRow(ctx, readyRow);
+	assertSessionUnchanged(token, 'materializeNoteMessage:beforeKeyPublish');
+	const intentId = await enqueueIntent(readyRow, owner, 'dialog_keys');
+	if (intentId === null) throw new Error('This action could not be stored for sending. Nothing was sent — try again.');
+	try {
+		// The account's key runs its outbox; the row is signed and proven by the notes identity (readyRow.signer).
+		await signAndDispatchIntent(intentId, readyRow, await signSkeyBytes(), { token });
+	} catch (e) {
+		await storedDespite(e, async () => !!(await ownPendingRowOf('dialog_keys', keyId, owner)));
+	}
+}
+
+/** The client's note rules (noteWrites.ts) on a row about to be signed. */
+function requireNoteRow(ctx: NoteDialogContext, readyRow: ReadyRowIntent): void {
+	const check = checkNoteRow(ctx, readyRow.relation, readyRow.row);
+	if (!check.ok) throw Object.assign(new Error(`A note does not take this row (${check.reason})`), { permanent: true });
+}
+
+async function materializeNoteMessage(payload: MessageIntentPayload, token: SessionToken): Promise<ReadyRowIntent> {
+	const ctx = noteContextFor(payload);
+	await ensureNoteDialogKey(ctx, payload.ownerHash, token);
+	assertSessionUnchanged(token, 'materializeNoteMessage:afterKeyPublish');
+	const message = await buildNoteMessageRow(ctx, {
+		messageId: payload.messageId,
+		parts: payload.parts,
+		refs: payload.observedTails,
+		ownerTimestamp: payload.ownerTimestamp,
+	}, dialogRowCrypto);
+	assertSessionUnchanged(token, 'materializeNoteMessage:afterEncrypt');
+	const readyRow: ReadyRowIntent = { kind: 'ready-row', relation: 'dialog_messages', mutationType: 'insert', signer: NOTES_SIGNER, row: unsignedRow(message) };
+	requireNoteRow(ctx, readyRow);
+	return readyRow;
+}
+
 async function materializeNewMessage(
 	payload: MessageIntentPayload,
 	token: SessionToken
 ): Promise<ReadyRowIntent> {
+	if (payload.noteId !== undefined) return materializeNoteMessage(payload, token);
 	await ensureOwnDialogKeyPublished(payload.peerHash, payload.dialogHash, payload.ownerHash, token);
 	assertSessionUnchanged(token, 'materializeMessageIntent:afterKeyPublish');
 	const myKey = await ownSenderMsgKey(payload.peerHash);

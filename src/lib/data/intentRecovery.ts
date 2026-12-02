@@ -12,6 +12,8 @@ import {
 	type StorageIntentPayload,
 } from './storageIntent';
 import type { ContentPart } from '@buckitup/pq-client/content';
+import { derivedSigner, type DerivedSigner } from './sessionIdentities';
+import { markSignedRows } from './noteDialogs';
 
 export interface SignedMutationRecord {
 	type?: string;
@@ -28,6 +30,8 @@ export interface ReadyRowIntent {
 	purpose?: string;
 	fileIds?: string[];
 	entityKey?: string;
+	/** The identity derived from the account that signs the row and proves its request; the account when absent. */
+	signer?: DerivedSigner;
 }
 
 export interface MessageIntentPayload {
@@ -40,6 +44,8 @@ export interface MessageIntentPayload {
 	ownerTimestamp: number;
 	parts: ContentPart[];
 	observedTails: Record<string, string>;
+	/** A message of this note of the account, written by its notes identity; a contact dialog when absent. */
+	noteId?: string;
 }
 
 export interface MessageRevisionIntentPayload {
@@ -163,8 +169,15 @@ export function withIntentEntityLock<T>(payload: unknown, fn: () => Promise<T>):
 	return queuedLock(entityQueues, key, `buckitup-intent-entity:${key}`, () => fn());
 }
 
-function buildSignedMutation(intent: ReadyRowIntent, signSkey: Uint8Array): SignedMutationRecord {
-	return rowMutation(intent.relation, signRow(intent.relation, intent.row, signSkey), intent.mutationType ?? 'insert');
+/** Signed by the account's key, or by the derived identity the intent names (a copy of its key, wiped after). */
+async function buildSignedMutation(intent: ReadyRowIntent, signSkey: Uint8Array, account: string): Promise<SignedMutationRecord> {
+	if (!intent.signer) return rowMutation(intent.relation, signRow(intent.relation, intent.row, signSkey), intent.mutationType ?? 'insert');
+	const key = await derivedSigner(account, intent.signer).signingKey();
+	try {
+		return rowMutation(intent.relation, signRow(intent.relation, intent.row, key), intent.mutationType ?? 'insert');
+	} finally {
+		key.fill(0);
+	}
 }
 
 const pendingSignAndDispatch = new Map<string, Promise<DeliveryHandle>>();
@@ -217,6 +230,8 @@ async function signAndDispatchIntentUnguarded(
 	}
 	const userHash = persisted.userHash;
 	const stored = persisted.intent as Record<string, unknown>;
+	// A note's row, recovered before any note is opened: its dialog is a note's (noteDialogs.ts).
+	markSignedRows([{ modified: intent.row }], intent.signer);
 
 	if (stored.resolved === true) {
 		return handleForOutboxId((stored.ref as string | null) ?? null, userHash);
@@ -259,7 +274,7 @@ async function signAndDispatchIntentUnguarded(
 		if (opts.token && !sameSessionToken(opts.token, currentSessionToken())) {
 			throw new SessionFencedError(`signAndDispatchIntent: the session changed before intent ${intentId} was signed`);
 		}
-		mutation = buildSignedMutation(intent, signSkey);
+		mutation = await buildSignedMutation(intent, signSkey, userHash);
 		if (!opts.token || sameSessionToken(opts.token, currentSessionToken())) {
 			opts.onSigned?.(mutation as { changes?: Record<string, unknown> });
 		}
@@ -275,6 +290,7 @@ async function signAndDispatchIntentUnguarded(
 			sourceIntentId: intentId,
 			excludeFromDependencies: opts.excludeFromDependencies,
 			...(intent.fileIds?.length ? { fileIds: intent.fileIds } : {}),
+			...(intent.signer ? { signer: intent.signer } : {}),
 			onDurable: async (outboxId) => {
 				if (opts.token && !sameSessionToken(opts.token, currentSessionToken())) {
 					throw new SessionFencedError(`signAndDispatchIntent: the session changed before intent ${intentId} was linked to its outbox entry`);

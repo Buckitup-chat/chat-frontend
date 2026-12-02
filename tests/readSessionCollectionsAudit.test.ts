@@ -384,3 +384,95 @@ describe('G. parked streams recover when the gate stops requiring a session', ()
 		}
 	});
 });
+
+describe('N. a note\'s reads carry no credential of the account', () => {
+	const NOTE_DIALOG = 'di_' + 'd'.repeat(128);
+	const NOTES_IDENTITY = 'u_' + 'b'.repeat(128);
+	const dialogOpts = (table: string, dialogHash: string) =>
+		captured.find((o) => o.shapeOptions?.params?.table === table && o.shapeOptions.params.where === `dialog_hash = '${dialogHash}'`);
+
+	it('N1 a note\'s dialog shapes send no bearer, while the account holds one for every dialog table', async () => {
+		const { getDialogCollections } = await import('@/lib/data/collections');
+		const { markNoteDialog } = await import('@/lib/data/noteDialogs');
+		markNoteDialog(NOTE_DIALOG);
+		getDialogCollections(DIALOG);
+		getDialogCollections(NOTE_DIALOG);
+
+		for (const table of Object.keys(SERVER_TABLE_SHAPES).filter((t) => t.startsWith('dialog_'))) {
+			await dialogOpts(table, DIALOG).shapeOptions.onError(await errorFor(table));
+			// the contact dialog reads with the account's session; the note never does
+			expect(dialogOpts(table, DIALOG).shapeOptions.headers.Authorization(), table).toMatch(/^Bearer tok-/);
+			expect(dialogOpts(table, NOTE_DIALOG).shapeOptions.headers.Authorization(), table).toBe('');
+		}
+	});
+
+	it('N2 a refused read of a note\'s dialog opens no session of the account: it stops, unavailable', async () => {
+		const { getDialogCollections } = await import('@/lib/data/collections');
+		const { markNoteDialog } = await import('@/lib/data/noteDialogs');
+		markNoteDialog(NOTE_DIALOG);
+		getDialogCollections(NOTE_DIALOG);
+
+		for (const table of Object.keys(SERVER_TABLE_SHAPES).filter((t) => t.startsWith('dialog_'))) {
+			const retry = await dialogOpts(table, NOTE_DIALOG).shapeOptions.onError(await errorFor(table));
+			expect(retry, table).toBeUndefined();
+		}
+		expect(opens()).toEqual([]);
+	});
+
+	it('N4 a reload\'s replay confirms a note\'s row against its dialog with no bearer, before any note is opened', async () => {
+		// a fresh module graph: what a reload leaves — no note opened, the account holding a token for every dialog table
+		const { getDialogCollections } = await import('@/lib/data/collections');
+		const { isNoteDialog } = await import('@/lib/data/noteDialogs');
+		getDialogCollections(DIALOG);
+		for (const table of Object.keys(SERVER_TABLE_SHAPES).filter((t) => t.startsWith('dialog_'))) {
+			await dialogOpts(table, DIALOG).shapeOptions.onError(await errorFor(table));
+		}
+		expect(isNoteDialog(NOTE_DIALOG)).toBe(false);
+
+		// the outbox replays a key row the notes identity signed; on a 409 the sender confirms it against the server
+		const { derivedRowAppliedOnServer } = await import('@/lib/data/confirm');
+		const row = { dialog_hash: NOTE_DIALOG, sender_hash: NOTES_IDENTITY, peer_hash: 'u_' + 'f'.repeat(128), deleted_flag: false, sign_b64: 'c2ln' };
+		await derivedRowAppliedOnServer({ type: 'insert', syncMetadata: { relation: 'dialog_keys' }, modified: row });
+
+		expect(isNoteDialog(NOTE_DIALOG)).toBe(true);
+		expect(dialogOpts('dialog_keys', NOTE_DIALOG).shapeOptions.headers.Authorization()).toBe('');
+		expect(dialogOpts('dialog_keys', DIALOG).shapeOptions.headers.Authorization()).toMatch(/^Bearer tok-/);
+	}, 15_000);
+
+	it('N5 a reload\'s replay reconciles a derived identity\'s rows as a note\'s, and an account\'s as its own', async () => {
+		const { getDialogCollections } = await import('@/lib/data/collections');
+		const { isNoteDialog } = await import('@/lib/data/noteDialogs');
+		getDialogCollections(DIALOG);
+		await dialogOpts('dialog_messages', DIALOG).shapeOptions.onError(await errorFor('dialog_messages'));
+		const { reconcileAccepted } = await import('@/lib/data/coordinator');
+		const message = (dialogHash: string, sender: string) => [{
+			type: 'insert', syncMetadata: { relation: 'dialog_messages' },
+			modified: { dialog_hash: dialogHash, sender_hash: sender, message_id: 'dmsg_x', sign_b64: 'c2ln', sign_hash: 'dms_' + '1'.repeat(128) },
+		}];
+
+		await reconcileAccepted(message(DIALOG, 'u_' + 'a'.repeat(128)), null, { recordAcceptedSnapshot: false });
+		await reconcileAccepted(message(NOTE_DIALOG, NOTES_IDENTITY), null, { recordAcceptedSnapshot: false, derived: true });
+
+		expect(isNoteDialog(DIALOG)).toBe(false);
+		expect(isNoteDialog(NOTE_DIALOG)).toBe(true);
+		getDialogCollections(NOTE_DIALOG);
+		expect(dialogOpts('dialog_messages', NOTE_DIALOG).shapeOptions.headers.Authorization()).toBe('');
+		expect(dialogOpts('dialog_messages', DIALOG).shapeOptions.headers.Authorization()).toMatch(/^Bearer tok-/);
+	});
+
+	it('N3 whether the server holds a derived identity\'s card is read with no bearer, even while the account holds one', async () => {
+		const { getUserCardsCollection } = await import('@/lib/data/collections');
+		getUserCardsCollection();
+		await optsFor('user_cards').shapeOptions.onError(await errorFor('user_cards'));
+		expect(optsFor('user_cards').shapeOptions.headers.Authorization()).toMatch(/^Bearer tok-/);
+		const opened = opens().length;
+
+		const { serverHoldsCard } = await import('@/lib/data/ingest');
+		// refused without a session, it tells nothing: no
+		await expect(serverHoldsCard(NOTES_IDENTITY)).resolves.toBe(false);
+		const cardReads = requests.filter((r) => r.url.includes('table=user_cards') && r.url.includes(NOTES_IDENTITY));
+		expect(cardReads.length).toBeGreaterThan(0);
+		expect(cardReads.every((r) => !r.authorization)).toBe(true);
+		expect(opens().length).toBe(opened);
+	});
+});

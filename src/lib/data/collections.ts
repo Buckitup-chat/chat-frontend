@@ -28,6 +28,7 @@ import type {
 import { electricUrl } from './shapeRead';
 import { FetchError } from '@electric-sql/client';
 import { bearerFor, handleShapeAuth401, whenSignedIn } from './readSession';
+import { isNoteDialog } from './noteDialogs';
 import { isShapeBlocked, markShapeUnblocked, waitForUnblock } from './accessGate';
 
 // Electric serializes Postgres bigint (int8) as string; timestamps fit in 2^53.
@@ -57,7 +58,7 @@ const assertUserHash = (value: string): string => {
 
 const shapeDefaults = { parser, runtimeVisibility: alwaysActiveVisibility };
 
-const gatedStream = (link: ShapeLink, table: string, fetchClient: typeof fetch = link.fetchClient) => {
+const gatedStream = (link: ShapeLink, table: string, fetchClient: typeof fetch = link.fetchClient, noAccountSession: () => boolean = () => false) => {
 	let parkedOn: string | null = null;
 	return {
 		fetchClient: (async (input, init) => {
@@ -69,6 +70,12 @@ const gatedStream = (link: ShapeLink, table: string, fetchClient: typeof fetch =
 			return response;
 		}) as typeof fetch,
 		onError: async (error: Error) => {
+			// A shape the account's sessions must not open (a note's dialog):
+			// refused, it is unavailable, and stops.
+			if (error instanceof FetchError && error.status === 401 && noAccountSession()) {
+				link.report();
+				return;
+			}
 			if (error instanceof FetchError && error.status === 401) {
 				const json = error.json as { error?: string; shape?: string } | undefined;
 				if (json?.error === 'read_session_required' && json.shape) {
@@ -317,12 +324,13 @@ export interface DialogCollections {
 	receipts: ReturnType<typeof buildDialogCollections>['receipts'];
 }
 
+// A note's dialog is read with no credential of the account (noteDialogs.ts).
 const dialogShape = (table: string, dialogHash: string, link: ShapeLink) => ({
 	url: electricUrl('/shapes'),
 	params: { table, where: `dialog_hash = '${assertDialogHash(dialogHash)}'` },
 	...shapeDefaults,
-	headers: { Authorization: () => bearerFor(table) },
-	...gatedStream(link, table),
+	headers: { Authorization: () => (isNoteDialog(dialogHash) ? '' : bearerFor(table)) },
+	...gatedStream(link, table, link.fetchClient, () => isNoteDialog(dialogHash)),
 });
 
 const buildDialogCollections = (dialogHash: string) => {
