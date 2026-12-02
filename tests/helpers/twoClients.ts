@@ -35,11 +35,17 @@ export interface Server {
 	proofs: ServerProof[];
 	listeners: Set<RowListener>;
 	held: Map<Relation, Set<string>>;
+	/** Relations whose shapes show a copy taken at `freeze`, and never catch up until `thaw`. */
+	frozen: Map<Relation, Map<string, Row>>;
 	reject: ((relation: Relation, row: Row) => ApplyResult | null | undefined) | null;
 	route: ((url: string, init?: FetchArgs[1]) => Promise<Response | undefined> | Response | undefined) | null;
 	reset(): void;
 	hold(relation: Relation): void;
 	release(relation: Relation): void;
+	// A persisted shape that is still connecting: its old rows are read, it is
+	// neither live nor failed, and it catches up at `thaw`.
+	freeze(relation: Relation): void;
+	thaw(relation: Relation): void;
 	isHidden(relation: Relation, row: Row): boolean;
 	table<R extends Relation>(relation: R): Map<string, RowOf[R]>;
 	apply(relation: Relation, type: string, row: Row): ApplyResult;
@@ -100,9 +106,10 @@ export const server = (G.server ??= {
 	proofs: [] as ServerProof[],
 	listeners: new Set(),
 	held: new Map(),
+	frozen: new Map(),
 	reject: null,
 	route: null,
-	reset() { this.tables = new Map(); this.posts = []; this.proofs = []; this.listeners = new Set(); this.held = new Map(); this.reject = null; this.route = null; },
+	reset() { this.tables = new Map(); this.posts = []; this.proofs = []; this.listeners = new Set(); this.held = new Map(); this.frozen = new Map(); this.reject = null; this.route = null; },
 	hold(relation) { if (!this.held.has(relation)) this.held.set(relation, new Set()); },
 	release(relation) {
 		const keys = this.held.get(relation);
@@ -111,6 +118,11 @@ export const server = (G.server ??= {
 			const row = this.table(relation).get(key);
 			if (row) for (const l of this.listeners) l(relation, row);
 		}
+	},
+	freeze(relation) { this.frozen.set(relation, new Map(this.table(relation))); },
+	thaw(relation) {
+		this.frozen.delete(relation);
+		for (const r of [...reconnects]) r();
 	},
 	isHidden(relation, row) { return this.held.get(relation)?.has(PK[relation](row as never)) ?? false; },
 	table(relation) {
@@ -191,14 +203,16 @@ const view = (relation: Relation, scope: (r: Row) => boolean = () => true, repor
 		started = true;
 		if (net.mode !== 'online') report();
 	};
-	const rowsNow = () => [...server.table(relation).values()].filter((r) => scope(r) && !server.isHidden(relation, r));
+	const tableNow = () => server.frozen.get(relation) ?? server.table(relation);
+	const connecting = () => server.frozen.has(relation);
+	const rowsNow = () => [...tableNow().values()].filter((r) => scope(r) && !server.isHidden(relation, r));
 	const hasRows = () => net.mode === 'online' || net.mode === 'offline-warm';
 	const upToDate = () => {
 		for (const m of [...matchers]) if (m.fn({ headers: { control: 'up-to-date' } })) { matchers.delete(m); m.resolve(true); }
 		for (const p of [...preloads]) { preloads.delete(p); p(); }
 	};
 	server.listeners.add((rel, row) => {
-		if (net.mode === 'online' && rel === relation && scope(row)) for (const cb of listeners) cb([{ type: 'insert', key: PK[relation](row as never), value: row }]);
+		if (net.mode === 'online' && !connecting() && rel === relation && scope(row)) for (const cb of listeners) cb([{ type: 'insert', key: PK[relation](row as never), value: row }]);
 	});
 	reconnects.add(() => {
 		for (const cb of listeners) cb(rowsNow().map((value) => ({ type: 'insert', key: PK[relation](value as never), value })));
@@ -207,13 +221,13 @@ const view = (relation: Relation, scope: (r: Row) => boolean = () => true, repor
 	return {
 		preload(): Promise<void> {
 			start();
-			if (net.mode === 'online') return Promise.resolve();
+			if (net.mode === 'online' && !connecting()) return Promise.resolve();
 			if (net.mode === 'error-ready') return Promise.resolve();
 			return new Promise((resolve) => preloads.add(resolve));
 		},
 		get(key: string) {
 			if (!hasRows()) return undefined;
-			const row = server.table(relation).get(key);
+			const row = tableNow().get(key);
 			return row && scope(row) && !server.isHidden(relation, row) ? row : undefined;
 		},
 		get toArray() { return hasRows() ? rowsNow() : []; },
@@ -225,7 +239,7 @@ const view = (relation: Relation, scope: (r: Row) => boolean = () => true, repor
 		},
 		utils: {
 			awaitMatch(fn: (message: unknown) => boolean, _timeout?: number): Promise<boolean> {
-				if (net.mode === 'online' && fn({ headers: { control: 'up-to-date' } })) return Promise.resolve(true);
+				if (net.mode === 'online' && !connecting() && fn({ headers: { control: 'up-to-date' } })) return Promise.resolve(true);
 				return new Promise((resolve) => matchers.add({ fn, resolve }));
 			},
 		},

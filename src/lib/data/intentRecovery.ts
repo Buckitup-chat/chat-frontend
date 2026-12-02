@@ -57,6 +57,8 @@ export interface MessageRevisionIntentPayload {
 	ownerHash: string;
 	parts?: ContentPart[];
 	observedTails: Record<string, string>;
+	/** A revision of a message of this note of the account, by its notes identity; a contact dialog when absent. */
+	noteId?: string;
 }
 
 export interface ReactionIntentPayload {
@@ -422,6 +424,32 @@ async function handOverDurably(intentId: string, readyRow: ReadyRowIntent, signS
  * unsigned intents of the same entity captured before `intentId`, so a later
  * action never goes out ahead of an earlier one whichever path runs it.
  */
+const isRefusedNoteRevision = (payload: unknown, e: unknown): boolean => {
+	const stored = payload as { kind?: unknown; noteId?: unknown } | null;
+	return (stored?.kind === 'edit' || stored?.kind === 'delete') && stored.noteId !== undefined
+		&& (e as { permanent?: unknown } | null)?.permanent === true;
+};
+
+/**
+ * Builds a stored dialog intent. A note's revision the client refuses for
+ * good (a retracted message, a row that is not the note's) is settled as
+ * `refused` before the refusal is rethrown: no recovery builds it again, and
+ * the later writes of its message are not held behind it.
+ */
+export async function materializeOrSettle(
+	intentId: string,
+	payload: DialogIntentPayload,
+	token: SessionToken,
+	materialize: (payload: DialogIntentPayload, token: SessionToken) => Promise<ReadyRowIntent | null>,
+): Promise<ReadyRowIntent | null> {
+	try {
+		return await materialize(payload, token);
+	} catch (e) {
+		if (isRefusedNoteRevision(payload, e)) await resolveIntent(intentId, { outcome: 'refused' });
+		throw e;
+	}
+}
+
 export async function handOverEarlierOfEntity(
 	intentId: string,
 	payload: unknown,
@@ -441,7 +469,13 @@ export async function handOverEarlierOfEntity(
 			continue;
 		}
 		if (!materialize || !isUnsignedDialogIntent(earlier.intent)) continue;
-		const readyRow = await materialize(earlier.intent, token);
+		let readyRow: ReadyRowIntent | null;
+		try {
+			readyRow = await materializeOrSettle(earlier.id, earlier.intent, token, materialize);
+		} catch (e) {
+			if (isRefusedNoteRevision(earlier.intent, e)) continue;
+			throw e;
+		}
 		if (readyRow === null) {
 			await resolveIntent(earlier.id, { outcome: 'noop' });
 			continue;
@@ -525,10 +559,14 @@ export async function recoverIntents(
 					let readyRow: ReadyRowIntent | null;
 					try {
 						await handOverEarlierOfEntity(entry.id, current, token, signSkey, materialize);
-						readyRow = await materialize(current as DialogIntentPayload, token);
+						readyRow = await materializeOrSettle(entry.id, current as DialogIntentPayload, token, materialize);
 					} catch (e) {
 						if (e instanceof VaultLockedError) {
 							await awaitUnlock(entry, e);
+							return 'next';
+						}
+						if (isRefusedNoteRevision(current, e)) {
+							console.warn('[intents] a note\'s revision is refused for good and settled; it is not built again:', entry.id, e);
 							return 'next';
 						}
 						throw e;

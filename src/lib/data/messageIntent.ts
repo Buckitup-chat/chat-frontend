@@ -7,7 +7,10 @@ import { readCachedCard } from './userCardsCache';
 import { settled } from './shapeLink';
 import { verifyUserCard } from '@buckitup/pq-client/verifyCard';
 import { enqueueIntent } from './intents';
-import { intentEntityKey, signAndDispatchIntent, type DialogIntentPayload, type MessageIntentPayload, type ReadyRowIntent } from './intentRecovery';
+import {
+	intentEntityKey, signAndDispatchIntent,
+	type DialogIntentPayload, type MessageIntentPayload, type MessageRevisionIntentPayload, type ReadyRowIntent,
+} from './intentRecovery';
 import type { SessionToken } from './outbox';
 import { pinActiveSession, assertSessionUnchanged, SessionFencedError } from './sessionGuard';
 import { VaultLockedError } from './keyCustody';
@@ -17,7 +20,9 @@ import type { UserCardRow } from '@buckitup/pq-client/types';
 import { EncryptionManagerPQ } from '@/libs/EncryptionManagerPQ';
 import { decodeHexOrBase64 } from '@/libs/enigma';
 import { fileRefsOf, type ContentPart } from '@buckitup/pq-client/content';
-import { buildNoteDialogKeyRow, buildNoteMessageRow, type NoteDialogContext } from '@buckitup/pq-client/noteDialog';
+import {
+	buildNoteDialogKeyRow, buildNoteEditRow, buildNoteMessageRow, buildNoteRetractionRow, type NoteDialogContext,
+} from '@buckitup/pq-client/noteDialog';
 import { ensureDerivedCard, type DerivedCard } from '@/lib/notes/derivedCard';
 import { checkNoteRow } from '@/lib/notes/noteWrites';
 import { pendingCardWrites } from './outbox';
@@ -208,20 +213,67 @@ async function ownPendingRowOf(relation: string, entityKey: string, owner: strin
 	return best;
 }
 
+// How long a revision waits for its dialog's shape to go live before it
+// builds on the rows already known here.
+const LIVE_BASE_WAIT_MS = 5_000;
+
+const liveWithin = async (coll: Parameters<typeof settled>[0], ms: number): Promise<boolean> => {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const state = await Promise.race([
+		settled(coll),
+		new Promise<{ state: 'failed' }>((resolve) => { timer = setTimeout(() => resolve({ state: 'failed' }), ms); }),
+	]).finally(() => clearTimeout(timer));
+	return state.state === 'live';
+};
+
+// `knownFirst`: the shape is waited for while it may still go live
+// (LIVE_BASE_WAIT_MS), so the base is the latest verified revision; when it
+// fails or stays behind, as it does offline, a row already known here
+// (verified on the shape, or own) is the base. The shape is waited for
+// without a bound only when no row is known.
 export async function trustedRowBase(
 	relation: 'dialog_messages' | 'dialog_message_reactions',
 	entityKey: string,
 	owner: string,
 	dialogHash: string,
+	opts: { knownFirst?: boolean } = {},
 ): Promise<Row | null> {
 	const { getAccepted, freshestOf } = await import('./acceptedSnapshot');
 	const colls = getDialogCollections(dialogHash);
 	const coll = (relation === 'dialog_messages' ? colls.messages : colls.reactions) as unknown as { preload?: () => Promise<void>; get(k: string): unknown };
+	const read = async (): Promise<Row | null> => {
+		const shapeRow = (coll.get(entityKey) ?? null) as Row | null;
+		const verified = shapeRow && (await verifyReplicatedRow(relation, shapeRow, getVerifiedSignPkey)).status === 'verified' ? shapeRow : null;
+		const own = freshestOf(await getAccepted(relation, entityKey, owner), await ownPendingRowOf(relation, entityKey, owner));
+		return freshestOf(verified, own);
+	};
+	if (opts.knownFirst) {
+		if (await liveWithin(coll as unknown as Parameters<typeof settled>[0], LIVE_BASE_WAIT_MS)) return read();
+		const known = await read();
+		if (known) return known;
+	}
 	await coll.preload?.().catch(() => {});
-	const shapeRow = (coll.get(entityKey) ?? null) as Row | null;
-	const verified = shapeRow && (await verifyReplicatedRow(relation, shapeRow, getVerifiedSignPkey)).status === 'verified' ? shapeRow : null;
-	const own = freshestOf(await getAccepted(relation, entityKey, owner), await ownPendingRowOf(relation, entityKey, owner));
-	return freshestOf(verified, own);
+	return read();
+}
+
+/**
+ * A note's message as this device knows it, for a revision: the latest
+ * verified on the note's shape once it is live, or the freshest known here —
+ * verified, or the notes identity's own still in the outbox — while it is not
+ * (trustedRowBase `knownFirst`). Null when unknown. Refused when the row is
+ * not this message of this note by the notes identity: a row found by its id
+ * alone may be another note's.
+ */
+export async function noteMessageBase(
+	note: { dialogHash: string; authorHash: string },
+	messageId: string,
+	owner: string,
+): Promise<Row | null> {
+	const base = await trustedRowBase('dialog_messages', messageId, owner, note.dialogHash, { knownFirst: true });
+	if (base && (base.message_id !== messageId || base.dialog_hash !== note.dialogHash || base.sender_hash !== note.authorHash)) {
+		throw Object.assign(new Error(`Message ${messageId} is not a message of this note`), { permanent: true });
+	}
+	return base;
 }
 
 const dialogRowCrypto: DialogRowCrypto = { encrypt: encryptContent, wrap: wrapSenderMsgKey };
@@ -261,6 +313,7 @@ async function materializeUnkeyed(
 			return materializeNewMessage(payload, token);
 		case 'edit':
 		case 'delete': {
+			if (payload.noteId !== undefined) return materializeNoteRevision(payload, token);
 			const myKey = await ownSenderMsgKey(payload.peerHash);
 			assertSessionUnchanged(token, 'materializeMessageIntent:afterKeyDerive');
 			const base = await trustedRowBase('dialog_messages', payload.messageId, payload.ownerHash, payload.dialogHash);
@@ -338,7 +391,7 @@ async function materializeUnkeyed(
 const NOTES_SIGNER: DerivedSigner = { kind: 'notes' };
 
 /** The note's context for this session (EncryptionManagerPQ.noteDialog), checked against what the intent recorded. */
-function noteContextFor(payload: MessageIntentPayload): NoteDialogContext {
+function noteContextFor(payload: MessageIntentPayload | MessageRevisionIntentPayload): NoteDialogContext {
 	const em = EncryptionManagerPQ.getInstance() as unknown as { noteDialog(noteId: string): NoteDialogContext };
 	const ctx = em.noteDialog(payload.noteId!);
 	if (ctx.dialogHash !== payload.dialogHash || ctx.peerHash !== payload.peerHash) {
@@ -422,6 +475,40 @@ async function materializeNoteMessage(payload: MessageIntentPayload, token: Sess
 	}, dialogRowCrypto);
 	assertSessionUnchanged(token, 'materializeNoteMessage:afterEncrypt');
 	const readyRow: ReadyRowIntent = { kind: 'ready-row', relation: 'dialog_messages', mutationType: 'insert', signer: NOTES_SIGNER, row: unsignedRow(message) };
+	requireNoteRow(ctx, readyRow);
+	return readyRow;
+}
+
+/**
+ * An edit or retraction of a note's message, by the notes identity, over its
+ * trusted base (noteMessageBase): the verified row on the server, or its own
+ * still in the outbox (a derived signer's rows keep no accepted snapshot). A retracted
+ * message takes no edit, and retracting it again changes nothing.
+ */
+async function materializeNoteRevision(payload: MessageRevisionIntentPayload, token: SessionToken): Promise<ReadyRowIntent | null> {
+	const ctx = noteContextFor(payload);
+	const base = await noteMessageBase(ctx, payload.messageId, payload.ownerHash);
+	assertSessionUnchanged(token, 'materializeNoteRevision:afterBase');
+	if (!base) {
+		throw new Error(`materializeMessageIntent: no own revision of ${payload.messageId} to build on yet — the ${payload.kind} waits for recovery`);
+	}
+	if (base.deleted_flag) {
+		if (payload.kind === 'delete') return null;
+		throw Object.assign(new Error('This message was deleted: the edit was not sent'), { permanent: true });
+	}
+	const revisionBase = {
+		message_id: payload.messageId,
+		dialog_hash: payload.dialogHash,
+		sender_hash: ctx.authorHash,
+		sign_hash: base.sign_hash as string,
+		owner_timestamp: base.owner_timestamp as number,
+	};
+	const ownerTimestamp = nextOwnerTimestamp(Number(base.owner_timestamp));
+	const revision = payload.kind === 'edit'
+		? await buildNoteEditRow(ctx, revisionBase, { parts: payload.parts ?? [], refs: payload.observedTails, ownerTimestamp }, dialogRowCrypto)
+		: await buildNoteRetractionRow(ctx, revisionBase, { refs: payload.observedTails, ownerTimestamp }, dialogRowCrypto);
+	assertSessionUnchanged(token, 'materializeNoteRevision:afterEncrypt');
+	const readyRow: ReadyRowIntent = { kind: 'ready-row', relation: 'dialog_messages', mutationType: 'update', signer: NOTES_SIGNER, row: unsignedRow(revision) };
 	requireNoteRow(ctx, readyRow);
 	return readyRow;
 }

@@ -20,7 +20,7 @@ your other devices.").
 | PR 1: session identities and per-signer outbox | Merged, #89 |
 | Review follow-ups of PR 1 | Issue #107. Items 2, 4, 5 merged in #130: fresh owner/server-card checks before replay, quarantined-card queue checks, and distinct device-read failure outcomes. Item 1 merged in #151. Item 3 is decided, below |
 | Note dialog contexts in the session | `EncryptionManagerPQ.noteDialog`, `recoveredNoteDialog`, bound to the session; `noteWrites.ts` `checkNoteRow` |
-| PR 2: notes dialogs in `dialogs.store` | Reading and sending text done; editing and retracting a message to do |
+| PR 2: notes dialogs in `dialogs.store` | Reading, sending text, editing and retracting a message done |
 | PR 3: the note list | To do |
 | PR 4: UI | To do |
 | PR 5: guarded mode | To do |
@@ -108,6 +108,41 @@ A key another device of the account published first: every device wraps the
 same `sender_msg_key`, so `derivedRowAppliedOnServer` takes a verified live key
 of the same author to the same peer as this device's live insert. Any other
 change of a key stands only as the exact row.
+
+### Editing and retracting a message
+
+`editMessage({ noteId }, messageId, text)` and `deleteMessage({ noteId },
+messageId)` store a durable revision intent that records the note id. An edit
+is text only and is the new text, so it never reads the current content. The
+revision (`messageIntent.ts` `materializeNoteRevision`) is
+`buildNoteEditRow` or `buildNoteRetractionRow` over the message's base,
+checked by `checkNoteRow` and signed by the notes identity through the
+account's outbox, after any write of the message still queued.
+
+**The base** (`noteMessageBase`) is the message as this device knows it. The
+revision waits up to 5 seconds for the note's shape to go live and then takes
+the latest verified revision. When the shape fails or stays behind, as it does
+offline, it takes the freshest row known here: verified on the shape, or the
+notes identity's own still in the outbox. It waits for the shape without a
+bound only when no row is known. The base must be that message of that note by
+the notes identity, checked when the revision is stored and again when it is
+built: every note of the account has the same author, and a queued row is
+found by its message id alone.
+
+**Rules.** A retracted message takes no edit: refused when the edit is
+stored, including after a retraction stored and not yet built. Retracting it
+again sends nothing.
+
+**What the call returns.** `dispatched` once the server took it;
+`queued` once it is stored and waits to go: behind an earlier write of its
+message, offline, or after a failed attempt the outbox retries;
+`awaiting_approval` and `awaiting_unlock` as for a contact. It rejects only
+when nothing is left to send.
+
+**Refused for good.** A revision the client refuses when it is built (the
+message was retracted meanwhile, or the row is not the note's) is settled as
+`refused` (`intentRecovery.ts` `materializeOrSettle`): recovery does not build
+it again, and the later writes of its message are not held behind it.
 
 ### Reads
 
