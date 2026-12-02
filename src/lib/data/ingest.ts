@@ -21,7 +21,7 @@ import { markSignedRows, noteWriteRefusal } from './noteDialogs';
 import {
 	enqueue, stopDrainLoop as stopOutboxLoop, awaitEntryOutcome, dependencyBlockFor, wakeAccountSender, releaseNetworkBackoffs,
 	approvalHeldShapes, approvalProbeCandidate, sendApprovalProbe, onApprovalHeldChange, AWAITING_APPROVAL_MESSAGE, AWAITING_OWNER_MESSAGE,
-	awaitDeliveryVerdict, submitEntryToSender, SessionFencedError, dependencyCandidates, DependencyDiscoveryError,
+	awaitDeliveryVerdict, submitEntryToSender, SessionFencedError, dependencyCandidates, DependencyDiscoveryError, wakeOutbox,
 	type HeldReason, type DeliveryVerdict, type DiscoveryOutcome, type EntryOutcome, type OutboxEntry,
 } from './outbox';
 import { setWriteProber, syncBlockedWrites } from './accessGate';
@@ -282,6 +282,8 @@ export interface LiveSendOptions {
 	fileIds?: string[];
 	/** The write is signed by this identity derived from the open account, not by the account. */
 	signer?: DerivedSigner;
+	/** A notes-list write: the changes its row was planned from, kept on the outbox entry. */
+	notesOps?: unknown[];
 }
 
 export async function sendMutationsAndAwaitShape(
@@ -307,7 +309,11 @@ export async function sendMutationsAndAwaitShape(
 	} catch (e) {
 		discovery = { kind: 'blocked', block: dependencyBlockFor(e, { kind: 'discovery', observedKeys: null }) };
 	}
-	const extra = { ...(opts.fileIds?.length ? { fileIds: opts.fileIds } : {}), ...(opts.signer ? { signer: opts.signer } : {}) };
+	const extra = {
+		...(opts.fileIds?.length ? { fileIds: opts.fileIds } : {}),
+		...(opts.signer ? { signer: opts.signer } : {}),
+		...(opts.notesOps?.length ? { notesOps: opts.notesOps } : {}),
+	};
 	const outboxId = await enqueue(mutations, owner, discovery.kind === 'blocked'
 		? { discoveryBlocked: discovery.block, sourceIntentId: opts.sourceIntentId, observeAttempt: true, ...extra }
 		: { dependsOn: discovery.dependsOn, sourceIntentId: opts.sourceIntentId, observeAttempt: true, ...extra });
@@ -393,6 +399,50 @@ async function markQueuedNotes(account: string, signingKey: SigningKeySource): P
 	for (const e of entries) markSignedRows(e.mutations, e.signer);
 }
 
+/** How long a notes-list write waits for the user-storage shape to go live before this attempt waits instead. */
+const NOTES_ROW_LIVE_WAIT_MS = 5_000;
+
+/**
+ * A notes-list row goes only while it is still planned against the slot's
+ * latest revision: its parent is the revision the server holds now, verified
+ * (the server checks only that the timestamp is newer, so an older plan would
+ * overwrite another device's change). Before every attempt — the first, a
+ * retry, after a reload. A row the server already holds, verified, goes and
+ * meets it: a sign_hash alone proves nothing, a forged row can carry it.
+ * While the latest revision cannot be read or verified the attempt waits; once
+ * another revision is the latest, the slot's undelivered notes writes are
+ * planned again from their changes (replanNotesWrites) and this row is dropped.
+ */
+async function requireNotesRowCurrent(account: string, mutations: unknown[]): Promise<void> {
+	const row = ((mutations[0] as { modified?: Record<string, unknown>; changes?: Record<string, unknown> } | undefined)?.modified
+		?? (mutations[0] as { changes?: Record<string, unknown> } | undefined)?.changes ?? {}) as { uuid?: string; sign_hash?: string | null; parent_sign_hash?: string | null };
+	const uuid = String(row.uuid ?? '');
+	const [{ getLiveServerStateWithin }, { verifyReplicatedRow }, { getVerifiedSignPkey }] = await Promise.all([
+		import('./userStorageBase'), import('./rowVerification'), import('./cardRegistry'),
+	]);
+	const live = await getLiveServerStateWithin(account, uuid, NOTES_ROW_LIVE_WAIT_MS);
+	if (live.state === 'unavailable') {
+		throw new IngestError('outbox: a notes-list write waits until the slot\'s latest revision can be read', { permanent: false });
+	}
+	const tip = live.state === 'found' ? live.row : null;
+	if (tip && (await verifyReplicatedRow('user_storage', tip as unknown as Record<string, unknown>, getVerifiedSignPkey)).status !== 'verified') {
+		throw new IngestError('outbox: a notes-list write waits until the slot\'s latest revision can be verified', { permanent: false });
+	}
+	if (tip && tip.sign_hash === row.sign_hash) return;
+	if ((tip?.sign_hash ?? null) === (row.parent_sign_hash ?? null)) return;
+	const { replanNotesWrites } = await import('./intentRecovery');
+	let replanned: boolean;
+	try {
+		replanned = await replanNotesWrites(account, uuid);
+	} catch (e) {
+		throw new IngestError(`outbox: a notes-list write planned against an older revision of the slot cannot be planned again now (${String((e as Error)?.message ?? e)})`, { permanent: false });
+	}
+	if (replanned) wakeOutbox(account);
+	throw new IngestError(replanned
+		? 'outbox: a notes-list write planned against an older revision of the slot is planned again'
+		: 'outbox: a notes-list write planned against an older revision of the slot waits to be planned again', { permanent: false });
+}
+
 const replaySend = (account: string, signingKey: SigningKeySource) => async (mutations: unknown[], entry?: OutboxEntry) => {
 	// Its confirmation reads the row's dialog: a note's is read as a note's (noteDialogs.ts).
 	markSignedRows(mutations, entry?.signer);
@@ -408,6 +458,7 @@ const replaySend = (account: string, signingKey: SigningKeySource) => async (mut
 	if (!signer && mutations.some(namesDialogOrPeer)) await markQueuedNotes(account, signingKey);
 	const refusal = noteWriteRefusal(mutations, entry?.signer);
 	if (refusal) throw new IngestError(`outbox: ${refusal}`, { permanent: true });
+	if (entry?.notesOps?.length && entry.relation === 'user_storage') await requireNotesRowCurrent(account, mutations);
 	if (signer && entry?.relation === 'user_cards') await requireOwnerOrCard(author);
 	const key = signer ? await signer.signingKey() : await resolveSigningKey(signingKey);
 	try {

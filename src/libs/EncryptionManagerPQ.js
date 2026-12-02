@@ -17,6 +17,10 @@ import { VaultLockedError } from '@/lib/data/keyCustody';
 import { holdSessionIdentities, isDerivedSigner, releaseSessionIdentities } from '@/lib/data/sessionIdentities';
 import { accountNotes } from '@buckitup/pq-client/notes';
 import { noteDialogContext, recoveredNoteDialogContext } from '@buckitup/pq-client/noteDialog';
+import { NOTES_SLOT } from '@buckitup/pq-client/notesList';
+
+/** Canonical uuid text: every slot address (slotId.ts) is one. */
+const SLOT_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 import { markNoteDialog, markNoteIdentity } from '@/lib/data/noteDialogs';
 import { signedUserCard, wipeIdentity } from '@buckitup/pq-client/derivedIdentity';
 import { generateIdentityKeys, cardKeyFields } from '@buckitup/pq-client/identity';
@@ -29,15 +33,15 @@ import {
 import { recoverIntents, signAndDispatchIntent } from '@/lib/data/intentRecovery';
 import { requestContactAccess, applyContactAccessIntent } from '@/lib/data/contactVouches';
 import { classifySlotPrior, contactsPriorOf } from '@buckitup/pq-client/contactAccess';
-import { getStorageRow, getKnownStorageRow, putStorageRow, putStorageJsonPatch, saveStorageJsonPatch, upsertStorageJsonPatch, upsertStorageRow } from '@/lib/data/userStorage';
-import { getLiveServerState, entityKeyFor } from '@/lib/data/userStorageBase';
+import { getStorageRow, getKnownStorageRow, putStorageRow, putStorageJsonPatch, saveStorageJsonPatch, saveStorageNotesOps, upsertStorageJsonPatch, upsertStorageRow } from '@/lib/data/userStorage';
+import { getLiveServerState, getLiveServerStateWithin, entityKeyFor } from '@/lib/data/userStorageBase';
 import { getAccepted } from '@/lib/data/acceptedSnapshot';
 import { verifyReplicatedRow } from '@/lib/data/rowVerification';
 import { getVerifiedSignPkey } from '@/lib/data/cardRegistry';
 import { SessionFencedError, pinActiveSession, assertSessionUnchanged } from '@/lib/data/sessionGuard';
 import { wireBool } from '@buckitup/pq-client/schema';
 import { obtainGalleryMapping, initialGalleryMapping } from '@/lib/avatars/galleryMapping';
-import { setStorageJsonCodec } from '@/lib/data/storageIntent';
+import { setStorageJsonCodec, NOTES_LIVE_WAIT_MS } from '@/lib/data/storageIntent';
 import { kvGet, kvSet, kvDelete } from '@/lib/data/localStore';
 import { publishVault, assertVaultReadableAnonymously } from '@/lib/recovery/vault';
 import { PASSKEY_RECOVERY_SLOT, recoverySalt, renewPasskeyRecoveryAtLogin } from '@/lib/recovery/passkeyRecovery';
@@ -2030,6 +2034,131 @@ export class EncryptionManagerPQ extends EventTarget {
     const value = await this.#readJsonAt(slotUuid, `The ${name} slot`, { strict: true });
     const status = ['awaiting-approval', 'awaiting-recovery', 'queued'].find((s) => statuses.includes(s)) ?? 'synced';
     return { value, status, prior };
+  }
+
+  /**
+   * A slot's row as this device can prove it: the server's latest verified
+   * revision, or this device's own newer copy of the slot. `absent` only when
+   * the server's live shape holds none, or a tombstone, and nothing newer of
+   * ours names one; `unavailable` when the shape is not live (waited for a
+   * bounded time) or its row does not verify, and nothing is known here.
+   */
+  async #provenSlotRow(userHash, uuid, assertCurrent) {
+    const known = await getKnownStorageRow(userHash, uuid);
+    assertCurrent();
+    const live = await getLiveServerStateWithin(userHash, uuid, NOTES_LIVE_WAIT_MS);
+    assertCurrent();
+    if (live.state === 'found') {
+      const verified = (await verifyReplicatedRow('user_storage', live.row, getVerifiedSignPkey)).status === 'verified';
+      assertCurrent();
+      if (verified) {
+        const latest = !known || Number(live.row.owner_timestamp) >= Number(known.owner_timestamp) ? live.row : known;
+        return wireBool(latest.deleted_flag) || !latest.value_b64 ? { state: 'absent' } : { state: 'found', row: latest };
+      }
+      return known ? { state: 'found', row: known } : { state: 'unavailable', reason: 'its revision on the server cannot be verified' };
+    }
+    if (live.state === 'absent') return known ? { state: 'found', row: known } : { state: 'absent' };
+    return known ? { state: 'found', row: known } : { state: 'unavailable', reason: 'the server cannot be read now and this device holds no copy' };
+  }
+
+  /**
+   * Where the account record says the notes slot is: `named` with its uuid,
+   * `none` when the record is proven to name none (or there is no record),
+   * `unavailable` when the record is not proven, `undecryptable` when it does
+   * not decrypt, `invalid` when it is not a record, its slot map is not a map,
+   * or the address it gives the notes slot is not a slot address. Only `none`
+   * is an absence.
+   */
+  async #notesSlotAddress(userHash, assertCurrent) {
+    const root = await this.#provenSlotRow(userHash, this.#rootSlotUuid(), assertCurrent);
+    if (root.state === 'unavailable') return { kind: 'unavailable', reason: `the account record: ${root.reason}` };
+    if (root.state === 'absent') return { kind: 'none' };
+    let record;
+    try {
+      record = await this.#decryptJson(root.row.value_b64);
+    } catch (error) {
+      return { kind: 'undecryptable', error };
+    }
+    assertCurrent();
+    const isMap = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
+    if (!isMap(record)) return { kind: 'invalid', reason: 'the account record is not a record' };
+    const slots = record.slots;
+    if (slots === undefined) return { kind: 'none' };
+    if (!isMap(slots)) return { kind: 'invalid', reason: 'the account record\'s slot map is not a map' };
+    if (!Object.hasOwn(slots, NOTES_SLOT)) return { kind: 'none' };
+    const uuid = slots[NOTES_SLOT];
+    if (typeof uuid !== 'string' || !SLOT_UUID.test(uuid)) return { kind: 'invalid', reason: 'the account record gives the notes slot an address that is not a slot address' };
+    return { kind: 'named', uuid };
+  }
+
+  /**
+   * The `notes` slot as this device can prove it, for the notes list (SDK
+   * notesList): `absent` only when its absence is proven — no account record,
+   * none naming the slot, or a tombstone — and `unavailable` when it is not
+   * (the server cannot be read or verified, and this device holds no copy).
+   * `found` with whatever it decrypts to, `undecryptable` when it does not.
+   * Bound to the account it was asked for.
+   */
+  async readNotesSlot() {
+    if (!this.#cryptSkey) return { kind: 'undecryptable', error: new Error('Crypt key not loaded') };
+    const assertCurrent = this.#sessionFence('notes slot');
+    const userHash = this.#currentUserHash;
+    const address = await this.#notesSlotAddress(userHash, assertCurrent);
+    if (address.kind === 'unavailable' || address.kind === 'undecryptable' || address.kind === 'invalid') return address;
+    if (address.kind === 'none') return { kind: 'absent' };
+    const slot = await this.#provenSlotRow(userHash, address.uuid, assertCurrent);
+    if (slot.state === 'unavailable') return { kind: 'unavailable', reason: `the notes slot: ${slot.reason}` };
+    if (slot.state === 'absent') return { kind: 'absent' };
+    try {
+      const value = await this.#decryptJson(slot.row.value_b64);
+      assertCurrent();
+      return { kind: 'found', value };
+    } catch (error) {
+      if (error instanceof SessionFencedError) throw error;
+      return { kind: 'undecryptable', error };
+    }
+  }
+
+  /**
+   * Saves changes to the notes list (lib/notes/notesOps.ts) to the `notes`
+   * slot, as saveSlotJson saves a patch: kept durably as the changes
+   * themselves, and planned against the latest verified slot each time they
+   * are written, never as a patch planned here. A slot the account record
+   * names takes them with or without a connection; the slot itself is made
+   * with the first note, which needs the account record proven. Resolves
+   * with where the write stands.
+   */
+  async saveNotesOps(ops) {
+    const userHash = this.#currentUserHash;
+    const signSkey = this.#signSkey;
+    if (!userHash || !signSkey || !this.#cryptSkey) throw new Error('No user is currently logged in');
+    const assertCurrent = this.#sessionFence('notes slot write');
+    const sameAccount = () => {
+      if (this.#currentUserHash !== userHash) throw new Error('The account changed before this write ran; nothing was written');
+    };
+    const address = await this.#notesSlotAddress(userHash, assertCurrent);
+    if (address.kind === 'undecryptable') throw new Error('The account record cannot be read; nothing was changed', { cause: address.error });
+    if (address.kind === 'invalid') throw new Error(`The account record cannot be used (${address.reason}); nothing was changed`);
+    if (address.kind === 'unavailable') throw new Error(`The notes list cannot be reached on this device now (${address.reason}); nothing was changed`);
+    if (address.kind === 'named') {
+      const status = await saveStorageNotesOps({ userHash, uuid: address.uuid, notesOps: ops, signSkey });
+      sameAccount();
+      return status;
+    }
+    const statuses = [];
+    await this.#ensureSlot(NOTES_SLOT, async (uuid) => {
+      sameAccount();
+      const knownEmpty = (await getKnownStorageRow(userHash, uuid)) === null;
+      sameAccount();
+      statuses.push(await saveStorageNotesOps({ userHash, uuid, notesOps: ops, signSkey, knownEmpty }));
+    }, {
+      writeMap: async (mapPatch) => {
+        sameAccount();
+        statuses.push(await saveStorageJsonPatch({ userHash, uuid: this.#rootSlotUuid(), jsonPatch: mapPatch, signSkey }));
+      },
+    });
+    if (this.#currentUserHash !== userHash) throw new Error('The account changed while this write was out');
+    return ['awaiting-approval', 'awaiting-recovery', 'queued'].find((s) => statuses.includes(s)) ?? 'synced';
   }
 
   async patchSlotJson(name, patch) {

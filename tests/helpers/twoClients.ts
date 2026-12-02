@@ -44,7 +44,8 @@ export interface Server {
 	release(relation: Relation): void;
 	// A persisted shape that is still connecting: its old rows are read, it is
 	// neither live nor failed, and it catches up at `thaw`.
-	freeze(relation: Relation): void;
+	/** `keep`: which rows the copy holds; all of them by default. */
+	freeze(relation: Relation, keep?: (row: Row) => boolean): void;
 	thaw(relation: Relation): void;
 	isHidden(relation: Relation, row: Row): boolean;
 	table<R extends Relation>(relation: R): Map<string, RowOf[R]>;
@@ -119,7 +120,7 @@ export const server = (G.server ??= {
 			if (row) for (const l of this.listeners) l(relation, row);
 		}
 	},
-	freeze(relation) { this.frozen.set(relation, new Map(this.table(relation))); },
+	freeze(relation, keep = () => true) { this.frozen.set(relation, new Map([...this.table(relation)].filter(([, row]) => keep(row)))); },
 	thaw(relation) {
 		this.frozen.delete(relation);
 		for (const r of [...reconnects]) r();

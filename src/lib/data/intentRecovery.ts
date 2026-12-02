@@ -4,16 +4,18 @@ import { intentsOf, resolveIntent, getIntent, updateIntent, enqueueIntent, markI
 import { VaultLockedError, resolveSigningKey, type SigningKeySource } from './keyCustody';
 import {
 	currentSessionToken, sameSessionToken, findEntryBySourceIntentId, awaitEntryOutcome, heldStateOf, STATE_UNCONFIRMED_MESSAGE,
-	SessionFencedError, type SessionToken,
+	SessionFencedError, readableOwnEntries, type SessionToken,
 } from './outbox';
 import {
-	withStorageSlotLock, signAndDispatchDurably, BaseUnavailableError,
+	withStorageSlotLock, signAndDispatchDurably, BaseUnavailableError, NothingToWriteError, settleReplacedNotesWrites,
 	isReconcilableStorageConflict, MAX_CONFLICT_RECONCILE_ATTEMPTS, RECONCILE_RETRY_DELAY_MS,
 	type StorageIntentPayload,
 } from './storageIntent';
 import type { ContentPart } from '@buckitup/pq-client/content';
 import { derivedSigner, type DerivedSigner } from './sessionIdentities';
 import { markSignedRows } from './noteDialogs';
+import { localSlotKey } from './userStorageBase';
+import { kvDelete } from './localStore';
 import { removeProjection } from './messageProjections';
 
 export interface SignedMutationRecord {
@@ -33,6 +35,8 @@ export interface ReadyRowIntent {
 	entityKey?: string;
 	/** The identity derived from the account that signs the row and proves its request; the account when absent. */
 	signer?: DerivedSigner;
+	/** A notes-list row: the changes it was planned from, kept with it until it is delivered (storageIntent.ts). */
+	notesOps?: unknown[];
 }
 
 export interface MessageIntentPayload {
@@ -294,6 +298,7 @@ async function signAndDispatchIntentUnguarded(
 			excludeFromDependencies: opts.excludeFromDependencies,
 			...(intent.fileIds?.length ? { fileIds: intent.fileIds } : {}),
 			...(intent.signer ? { signer: intent.signer } : {}),
+			...(intent.notesOps?.length ? { notesOps: intent.notesOps } : {}),
 			onDurable: async (outboxId) => {
 				if (opts.token && !sameSessionToken(opts.token, currentSessionToken())) {
 					throw new SessionFencedError(`signAndDispatchIntent: the session changed before intent ${intentId} was linked to its outbox entry`);
@@ -344,6 +349,8 @@ export type StorageDispatchResult =
 	| { kind: 'base-unavailable'; message: string }
 	/** The account's keys are locked: nothing was built or signed; the intent waits for the unlock. */
 	| { kind: 'awaiting-unlock'; message: string }
+	/** The slot already holds what the intent asks: settled with nothing written. */
+	| { kind: 'settled' }
 	| { kind: 'dispatched'; dispatchPromise: Promise<DeliveryHandle> };
 
 export async function materializeSignEnqueueStorageIntent(
@@ -359,6 +366,7 @@ export async function materializeSignEnqueueStorageIntent(
 		| { kind: 'already-claimed' }
 		| { kind: 'base-unavailable'; message: string }
 		| { kind: 'awaiting-unlock'; message: string }
+		| { kind: 'settled' }
 		| { kind: 'dispatching'; payload: StorageIntentPayload; dispatchPromise: Promise<DeliveryHandle> }
 	> => {
 		const current = await getIntent<Record<string, unknown>>(intentId);
@@ -373,6 +381,17 @@ export async function materializeSignEnqueueStorageIntent(
 		} catch (e) {
 			if (e instanceof BaseUnavailableError) return { kind: 'base-unavailable', message: e.message };
 			if (e instanceof VaultLockedError) return { kind: 'awaiting-unlock', message: e.message };
+			if (e instanceof NothingToWriteError) {
+				// Settled only once that reads back: otherwise the next recovery plans it again.
+				const settled = await resolveIntent(intentId, { outcome: 'noop' })
+					&& (await getIntent<{ resolved?: unknown }>(intentId).catch(() => undefined))?.intent?.resolved === true;
+				if (settled) {
+					// The slot holds every change this device had waiting: its own copy of it is not newer.
+					await kvDelete(localSlotKey(userHash, uuid)).catch(() => {});
+					return { kind: 'settled' };
+				}
+				return { kind: 'base-unavailable', message: `${e.message}; its settlement could not be stored, so recovery plans it again` };
+			}
 			throw e;
 		}
 
@@ -401,12 +420,86 @@ export async function materializeSignEnqueueStorageIntent(
 
 		const retryResult = await materializeSignEnqueueStorageIntent(userHash, uuid, nextIntentId, signSkey, token, materialize, nextExclude);
 		if (retryResult.kind === 'dispatched') return retryResult.dispatchPromise;
+		// The conflicting revision already holds the change: done, with nothing more to send.
+		if (retryResult.kind === 'settled') return { outboxId: null, phase: 'accepted', acceptance: Promise.resolve({ kind: 'accepted' }) } satisfies DeliveryHandle;
 		if (retryResult.kind === 'base-unavailable') throw new BaseUnavailableError(retryResult.message);
 		if (retryResult.kind === 'awaiting-unlock') throw new VaultLockedError(retryResult.message);
 		throw e;
 	});
 
 	return { kind: 'dispatched', dispatchPromise: reconciledDispatch };
+}
+
+const storageRowOf = (m: unknown): { user_hash?: unknown; uuid?: unknown } | null =>
+	(m as { modified?: Record<string, unknown>; changes?: Record<string, unknown> } | null)?.modified
+	?? (m as { changes?: Record<string, unknown> } | null)?.changes ?? null;
+
+/**
+ * Turns the notes-list writes of a slot that are built and not yet delivered
+ * back into their changes, so a row planned against an older revision of the
+ * slot is never delivered (ingest.ts); planned again, a change that did land
+ * settles with nothing written.
+ *
+ * Crash-safe and idempotent. The changes go into the slot's waiting intent
+ * together with the records they come from (`replaces`), in the order they
+ * were made, after those it already replaces and before any made since; the
+ * intent counts only once it reads back with them. Only then are the
+ * records settled — each discarded or resolved, and read back so. A run that
+ * stops part way leaves them listed: the next run settles them without adding
+ * their changes again, and the intent is not built until they are settled
+ * (materializeStorageIntent). Every record of the account is read, or none:
+ * one that cannot be read stops the run with nothing changed.
+ *
+ * True once every write it replaces is settled.
+ */
+export async function replanNotesWrites(userHash: string, uuid: string): Promise<boolean> {
+	return withStorageSlotLock(userHash, uuid, async () => {
+		const outbox = await readableOwnEntries(userHash);
+		const scan = await intentsOf(userHash);
+		if (scan.issues.some((issue) => issue.owner === 'current')) {
+			throw new Error('replanNotesWrites: an intent record of this account cannot be read — nothing is planned again');
+		}
+		const inSlot = (row: { user_hash?: unknown; uuid?: unknown } | null | undefined) => row?.user_hash === userHash && row.uuid === uuid;
+		const sent = outbox.filter((e) => e.relation === 'user_storage' && e.notesOps?.length && inSlot(storageRowOf(e.mutations[0]))
+			&& e.status !== 'quarantined' && e.status !== 'discarded' && e.status !== 'accepted' && e.status !== 'server_accepted_pending_reconcile');
+		const inOutbox = new Set(sent.map((e) => e.sourceIntentId).filter(Boolean));
+		const signed = scan.entries.filter((e) => {
+			const intent = e.intent as Partial<ReadyRowIntent> & { resolved?: unknown };
+			return intent.kind === 'ready-row' && intent.relation === 'user_storage' && intent.resolved !== true
+				&& !!intent.notesOps?.length && inSlot(intent.row as { user_hash?: unknown; uuid?: unknown });
+		});
+		const waiting = scan.entries.find((e) => (e.intent as Partial<StorageIntentPayload>).kind === 'storage' && (e.intent as StorageIntentPayload).uuid === uuid);
+		const current = waiting?.intent as StorageIntentPayload | undefined;
+		const listed = new Set(current?.replaces ?? []);
+
+		// A signed intent already in the outbox is its entry: settled with it, its changes counted once.
+		const found = [
+			...sent.map((e) => ({ at: e.createdAt, ref: `outbox:${e.id}`, ops: e.notesOps! })),
+			...signed.map((e) => ({ at: e.createdAt, ref: `intent:${e.id}`, ops: inOutbox.has(e.id) ? [] : (e.intent as ReadyRowIntent).notesOps! })),
+		].filter((w) => !listed.has(w.ref)).sort((a, b) => a.at - b.at);
+		let replaces = [...listed];
+		if (found.length) {
+			const ops = found.flatMap((w) => w.ops) as NonNullable<StorageIntentPayload['notesOps']>;
+			const refs = found.map((w) => w.ref);
+			const before = current?.replacedOpCount ?? 0;
+			const existing = current?.notesOps ?? [];
+			const next: StorageIntentPayload = current
+				? {
+					...current,
+					notesOps: [...existing.slice(0, before), ...ops, ...existing.slice(before)],
+					replaces: [...(current.replaces ?? []), ...refs],
+					replacedOpCount: before + ops.length,
+				}
+				: { kind: 'storage', relation: 'user_storage', userHash, uuid, deletedFlag: false, valueB64: '', notesOps: ops, replaces: refs, replacedOpCount: ops.length, revision: 0 };
+			const id = waiting ? ((await updateIntent(waiting.id, next)) ? waiting.id : null) : await enqueueIntent(next, userHash, 'user_storage');
+			if (!id) return false;
+			const back = await getIntent<StorageIntentPayload>(id).catch(() => null);
+			if (!back || !refs.every((ref) => back.intent.replaces?.includes(ref))) return false;
+			replaces = back.intent.replaces ?? [];
+		}
+		if (!replaces.length) return false;
+		return settleReplacedNotesWrites(userHash, replaces);
+	});
 }
 
 const warnUndelivered = (intentId: string, e: unknown) =>

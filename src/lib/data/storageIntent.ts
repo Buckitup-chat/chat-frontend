@@ -1,7 +1,7 @@
 import { readAcceptedBase, freshestOf } from './acceptedSnapshot';
-import { getLiveServerState, tsOf, entityKeyFor, type ServerLookup } from './userStorageBase';
-import { readableOwnEntries, transitiveDependencyClosure, SessionFencedError, type OutboxEntry, type SessionToken } from './outbox';
-import { intentsOf, type IntentScanResult } from './intents';
+import { getLiveServerState, getLiveServerStateWithin, tsOf, entityKeyFor, type ServerLookup } from './userStorageBase';
+import { readableOwnEntries, transitiveDependencyClosure, SessionFencedError, discardEntry, storedWriteState, type OutboxEntry, type SessionToken } from './outbox';
+import { intentsOf, resolveIntent, getIntent, type IntentScanResult } from './intents';
 import { AccountMismatchError, VaultLockedError } from './keyCustody';
 import { assertNever, type StoredRead } from './storedRead';
 import { assertSessionUnchanged } from './sessionGuard';
@@ -13,6 +13,8 @@ import type { UserStorageRow } from '@buckitup/pq-client/types';
 import { verifyReplicatedRow, type RowVerification } from './rowVerification';
 import { getVerifiedSignPkey } from './cardRegistry';
 import { withNamedLock } from './serialized';
+import { wireBool } from '@buckitup/pq-client/schema';
+import { notesSlotStateOfValue, planNotesOps, type NoteOp } from '@/lib/notes/notesOps';
 
 export interface StorageIntentPayload {
 	kind: 'storage';
@@ -22,6 +24,16 @@ export interface StorageIntentPayload {
 	deletedFlag: boolean;
 	valueB64: string;
 	jsonPatch?: Record<string, unknown>;
+	/** Changes to the notes list, planned against the slot each time it is written (notesOps.ts). */
+	notesOps?: NoteOp[];
+	/**
+	 * Notes-list writes built earlier that these changes replace
+	 * (`outbox:<id>`, `intent:<id>`): settled before this write is built, so
+	 * none of them is ever delivered beside it (replanNotesWrites).
+	 */
+	replaces?: string[];
+	/** How many of `notesOps`, from the front, are the changes of the writes in `replaces`. */
+	replacedOpCount?: number;
 	revision: number;
 	conflictAttempts?: number;
 }
@@ -216,6 +228,59 @@ export const RECONCILE_RETRY_DELAY_MS = 300;
 
 export class BaseUnavailableError extends Error {}
 
+/** The latest slot already holds what the intent asks: it settles with nothing written. */
+export class NothingToWriteError extends Error {}
+
+/**
+ * Settles the notes-list writes a replacement stands for: an outbox entry is
+ * discarded, a signed intent resolved, each confirmed by reading it back. An
+ * entry the server took, or one already settled, counts as settled. True only
+ * when every one of them is.
+ */
+export async function settleReplacedNotesWrites(userHash: string, replaced: readonly string[]): Promise<boolean> {
+	let all = true;
+	for (const ref of replaced) {
+		if (ref.startsWith('outbox:')) {
+			const id = ref.slice('outbox:'.length);
+			await discardEntry(id).catch(() => undefined);
+			const state = await storedWriteState(id, userHash).catch(() => null);
+			all = all && !!state && (state.kind === 'accepted' || state.kind === 'rejected' || (state.kind === 'unconfirmed' && state.cause === 'missing'));
+		} else if (ref.startsWith('intent:')) {
+			const id = ref.slice('intent:'.length);
+			await resolveIntent(id, { outcome: 'replanned' });
+			const after = await getIntent<{ resolved?: unknown }>(id).catch(() => undefined);
+			all = all && (after === null || after?.intent?.resolved === true);
+		} else {
+			all = false;
+		}
+	}
+	return all;
+}
+
+/** How long a notes-list write waits for the user-storage shape to go live before it waits as its changes. */
+export const NOTES_LIVE_WAIT_MS = 5_000;
+
+/**
+ * What a notes-list edit makes of the value this device shows, for showing it
+ * before it is written. Undefined when there is nothing to plan onto (no codec,
+ * no known value unless it is known to be empty) or the slot is not a notes
+ * record; the local copy then keeps the value it had.
+ */
+export async function projectNotesOpsValue(
+	previousValueB64: string | null | undefined,
+	ops: readonly NoteOp[],
+	knownEmpty = false,
+): Promise<string | undefined> {
+	if (!jsonCodec || (!previousValueB64 && !knownEmpty)) return undefined;
+	try {
+		const plan = planNotesOps(await notesSlotStateOfValue(previousValueB64, (v) => jsonCodec!.decrypt(v)), ops);
+		if (plan.kind === 'write') return (await jsonCodec.encrypt(plan.value as Record<string, unknown>)).valueB64;
+		return plan.kind === 'unchanged' ? previousValueB64 ?? undefined : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 export function withStorageSlotLock<T>(userHash: string, uuid: string, fn: () => Promise<T>): Promise<T> {
 	return withNamedLock(`buckitup-storage-slot:${userHash}|${uuid}`, fn);
 }
@@ -357,6 +422,26 @@ async function materializeJsonPatchValue(patch: Record<string, unknown>, decisio
 	return valueB64;
 }
 
+// The notes list's changes, planned against the slot the write builds on: the
+// latest verified revision, or this account's own still on its way.
+async function materializeNotesOpsValue(ops: readonly NoteOp[], decision: StorageBaseDecision & { kind: 'update' | 'insert' }, slot: string): Promise<string> {
+	if (!jsonCodec) {
+		throw new Error('materializeStorageIntent: a notes intent requires setStorageJsonCodec to have been called (vault locked or codec never registered)');
+	}
+	const base = decision.kind === 'update' && !wireBool(decision.base.deleted_flag) ? decision.base.value_b64 : null;
+	let state;
+	try {
+		state = await notesSlotStateOfValue(base, (v) => jsonCodec!.decrypt(v));
+	} catch (e) {
+		throw new BaseUnavailableError(`the notes slot ${slot} does not decrypt; nothing is written over it (${String((e as Error)?.message ?? e)})`);
+	}
+	const plan = planNotesOps(state, ops);
+	if (plan.kind === 'malformed') throw new BaseUnavailableError(`the notes slot ${slot} is not a notes record (${plan.reason}); nothing is written over it`);
+	if (plan.dropped.length) console.warn('[storageIntent] renames of notes no longer in the list are not written:', plan.dropped);
+	if (plan.kind === 'unchanged') throw new NothingToWriteError(`the notes slot ${slot} already holds these changes`);
+	return (await jsonCodec.encrypt(plan.value as Record<string, unknown>)).valueB64;
+}
+
 export async function materializeStorageIntent(
 	payload: StorageIntentPayload,
 	token: SessionToken,
@@ -369,6 +454,20 @@ export async function materializeStorageIntent(
 	}
 	assertSessionUnchanged(token, 'materializeStorageIntent:start');
 
+	if (payload.replaces?.length && !(await settleReplacedNotesWrites(payload.userHash, payload.replaces))) {
+		throw new BaseUnavailableError(`the notes-list writes this one replaces in ${entityKeyFor(payload.userHash, payload.uuid)} are not settled yet; it waits for recovery`);
+	}
+	assertSessionUnchanged(token, 'materializeStorageIntent:afterReplacedSettled');
+	if (payload.notesOps) {
+		// Planned only against the slot as the server holds it now: never a
+		// row signed offline from what this device last saw.
+		const live = await getLiveServerStateWithin(payload.userHash, payload.uuid, NOTES_LIVE_WAIT_MS);
+		assertSessionUnchanged(token, 'materializeStorageIntent:afterLiveNotesSlot');
+		if (live.state === 'unavailable') {
+			throw new BaseUnavailableError(`the notes slot ${entityKeyFor(payload.userHash, payload.uuid)} is planned against the server's latest; it waits for the connection`);
+		}
+	}
+
 	const decision = await resolveStorageBase(payload.userHash, payload.uuid, token, excludeIds);
 	if (decision.kind === 'blocked' && decision.reason === 'accepted_locked') {
 		throw new VaultLockedError(`user_storage base for ${entityKeyFor(payload.userHash, payload.uuid)} cannot be read while the account is locked`);
@@ -380,14 +479,17 @@ export async function materializeStorageIntent(
 	}
 	const base = decision.kind === 'update' ? decision.base : null;
 
-	const valueB64 = payload.jsonPatch
-		? await materializeJsonPatchValue(payload.jsonPatch, decision)
-		: payload.valueB64;
+	const valueB64 = payload.notesOps
+		? await materializeNotesOpsValue(payload.notesOps, decision, entityKeyFor(payload.userHash, payload.uuid))
+		: payload.jsonPatch
+			? await materializeJsonPatchValue(payload.jsonPatch, decision)
+			: payload.valueB64;
 	assertSessionUnchanged(token, 'materializeStorageIntent:afterJsonPatchMerge');
 
 	return {
 		kind: 'ready-row',
 		relation: 'user_storage',
+		...(payload.notesOps ? { notesOps: payload.notesOps } : {}),
 		mutationType: decision.kind,
 		row: {
 			user_hash: payload.userHash,

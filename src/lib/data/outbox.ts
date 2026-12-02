@@ -48,6 +48,12 @@ export interface OutboxEntry {
 	userHash: string;
 	/** An identity derived from the account that signed these mutations (sessionIdentities.ts). */
 	signer?: DerivedSigner;
+	/**
+	 * A notes-list write: the changes its row was planned from (notesOps.ts),
+	 * kept so that a row no longer planned against the slot's latest revision
+	 * is planned again rather than delivered (ingest.ts).
+	 */
+	notesOps?: unknown[];
 	relation: string;
 	mutations: unknown[];
 	createdAt: number;
@@ -519,6 +525,11 @@ function wakeRetry(userHash: string): void {
 	notifyOtherTabs(userHash);
 }
 
+/** Asks the account's sender and intent recovery, in every tab, to run again. */
+export function wakeOutbox(userHash: string): void {
+	wakeRetry(userHash);
+}
+
 export function onOutboxWake(handler: (userHash: string) => void): () => void {
 	localWakeListeners.add(handler);
 	const listener = (ev: MessageEvent<{ userHash: string }>) => {
@@ -717,6 +728,7 @@ export interface EnqueueOptions {
 	observeAttempt?: boolean;
 	fileIds?: string[];
 	signer?: DerivedSigner;
+	notesOps?: unknown[];
 }
 
 export async function enqueue(mutations: unknown[], userHash: string, opts: EnqueueOptions = {}): Promise<string | null> {
@@ -746,6 +758,7 @@ export async function enqueue(mutations: unknown[], userHash: string, opts: Enqu
 			...(opts.discoveryBlocked ? { discoveryBlocked: opts.discoveryBlocked } : {}),
 			...(opts.fileIds?.length ? { fileIds: opts.fileIds } : {}),
 			...(opts.signer ? { signer: opts.signer } : {}),
+			...(opts.notesOps?.length ? { notesOps: opts.notesOps } : {}),
 		};
 		if (entry.discoveryBlocked) delete entry.dependsOn;
 		if (opts.observeAttempt) preRegisteredAttempts.set(entry.id, observeAttempt(userHash, entry.id));

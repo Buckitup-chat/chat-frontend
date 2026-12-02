@@ -21,12 +21,12 @@ your other devices.").
 | Review follow-ups of PR 1 | Issue #107. Items 2, 4, 5 merged in #130: fresh owner/server-card checks before replay, quarantined-card queue checks, and distinct device-read failure outcomes. Item 1 merged in #151. Item 3 is decided, below |
 | Note dialog contexts in the session | `EncryptionManagerPQ.noteDialog`, `recoveredNoteDialog`, bound to the session; `noteWrites.ts` `checkNoteRow` |
 | PR 2: notes dialogs in `dialogs.store` | Reading, sending text, editing and retracting a message done |
-| PR 3: the note list | To do |
+| PR 3: the note list | Reading, creating and renaming done; deleting a note to do |
 | PR 4: UI | To do |
 | PR 5: guarded mode | To do |
 
-Notes dialogs are reachable through `dialogs.store` only: no view opens a
-note yet. The note list and the UI remain to be wired in PRs 3–4.
+Notes dialogs are reachable through `dialogs.store` only, and the list through
+`notes.store`: no view opens either yet. The UI is PR 4.
 
 ## The session
 
@@ -223,16 +223,103 @@ The dialog engine enforces these whoever calls it; the UI does not have to.
 
 ## PR 3: the note list
 
-- `src/store/notes.store.js` and an adapter in `src/lib/notes/` over the SDK's
-  `notesList`: validation, parsing and keyed change plans come from the SDK.
-- Slot `notes`: `{ "notes": { "<note_id>": { "name": "…", "created_at": 0 } } }`,
-  written with `patchSlotJson('notes', { $keyed: ['notes'], … })`. A durable
-  intent plans again against the latest verified slot; it never replays a
-  patch computed earlier.
-- `note_id`: 16 random bytes, 32 lowercase hex.
-- Rename patches the name. Delete in this order, as the SDK's
-  `planNoteDeletion` gives it: message tombstones, the `dialog_keys` row's
-  `deleted_flag`, the slot entry.
+`src/store/notes.store.ts` over the SDK's `notesList`: validation, parsing and
+change plans come from the SDK. Slot `notes`:
+`{ "notes": { "<note_id>": { "name": "…", "created_at": 0 } } }`. `note_id` is
+16 random bytes, 32 lowercase hex (`newNoteCreation`).
+
+### Reading
+
+`EncryptionManagerPQ.readNotesSlot` reads the account record, then the slot it
+names, each as this device can prove it: the server's latest verified
+revision, or this device's own newer copy. `absent` only when that is proven:
+the shape is live and holds no row (or a tombstone), and nothing of ours names
+one. When the shape is not live (waited for at most
+`NOTES_LIVE_WAIT_MS`) or its row does not verify, and this device holds no
+copy, the read is `unavailable`, never an empty list. An account record that
+is not a record, whose slot map is not a map, or that gives the notes slot an
+address that is not canonical uuid text is `invalid`: refused, never read as
+no slot, and no change is stored against it. `found` with whatever the slot
+decrypts to, `undecryptable` otherwise.
+
+The store parses it (`parseNotesSlot`): `listed` (valid notes, and the ids of
+entries that are not valid metadata, which stay stored), `malformed`,
+`unreadable` or `unavailable`. The list belongs to the account it was read for:
+an account switch empties it and reads the next account's, and a read still
+under way for an earlier session never holds up the next one's. The store
+follows the account's `user_storage` collection and reads again on every
+change, another device's included.
+
+### Creating and renaming
+
+`create(name)` and `rename(id, name)` normalize the name (`normalizeNoteName`)
+and store the change itself (`src/lib/notes/notesOps.ts` `NoteOp`), never a
+patch: a create keeps its request, and so its note id, across retries. The
+changes of the slot wait in one storage intent, in order (`notesOps`), and are
+shown at once from this device's copy (`projectNotesOpsValue`).
+
+Each time the write is built (`storageIntent.ts` `materializeStorageIntent`),
+the changes are planned in order (`planCreateNote`, `planRenameNote`) against
+the slot's latest verified revision, or this account's own still on its way:
+
+- only while the user-storage shape is live (waited for at most
+  `NOTES_LIVE_WAIT_MS`): with no connection the change waits as its intent,
+  and is planned when the connection is back (intent recovery runs on
+  `online`);
+- a rename of a note no longer in the list is dropped: it never brings back a
+  note another device removed;
+- when the slot already holds them all, nothing is written: the intent
+  settles (`NothingToWriteError`) once that reads back, and this device's copy
+  of the slot is dropped;
+- nothing is written over a slot that is not a notes record or does not
+  decrypt: the change waits, and the store refuses new ones while it shows
+  such a slot.
+
+**Before delivery.** The changes stay with the write from the intent to its
+signed row (`ReadyRowIntent.notesOps`) and its outbox entry
+(`OutboxEntry.notesOps`), across a reload. The server takes any revision with
+a newer `owner_timestamp` and does not check `parent_sign_hash`, so a row
+planned against an older revision would overwrite another device's change.
+Before every attempt to send it — the first, a retry, after a reload —
+`ingest.ts` `requireNotesRowCurrent` checks that its parent is the slot's
+latest verified revision on the server, or that the server already holds the
+row, verified: a matching `sign_hash` on a row that does not verify proves
+nothing. While that cannot be read or verified, the attempt waits. Once another
+revision is the latest, the slot's undelivered notes writes, signed or in
+the outbox, go back to being their changes (`intentRecovery.ts`
+`replanNotesWrites`), and recovery plans them again; a change that did land
+settles with nothing written.
+
+`replanNotesWrites` is crash-safe and idempotent:
+
+1. It reads every outbox and intent record of the account, or plans nothing:
+   one it cannot read stops it with nothing changed.
+2. The changes go into the slot's waiting intent with the records they come
+   from (`replaces`): in the order they were made, after the changes of
+   records it already replaces (`replacedOpCount`), before any made since. The
+   intent counts only once it reads back with them.
+3. Only then is each record settled — an outbox entry discarded, a signed
+   intent resolved — and read back so (`storageIntent.ts`
+   `settleReplacedNotesWrites`).
+
+A run that stops part way leaves the records listed: the next run settles them
+without adding their changes again, and the intent is not built until every
+record it replaces is settled (`materializeStorageIntent`), so none of them is
+delivered beside it.
+
+A slot the account record names takes a change with or without a connection.
+The slot itself is made with the first note, which needs the account record
+proven: while it cannot be read the change is refused, with nothing stored.
+
+What a call returns: `synced`, `queued`, `awaiting-approval` or
+`awaiting-recovery`, as `saveStorageJsonPatch`; it throws only when the change
+could not be stored.
+
+### To do
+
+- Delete in this order, as the SDK's `planNoteDeletion` gives it: message
+  tombstones, the `dialog_keys` row's `deleted_flag`, the slot entry
+  (`planRemoveNote`).
 - A note missing from the slot is still reachable through the notes
   identity's `dialog_keys` rows; list it as "Unnamed note" (may come later).
 
