@@ -101,6 +101,20 @@ export interface ApprovalHold {
 	heldAt: number;
 }
 
+/**
+ * What an approval holds: a shape, for the identity that writes it. The trust
+ * chain admits each identity on its own, so the account's writes of a shape
+ * and its notes identity's are held and released apart. The account's scope
+ * is the shape name; a derived identity's is `<signer>:<shape>`.
+ */
+export const approvalScopeOf = (signer: DerivedSigner | undefined, shape: string): string =>
+	signer ? `${signer.kind === 'notes' ? 'notes' : `note-peer.${signer.noteId}`}:${shape}` : shape;
+
+/** Whether an approval scope is a derived identity's, not the account's. */
+export const isDerivedApprovalScope = (scope: string): boolean => scope.includes(':');
+
+const heldScopeOf = (e: OutboxEntry): string | null => (e.approvalHeld ? approvalScopeOf(e.signer, e.approvalHeld.shape) : null);
+
 /** Sends one entry's mutations; `entry` says who signed them. */
 export type SendEntry = (mutations: unknown[], entry?: OutboxEntry) => Promise<unknown>;
 /** Reconciles an accepted entry's mutations with local state. */
@@ -1545,7 +1559,7 @@ const dependencyState = (dependent: OutboxEntry, depId: string, view: Dependency
 export async function readyEntries(userHash: string, now: number = Date.now()): Promise<OutboxEntry[]> {
 	const scan = await scanOutbox(userHash);
 	const view = dependencyViewOf(scan);
-	const paused = heldShapesOf(scan.entries);
+	const paused = heldScopesOf(scan.entries);
 	return scan.entries.filter((e) => {
 		if (e.status === 'quarantined' || e.status === 'discarded' || e.status === 'accepted'
 			|| e.status === 'server_accepted_pending_reconcile') return false;
@@ -1563,14 +1577,14 @@ const isActive = (e: OutboxEntry): boolean =>
 	e.status !== 'quarantined' && e.status !== 'discarded' && e.status !== 'accepted'
 	&& e.status !== 'server_accepted_pending_reconcile';
 
-const heldShapesOf = (entries: OutboxEntry[]): Set<string> =>
-	new Set(entries.filter((e) => isActive(e) && e.approvalHeld).map((e) => e.approvalHeld!.shape));
+const heldScopesOf = (entries: OutboxEntry[]): Set<string> =>
+	new Set(entries.filter((e) => isActive(e) && e.approvalHeld).map((e) => heldScopeOf(e)!));
 
 const pausedForApproval = (e: OutboxEntry, held: Set<string>): boolean =>
-	isActive(e) && (!!e.approvalHeld || held.has(shapeOfTable(e.relation)));
+	isActive(e) && (!!e.approvalHeld || held.has(approvalScopeOf(e.signer, shapeOfTable(e.relation))));
 
 export function awaitingApprovalIds(entries: OutboxEntry[]): Set<string> {
-	const held = heldShapesOf(entries);
+	const held = heldScopesOf(entries);
 	const paused = new Set(entries.filter((e) => pausedForApproval(e, held)).map((e) => e.id));
 	const waiting = new Set(paused);
 	for (const e of entries) {
@@ -1601,15 +1615,16 @@ function notifyApprovalHeldChange(userHash: string): void {
 	notifyOtherTabs(userHash);
 }
 
+/** The approval scopes (approvalScopeOf) the account's queue holds writes for. */
 export async function approvalHeldShapes(userHash: string): Promise<Set<string>> {
-	return heldShapesOf((await scanOutbox(userHash)).entries);
+	return heldScopesOf((await scanOutbox(userHash)).entries);
 }
 
-export async function approvalProbeCandidate(userHash: string, shape: string): Promise<OutboxEntry | null> {
+export async function approvalProbeCandidate(userHash: string, scope: string): Promise<OutboxEntry | null> {
 	const scan = await scanOutbox(userHash);
 	const view = dependencyViewOf(scan);
 	return scan.entries
-		.filter((e) => isActive(e) && e.approvalHeld?.shape === shape)
+		.filter((e) => isActive(e) && heldScopeOf(e) === scope)
 		.filter((e) => (e.dependsOn ?? []).every((dep) => dependencyState(e, dep, view) === 'resolved'))
 		.sort((a, b) => a.createdAt - b.createdAt)[0] ?? null;
 }
@@ -1630,12 +1645,12 @@ export async function sendApprovalProbe(
 	}
 }
 
-async function releaseApprovalHeld(userHash: string, shape: string): Promise<void> {
+async function releaseApprovalHeld(userHash: string, scope: string): Promise<void> {
 	let released = false;
-	for (const held of (await entriesOf(userHash)).filter((e) => e.approvalHeld?.shape === shape)) {
+	for (const held of (await entriesOf(userHash)).filter((e) => heldScopeOf(e) === scope)) {
 		await withRecordLock(held.id, async () => {
 			const result = await readEntry(held.id);
-			if (result.kind !== 'entry' || result.entry.approvalHeld?.shape !== shape) return;
+			if (result.kind !== 'entry' || heldScopeOf(result.entry) !== scope) return;
 			delete result.entry.approvalHeld;
 			await sealFor(result.entry.userHash).set(held.id, JSON.stringify(result.entry));
 			released = true;
@@ -1899,7 +1914,7 @@ export async function accountOutboxSnapshot(userHash: string): Promise<AccountOu
 
 export async function pendingCount(userHash: string): Promise<number> {
 	const pending = await pendingEntries(userHash);
-	const held = heldShapesOf(pending);
+	const held = heldScopesOf(pending);
 	return pending.filter((e) => !pausedForApproval(e, held)).length;
 }
 
@@ -2157,7 +2172,7 @@ export async function drainOutbox(
 				const result = await send(entry.mutations, entry);
 				const recorded = await markServerAccepted(entry.id);
 				sent++;
-				if (recorded && entry.approvalHeld) await releaseApprovalHeld(userHash, entry.approvalHeld.shape);
+				if (recorded && entry.approvalHeld) await releaseApprovalHeld(userHash, heldScopeOf(entry)!);
 				// The first answer in this drain ends every backoff that only
 				// waited for a connection, so the rest go in this same pass.
 				if (!answered) {

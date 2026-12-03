@@ -17,10 +17,11 @@ import { VaultLockedError, AccountMismatchError, resolveSigningKey, type Signing
 import { derivedSigner, sessionAccount, type DerivedSigner } from './sessionIdentities';
 import { readDeviceIdentity } from './deviceOwner';
 import { readShapeOnce } from './shapeRead';
+import { notesReadAccessChanged } from './readSession';
 import { markSignedRows, noteWriteRefusal } from './noteDialogs';
 import {
 	enqueue, stopDrainLoop as stopOutboxLoop, awaitEntryOutcome, dependencyBlockFor, wakeAccountSender, releaseNetworkBackoffs,
-	approvalHeldShapes, approvalProbeCandidate, sendApprovalProbe, onApprovalHeldChange, AWAITING_APPROVAL_MESSAGE, AWAITING_OWNER_MESSAGE,
+	approvalHeldShapes, approvalProbeCandidate, isDerivedApprovalScope, sendApprovalProbe, onApprovalHeldChange, AWAITING_APPROVAL_MESSAGE, AWAITING_OWNER_MESSAGE,
 	awaitDeliveryVerdict, submitEntryToSender, SessionFencedError, dependencyCandidates, DependencyDiscoveryError, wakeOutbox,
 	type HeldReason, type DeliveryVerdict, type DiscoveryOutcome, type EntryOutcome, type OutboxEntry,
 } from './outbox';
@@ -513,34 +514,62 @@ export async function serverHoldsCard(userHash: string): Promise<boolean> {
 // A derived identity's rows are not the account's own base rows: no accepted
 // snapshot is kept for them (they are never edited on top of one).
 const senderHooks = {
-	reconcile: (mutations: unknown[], result?: unknown, entry?: OutboxEntry) =>
-		reconcileAccepted(mutations, result, entry?.signer ? { recordAcceptedSnapshot: false, derived: true } : {}),
+	reconcile: async (mutations: unknown[], result?: unknown, entry?: OutboxEntry) => {
+		await reconcileAccepted(mutations, result, entry?.signer ? { recordAcceptedSnapshot: false, derived: true } : {});
+		// The notes identity's card is on the server: reads parked for it can open their sessions now.
+		if (entry?.signer?.kind === 'notes' && entry.relation === 'user_cards') notesReadAccessChanged();
+	},
 	rediscover: (entry: OutboxEntry) => rediscoverDependencies(entry),
 };
 
 let approvalSession: { userHash: string; signSkey: SigningKeySource } | null = null;
 
+/**
+ * Who takes the approval holds of the identities derived from the account
+ * (notesAccess.ts): the account vouches for them itself, so they are not the
+ * device owner's to approve and the gate banner does not show them. `probe`
+ * sends one held write of a scope and says whether the server took it.
+ */
+export type DerivedHoldsHandler = (account: string, scopes: string[], probe: (scope: string) => Promise<HeldWriteProbe>) => void;
+let derivedHolds: DerivedHoldsHandler | null = null;
+export function onDerivedApprovalHolds(handler: DerivedHoldsHandler | null): void {
+	derivedHolds = handler;
+}
+
 async function syncApprovalHeld(userHash: string): Promise<void> {
 	if (approvalSession?.userHash !== userHash) return;
-	let shapes: Set<string>;
+	let scopes: Set<string>;
 	try {
-		shapes = await approvalHeldShapes(userHash);
+		scopes = await approvalHeldShapes(userHash);
 	} catch {
 		return; // unreadable now: the gate keeps what it showed
 	}
-	if (approvalSession?.userHash === userHash) syncBlockedWrites(userHash, shapes);
+	if (approvalSession?.userHash !== userHash) return;
+	const derived = [...scopes].filter(isDerivedApprovalScope);
+	syncBlockedWrites(userHash, [...scopes].filter((scope) => !isDerivedApprovalScope(scope)));
+	derivedHolds?.(userHash, derived, (scope) => probeHeldScope(userHash, scope));
 }
 
-async function probeHeldWrite(userHash: string, shape: string): Promise<boolean> {
+/**
+ * What one held write of a scope met: `accepted` (the scope is released),
+ * `refused` (the trust chain refused it again), or `unknown` (no answer, or
+ * nothing held to send).
+ */
+export type HeldWriteProbe = 'accepted' | 'refused' | 'unknown';
+
+async function probeHeldScope(userHash: string, scope: string): Promise<HeldWriteProbe> {
 	const session = approvalSession;
-	if (session?.userHash !== userHash) return false;
-	const candidate = await approvalProbeCandidate(userHash, shape);
-	if (!candidate || approvalSession !== session) return false;
+	if (session?.userHash !== userHash) return 'unknown';
+	const candidate = await approvalProbeCandidate(userHash, scope);
+	if (!candidate || approvalSession !== session) return 'unknown';
 	const attempt = await sendApprovalProbe(userHash, candidate.id, replaySend(userHash, session.signSkey), senderHooks);
-	if (attempt?.kind !== 'accepted') return false;
+	if (attempt?.kind === 'failed' && attempt.error instanceof IngestError && attempt.error.approvalBlocked) return 'refused';
+	if (attempt?.kind !== 'accepted') return 'unknown';
 	if (approvalSession === session) wakeSender(userHash, session.signSkey);
-	return true;
+	return 'accepted';
 }
+
+const probeHeldWrite = async (userHash: string, scope: string): Promise<boolean> => (await probeHeldScope(userHash, scope)) === 'accepted';
 
 let approvalWired = false;
 function wireApproval(): void {

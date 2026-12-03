@@ -3,8 +3,13 @@
 		<!-- Notes sit inside Chats: back to the chats list. -->
 		<button type="button" class="_back" @click="backToChats"><i class="_icon_back"></i>Chats</button>
 		<!-- #107 item 1: a server with no owner yet keeps the notes on this device. -->
-		<div class="_owner_wait" v-if="sync === 'awaiting_owner'" role="status">
+		<div class="_owner_wait" v-if="sync === 'awaiting_owner' || access === 'no_owner'" role="status">
 			<i class="_icon_timer"></i>Notes are kept on this device until this server has an owner.
+		</div>
+		<!-- A gated server: the account allows its notes there itself (notesAccess.ts). -->
+		<div class="_owner_wait _access" v-else-if="accessNotice" role="status" :data-access="access">
+			<i class="_icon_timer"></i><span>{{ accessNotice }}</span>
+			<button v-if="access !== 'authorizing'" type="button" class="_retry" @click="retryAccess">Check again</button>
 		</div>
 		<div class="_tools">
 			<div class="_search">
@@ -63,6 +68,8 @@ import { useNotesStore } from '@/store/notes.store';
 import { shortDayTime } from '@/lib/shortDate';
 import { promptNoteName, type NotePromptSwal } from '@/lib/notes/notePrompts';
 import { useAccountSyncStatus } from '@/composables/useAccountSyncStatus';
+import { useNotesAccess } from '@/composables/useNotesAccess';
+import type { NotesAccessState } from '@/lib/notes/notesAccess';
 import { userPQStore } from '@/store/userPQ.store';
 
 const $swal = inject<NotePromptSwal>('$swal')!;
@@ -73,6 +80,15 @@ const { close: closeMenu } = useMenu();
 
 const $userPQ = userPQStore();
 const sync = useAccountSyncStatus(() => $userPQ.currentUserHash, () => $userPQ.isOnline, () => $userPQ.userCardsFallback);
+const { state: access, retry: retryAccess } = useNotesAccess(() => $userPQ.currentUserHash);
+// What each access state means for the notes; nothing while they go through.
+const ACCESS_NOTICES: Partial<Record<NotesAccessState, string>> = {
+	authorizing: 'Setting up your notes on this server. They are kept on this device meanwhile.',
+	account_waits: 'Notes are kept on this device until the server\'s owner approves your account.',
+	device_unavailable: 'This server cannot be checked right now. Notes are kept on this device.',
+	too_deep: 'This server does not take notes from your account: it is too many invitations away from the server\'s owner. Notes are kept on this device.',
+};
+const accessNotice = computed(() => ACCESS_NOTICES[access.value] ?? '');
 
 const search = ref('');
 const state = computed(() => $notes.state);
@@ -166,6 +182,24 @@ const createNote = async () => {
 	line-height: var(--leading-sm);
 
 	i { flex-shrink: 0; width: 16px; height: 16px; background-color: currentColor; }
+}
+
+._access {
+	flex-wrap: wrap;
+
+	span { flex: 1 1 12rem; }
+}
+
+._retry {
+	padding: 0;
+	border: 0;
+	background: transparent;
+	color: inherit;
+	font-size: inherit;
+	text-decoration: underline;
+	cursor: pointer;
+
+	&:focus-visible { outline: 2px solid currentColor; }
 }
 
 ._tools {

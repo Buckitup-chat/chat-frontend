@@ -450,3 +450,81 @@ describe('a write held for the device\'s owner', () => {
 		expect((await outbox.pendingEntries(USER)).map((e) => e.id)).toEqual([first]);
 	});
 });
+
+describe('an approval hold is the writing identity\'s', () => {
+	const NOTES_WRITER = 'u_' + 'c'.repeat(128);
+	const message = (tag: string, sender: string): Mutation[] => [{
+		type: 'insert',
+		modified: { message_id: `dmsg_${tag}`, sender_hash: sender, dialog_hash: DIALOG, tag },
+		syncMetadata: { relation: 'dialog_messages' },
+	}];
+	const NOTES = { kind: 'notes' } as const;
+
+	it('the notes identity\'s refused write holds its own writes of the shape, never the account\'s, and the reverse', async () => {
+		const { outbox, ingest } = tabs[0];
+		const mine = (await outbox.enqueue(message('mine', USER), USER))!;
+		const note = (await outbox.enqueue(message('note', NOTES_WRITER), USER, { signer: NOTES }))!;
+		const laterNote = (await outbox.enqueue(message('later-note', NOTES_WRITER), USER, { signer: NOTES }))!;
+		await outbox.recordFailure(note, new ingest.IngestError('refused', { approvalBlocked: true }));
+
+		expect([...await outbox.approvalHeldShapes(USER)]).toEqual(['notes:dialog_messages']);
+		const ready = (await outbox.readyEntries(USER)).map((e) => e.id);
+		expect(ready).toContain(mine);
+		expect(ready).not.toContain(note);
+		expect(ready).not.toContain(laterNote);
+		expect([...outbox.awaitingApprovalIds(await outbox.pendingEntries(USER))].sort()).toEqual([note, laterNote].sort());
+
+		// the account's own refusal holds the account's writes only
+		await outbox.recordFailure(note, new ingest.IngestError('later', { network: true }));
+		const other = (await outbox.enqueue(message('other', USER), USER))!;
+		await outbox.recordFailure(mine, new ingest.IngestError('refused', { approvalBlocked: true }));
+		expect([...await outbox.approvalHeldShapes(USER)].sort()).toEqual(['dialog_messages', 'notes:dialog_messages']);
+		expect(await outbox.approvalProbeCandidate(USER, 'dialog_messages')).toMatchObject({ id: mine });
+		expect(await outbox.approvalProbeCandidate(USER, 'notes:dialog_messages')).toMatchObject({ id: note });
+		expect([...outbox.awaitingApprovalIds(await outbox.pendingEntries(USER))]).toContain(other);
+	});
+
+	it('the gate banner shows the account\'s holds; the notes identity\'s go to their own handler', async () => {
+		const [tab] = tabs;
+		const derived: string[][] = [];
+		tab.ingest.onDerivedApprovalHolds((account, scopes) => { if (account === USER) derived.push(scopes); });
+		const note = (await tab.outbox.enqueue(message('note', NOTES_WRITER), USER, { signer: NOTES }))!;
+		await tab.outbox.recordFailure(note, new tab.ingest.IngestError('refused', { approvalBlocked: true }));
+		await becomeLeader(tab);
+		await vi.waitFor(() => expect(derived.at(-1)).toEqual(['notes:dialog_messages']));
+		expect(tab.gate.blockedWriteShapes()).toEqual([]);
+		expect(tab.gate.hasBlockedShapes()).toBe(false);
+	});
+});
+
+describe('a note read parked in another tab before the notes card is on the server', () => {
+	const NOTES_HASH = 'u_' + 'c'.repeat(128);
+	const notesCard = (tag: string): Mutation[] => [{ type: 'insert', modified: { user_hash: NOTES_HASH, tag }, syncMetadata: { relation: 'user_cards' } }];
+
+	it('wakes once the tab that sent the card has it accepted, through the outbox\'s change notification, and not before', async () => {
+		const [sender] = tabs;
+		const reader = await openTab();
+		tabs.push(reader);
+		const { holdSessionIdentities } = await import('@/lib/data/sessionIdentities');
+		holdSessionIdentities(USER, () => ({ userHash: NOTES_HASH, signingKey: async () => new Uint8Array(32) }));
+		const { startNotesAccess, stopNotesAccess } = await import('@/lib/notes/notesAccess');
+		const { waitForNotesReadAccess } = await import('@/lib/data/readSession');
+		startNotesAccess();
+		try {
+			let woken = false;
+			void waitForNotesReadAccess('card').then(() => { woken = true; });
+
+			const card = (await sender.outbox.enqueue(notesCard('notes-card'), USER, { signer: { kind: 'notes' } }))!;
+			// other writes of the account come and go: the read stays parked while the card is queued
+			const other = (await sender.outbox.enqueue(receipt('unrelated'), USER))!;
+			await sender.outbox.markServerAccepted(other);
+			await settle();
+			expect(woken).toBe(false);
+
+			await sender.outbox.markServerAccepted(card);
+			await vi.waitFor(() => expect(woken).toBe(true));
+		} finally {
+			stopNotesAccess();
+		}
+	});
+});

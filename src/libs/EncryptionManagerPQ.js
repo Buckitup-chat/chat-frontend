@@ -32,6 +32,8 @@ import {
 } from '@/lib/data/outbox';
 import { recoverIntents, signAndDispatchIntent } from '@/lib/data/intentRecovery';
 import { requestContactAccess, applyContactAccessIntent } from '@/lib/data/contactVouches';
+// Loaded with the session, not with this module: it pulls in the write and read paths.
+const notesAccess = () => import('@/lib/notes/notesAccess');
 import { classifySlotPrior, contactsPriorOf } from '@buckitup/pq-client/contactAccess';
 import { getStorageRow, getKnownStorageRow, putStorageRow, putStorageJsonPatch, saveStorageJsonPatch, saveStorageNotesOps, upsertStorageJsonPatch, upsertStorageRow } from '@/lib/data/userStorage';
 import { getLiveServerState, getLiveServerStateWithin, entityKeyFor } from '@/lib/data/userStorageBase';
@@ -949,6 +951,10 @@ export class EncryptionManagerPQ extends EventTarget {
     const signSkey = this.#signingKeyOf(userHash);
 
     this.#stopOutboxDrain();
+    // The notes identity's access on a gated server, asked for when it is refused.
+    notesAccess().then(({ startNotesAccess }) => {
+      if (this.#currentUserHash === userHash) startNotesAccess();
+    }).catch((e) => console.warn('[EncryptionManagerPQ] notes access not started:', e));
     startLeaderElection(userHash, () => drainPendingWrites(userHash, signSkey));
 
     this.#recoverIntents(userHash);
@@ -982,6 +988,7 @@ export class EncryptionManagerPQ extends EventTarget {
 
   #stopOutboxDrain() {
     stopDrainLoop();
+    notesAccess().then(({ stopNotesAccess }) => stopNotesAccess()).catch(() => {});
     stopLeaderElection();
     if (this.#outboxOnlineListener && typeof window !== 'undefined') {
       window.removeEventListener('online', this.#outboxOnlineListener);

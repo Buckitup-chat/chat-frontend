@@ -23,7 +23,7 @@ your other devices.").
 | PR 2: notes dialogs in `dialogs.store` | Reading, sending text, editing and retracting a message done |
 | PR 3: the note list | Done: reading, creating, renaming and deleting notes; recovered (unnamed) notes found, read and deleted |
 | PR 4: UI | Done: Notes in the Chats menu, list, search, new, rename, delete, unnamed notes, the owner notice, per-note drafts and the note chat |
-| PR 5: guarded mode | To do |
+| PR 5: access modes | Done: on-demand vouch in `guarded` and `trust`, per-signer approval holds, read sessions as the notes identity, the chain-depth outcome |
 
 
 ## The session
@@ -442,16 +442,73 @@ design system.
 - **People.** `UserList` leaves out this account's own note identities
   (`noteDialogs.ts` `isNoteIdentity`, followed as they become known).
 
-## PR 5: guarded mode (spec phase 3)
+## PR 5: access modes (spec phase 3)
 
-- On a notes write held as `not_in_trust_chain`, write the vouch on demand:
-  call `setContactAccess(account, notesHash, true)` on the active
-  `EncryptionManagerPQ` instance, which delegates to the SDK's `contactAccess`
-  service; then the write resumes.
-- Approval holds become per signer.
-- An account at the owner's maximum chain depth cannot keep notes on that
-  server: say so, never fail silently.
-- `trust` mode: read sessions as the notes identity.
+On an `open` server nothing changes: no vouch is written. In `guarded` and
+`trust` the account vouches for its notes identity, and only once the server
+refuses it (`src/lib/notes/notesAccess.ts`).
+
+- **Approval holds per signer.** An outbox approval hold belongs to the
+  identity that writes and the shape (`outbox.ts` `approvalScopeOf`): the
+  account's scope is the shape name, the notes identity's `notes:<shape>`. A
+  refused note write holds the notes identity's writes of that shape, never
+  the account's, and the reverse. The gate banner ("Waiting for approval by
+  the device owner") shows the account's holds only; the notes identity's go
+  to `notesAccess.ts` (`ingest.ts` `onDerivedApprovalHolds`).
+- **On-demand vouch.** On a held note write, or a refused read session of the
+  notes identity, `notesAccess.ts` reads the grant through the SDK's
+  `contactAccess` (`contactAccessView`) and, when none is confirmed or
+  pending, calls `EncryptionManagerPQ.setContactAccess(account, notesHash,
+  true)`: the account's `storage.read` and `storage.write` vouches for the
+  notes identity, durable as any contact-access request. Once verified rows
+  confirm the grant, one held write of each scope is sent again
+  (`ingest.ts` `HeldWriteProbe`) and the rest follow; parked reads reopen.
+  While anything waits it asks again on a backoff (15 s doubling to 5 min),
+  and at once on "Check again".
+- **States** (`NotesAccessState`), shown in the notes list:
+  `authorizing` (the vouch is on its way), `account_waits` (the account
+  itself is not approved, so it cannot vouch: `cannot-grant`,
+  `grant-not-in-effect`, `skipped:not-vouched`; nothing is signed),
+  `no_owner`, `device_unavailable`, and `too_deep`. A confirmed grant is
+  the client's preflight only: admission is the server's answer.
+- **Chain depth.** The notes identity is one step further from the owner than
+  the account. A note write the server still refuses after the grant is
+  confirmed, or a refused read session after it, is `too_deep`: the list says
+  the server does not take notes from this account, and the writes stay held,
+  neither failed nor dropped.
+- **Read sessions as the notes identity.** A note's dialog shapes and the notes
+  identity's own `dialog_keys` send the notes identity's token, never the
+  account's (`readSession.ts` `notesBearerFor`, `openNotesSession`). A
+  `401 read_session_required` opens one, proven with the notes identity's
+  key; no card is written to read. Refused (`403 not_in_trust_chain`), the
+  stream reports and parks (`waitForNotesReadAccess`). Before the notes
+  identity's card is on the server (`401 unknown_user`) it parks too, and the
+  card's acceptance wakes it: in the tab that sent the card through its
+  sender (`ingest.ts`), in every other tab of the account through the
+  outbox's change notification, once a notes card it saw queued is queued no
+  more (`notesAccess.ts`). A card another device of the account published
+  passes through no outbox here: such a read also tries again on the
+  `notesAccess.ts` backoff (15 s doubling to 5 min) until it opens. Waiting
+  for the card asks for no vouch, shows no access status and writes no card. With no
+  session to be had (no account open, another account's note), it is
+  unavailable and stops.
+- **Read-session isolation.** The notes identity's sessions are pinned to the
+  account session that opened them (`sessionGuard.ts`): after logout, an
+  account switch or the same account signing in again they give out no token,
+  sign nothing and keep no token from an open still in flight. A token goes
+  only to a read of that notes identity's own shapes: the notes keys of its
+  hash, or a note's dialog it was marked an identity of
+  (`noteDialogs.ts` `isNoteDialogIdentity`). A note of another account still
+  live on the device sends no bearer and opens nothing.
+- **Recovery of parked reads.** Access can change in other ways than this
+  vouch: the owner's own vouch, or the server leaving `trust`. So parked note
+  reads try again after every `notesAccess.ts` pass while a read waits:
+  paced by the same backoff, and at once on reconnect and on "Check again". A
+  refusal never starts a pass while one runs or is scheduled, so refusals do
+  not drive a loop. A parked stream that reads again ends the wait and clears
+  the access status, whether it read with a session or with none needed (the
+  server left `trust`) (`readSession.ts` `notesReadSucceeded`). When the
+  session ends, parked reads wake and stop.
 
 ## Acceptance
 
@@ -464,5 +521,9 @@ design system.
 - [ ] On a server with no owner, notes stay on the device and the UI says so;
       they go out once the server has an owner.
 - [ ] In `guarded` mode the first note works after the on-demand vouch.
+- [ ] In `trust` mode a note's dialog is read with the notes identity's read
+      sessions after the vouch, never with the account's.
+- [ ] An account at the owner's maximum chain depth is told its notes cannot
+      go to that server; its note writes stay held.
 - [ ] No notes card is published at registration or sign-in, only with the
       first message of the first note.

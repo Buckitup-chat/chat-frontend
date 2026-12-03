@@ -1,7 +1,8 @@
 // The dialogs of notes known on this device (pq_notes_to_self.proposed.md).
-// Their shapes are read with no credential of the account: a read session is
-// the account's, and sending it for a note's dialog would tell the server the
-// two belong together. A hash is marked when a note's context is made
+// Their shapes are read with no credential of the account, and in `trust`
+// with the notes identity's read session (readSession.ts): the account's
+// session sent for a note's dialog would tell the server the two belong
+// together. A hash is marked when a note's context is made
 // (EncryptionManagerPQ.noteDialog), and from every durable record that
 // names a derived signer (an outbox entry, a ready-row intent): a reload
 // replays and reconciles those before any note is opened. It stays marked: a
@@ -28,9 +29,23 @@ export function markNoteIdentity(userHash: string): void {
 	for (const listener of identityListeners) listener();
 }
 
+// The identities of each note's dialog as marked: its notes identity is the
+// one whose read sessions read it (readSession.ts), and no other's.
+const noteDialogIdentities = new Map<string, Set<string>>();
+
 export function markNoteDialog(dialogHash: string, identities: readonly string[] = []): void {
 	noteDialogHashes.add(dialogHash);
-	for (const hash of identities) markNoteIdentity(hash);
+	let known = noteDialogIdentities.get(dialogHash);
+	if (!known) noteDialogIdentities.set(dialogHash, known = new Set());
+	for (const hash of identities) {
+		known.add(hash);
+		markNoteIdentity(hash);
+	}
+}
+
+/** Whether `userHash` was marked an identity of the note's dialog `dialogHash`. */
+export function isNoteDialogIdentity(dialogHash: string, userHash: string): boolean {
+	return noteDialogIdentities.get(dialogHash)?.has(userHash) ?? false;
 }
 
 export function isNoteIdentity(userHash: string): boolean {
