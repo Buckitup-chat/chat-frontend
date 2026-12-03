@@ -1,0 +1,380 @@
+// @vitest-environment jsdom
+// The Notes screens (Menu_Notes.vue, Page_Chat.vue in note mode) over the real
+// app: the list, its search, a new note, a note opened as a chat with
+// yourself — text only, written by the notes identity, with none of a
+// contact's actions — renaming and deleting it, an unnamed (recovered) note
+// read and deleted, and this account's own note identities kept out of the
+// people it can chat with.
+import 'fake-indexeddb/auto';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { mount, flushPromises, type VueWrapper } from '@vue/test-utils';
+import { fromBase64 } from '@buckitup/pq-client/signature';
+import { deriveRootSlotUuid } from '@buckitup/pq-client/slotId';
+import { accountNotes } from '@buckitup/pq-client/notes';
+import { noteDialogContext } from '@buckitup/pq-client/noteDialog';
+import * as harness from './helpers/twoClients';
+import type { Client } from './helpers/twoClients';
+
+const { server, net, register, stopAll, newClient } = harness;
+
+const nav = vi.hoisted(() => ({
+	route: { name: 'notes', params: {} as Record<string, string>, query: {} as Record<string, string> },
+	pushed: [] as unknown[],
+	replaced: [] as unknown[],
+}));
+
+vi.mock('@lo-fi/local-vault', async () => (await import('./helpers/twoClients')).vaultModule);
+vi.mock('@lo-fi/local-vault/adapter/idb', () => ({}));
+vi.mock('@lo-fi/local-data-lock', () => ({ removeLocalAccount: async () => {} }));
+vi.mock('vue-router', () => ({
+	useRoute: () => nav.route,
+	useRouter: () => ({ push: async (to: unknown) => { nav.pushed.push(to); }, replace: async (to: unknown) => { nav.replaced.push(to); } }),
+}));
+
+const OWNER = 'u_' + 'e'.repeat(128);
+let deviceAdmin: string | null = OWNER;
+const waitFor = (check: () => unknown, timeout = 20_000) => vi.waitFor(check, { timeout, interval: 100 });
+
+/** What the screens ask through $swal, and the answer each gets. */
+let swalAnswer: (opts: Record<string, unknown>) => { isConfirmed?: boolean; value?: unknown } = () => ({});
+const swalCalls: Record<string, unknown>[] = [];
+const swal = { fire: async (opts: Record<string, unknown>) => { swalCalls.push(opts); return swalAnswer(opts); } };
+
+const mounted: VueWrapper[] = [];
+const mountScreen = async (component: unknown) => {
+	const wrapper = mount(component as never, {
+		global: {
+			provide: { $swal: swal, $route: nav.route, $router: { push: async (to: unknown) => { nav.pushed.push(to); } } },
+			stubs: { Avatar: true, TransferPanel: true, FileStateModal: true, EditHistoryModal: true, CheckpointDiffModal: true, Chats_List: true },
+		},
+	});
+	mounted.push(wrapper);
+	await flushPromises();
+	return wrapper;
+};
+const notesList = async () => mountScreen((await import('@/views/menu/views/Menu_Notes.vue')).default);
+const chatScreen = async () => mountScreen((await import('@/views/chats/Page_Chat.vue')).default);
+
+const notesStore = async () => {
+	const store = (await import('@/store/notes.store')).useNotesStore();
+	await waitFor(() => expect(store.state.kind).toBe('listed'));
+	return store;
+};
+const notesOf = async () => {
+	const { EncryptionManagerPQ } = await import('@/libs/EncryptionManagerPQ');
+	const keys = await EncryptionManagerPQ.getInstance().exportVaultKeys();
+	return { keys, notes: accountNotes({ signSkey: fromBase64(keys.sign_skey), cryptSkey: fromBase64(keys.crypt_skey) }) };
+};
+const rowTitles = (w: VueWrapper, selector: string) => w.findAll(selector).map((r) => r.find('._title').text());
+const bubbles = (w: VueWrapper) => w.findAll('.message-wrapper');
+
+const draftInput = (w: VueWrapper) => w.find('.chat-footer input[type="text"]').element as HTMLInputElement;
+const openNote = (noteId: string) => {
+	nav.route.name = 'note';
+	nav.route.params = { noteId };
+};
+
+const send = async (w: VueWrapper, text: string) => {
+	await w.find('.chat-footer input[type="text"]').setValue(text);
+	await w.find('.chat-footer form').trigger('submit');
+};
+
+let A: Client;
+beforeEach(() => {
+	server.reset();
+	net.mode = 'online';
+	nav.route.name = 'notes';
+	nav.route.params = {};
+	nav.route.query = {};
+	nav.pushed.length = 0;
+	nav.replaced.length = 0;
+	deviceAdmin = OWNER;
+	swalCalls.length = 0;
+	swalAnswer = () => ({});
+	server.route = (url) => {
+		if (url.endsWith('/device_identity')) return Response.json({ device_id: 'BK-001', admin: deviceAdmin ? { user_hash: deviceAdmin } : null });
+		const where = /\/shapes\?table=user_cards&where=([^&]+)/.exec(url)?.[1];
+		if (!where) return undefined;
+		const hash = /user_hash='([^']+)'/.exec(decodeURIComponent(where))?.[1];
+		const row = hash ? server.table('user_cards').get(hash) : undefined;
+		return Response.json([...(row ? [{ key: hash, value: row, headers: { operation: 'insert' } }] : []), { headers: { control: 'up-to-date' } }]);
+	};
+	A = newClient('Alice');
+});
+afterEach(() => {
+	for (const w of mounted.splice(0)) w.unmount();
+	stopAll();
+});
+
+describe('the notes list', () => {
+	it('lists the notes, finds them by name, and opens a new one once named', async () => {
+		await register(A);
+		const store = await notesStore();
+		await store.create('Groceries');
+		await store.create('Ideas');
+		const list = await notesList();
+		await waitFor(() => expect(rowTitles(list, '._note')).toEqual(['Groceries', 'Ideas']));
+
+		await list.find('._search input').setValue('GROC');
+		expect(rowTitles(list, '._note')).toEqual(['Groceries']);
+		await list.find('._search input').setValue('nothing like it');
+		expect(list.text()).toContain('No notes match your search');
+		await list.find('._search input').setValue('');
+
+		swalAnswer = (opts) => (opts.input === 'text' ? { isConfirmed: true, value: '  Trip  ' } : {});
+		await list.find('button._new').trigger('click');
+		await waitFor(() => expect(rowTitles(list, '._note')).toEqual(['Groceries', 'Ideas', 'Trip']));
+		const trip = store.notes.find((n) => n.name === 'Trip')!;
+		await waitFor(() => expect(nav.pushed.at(-1)).toEqual({ name: 'note', params: { noteId: trip.id } }));
+	}, 60_000);
+
+	it('creates nothing when the person cancels the name', async () => {
+		await register(A);
+		const store = await notesStore();
+		const list = await notesList();
+		swalAnswer = () => ({ isConfirmed: false });
+		await list.find('button._new').trigger('click');
+		await flushPromises();
+		expect(store.notes).toEqual([]);
+		expect(nav.pushed).toEqual([]);
+	}, 60_000);
+});
+
+describe('the notes entry', () => {
+	it('sits at the top of the chats list and opens the notes', async () => {
+		await register(A);
+		nav.route.name = 'chats';
+		const chats = await mountScreen((await import('@/views/menu/views/Menu_Chats.vue')).default);
+		const entry = chats.find('._notes_entry');
+		expect(entry.text()).toContain('Notes');
+		await entry.trigger('click');
+		await waitFor(() => expect(nav.pushed.at(-1)).toEqual({ name: 'notes' }));
+	}, 60_000);
+
+	it('the notes list leads back to the chats', async () => {
+		await register(A);
+		await notesStore();
+		const list = await notesList();
+		await list.find('button._back').trigger('click');
+		await waitFor(() => expect(nav.pushed.at(-1)).toEqual({ name: 'chats' }));
+	}, 60_000);
+});
+
+describe('the notes list, while this server has no owner', () => {
+	it('says the notes are kept on this device', async () => {
+		await register(A);
+		await notesStore();
+		const shown = await notesList();
+		await flushPromises();
+		expect(shown.find('._owner_wait').exists()).toBe(false);
+		shown.unmount();
+
+		// the notes identity's card waits for the server's first owner (derivedCard.ts)
+		deviceAdmin = null;
+		const { EncryptionManagerPQ } = await import('@/libs/EncryptionManagerPQ');
+		const em = EncryptionManagerPQ.getInstance();
+		const { ensureDerivedCard } = await import('@/lib/notes/derivedCard');
+		const { keys } = await notesOf();
+		const handle = await ensureDerivedCard(em.derivedCard({ kind: 'notes' }), async () => fromBase64(keys.sign_skey));
+		expect(typeof handle === 'string' ? handle : handle.held?.reason).toBe('awaiting_owner');
+
+		const list = await notesList();
+		await waitFor(() => expect(list.find('._owner_wait').text()).toContain('kept on this device until this server has an owner'));
+	}, 60_000);
+});
+
+describe('unnamed notes that cannot be checked', () => {
+	it('are said to be unavailable, not shown as none', async () => {
+		await register(A);
+		// a reload with the notes identity's keys never live
+		server.freeze('dialog_keys', () => false);
+		await harness.startApp(A);
+		await A.app.store.login(A.hash);
+		const store = await notesStore();
+		await waitFor(() => expect(store.recoveredState).toMatchObject({ kind: 'unavailable' }), 20_000);
+		const list = await notesList();
+		expect(list.find('._unnamed_unavailable').text()).toContain('cannot be checked right now');
+		expect(list.findAll('._unnamed').length).toBe(0);
+		// a search is about the named notes: the notice steps aside
+		await list.find('._search input').setValue('x');
+		expect(list.find('._unnamed_unavailable').exists()).toBe(false);
+	}, 90_000);
+});
+
+describe('a note opened', () => {
+	it('is a chat with yourself: written by the notes identity, with none of a contact\'s actions, and no receipt', async () => {
+		await register(A);
+		const store = await notesStore();
+		const { note } = await store.create('Diary');
+		nav.route.name = 'note';
+		nav.route.params = { noteId: note.id };
+		// the screen asks for no receipt at all in a note, not merely one the engine refuses
+		const receipts = vi.spyOn(A.app.$dialogs, 'sendDeliveredReceipt');
+		const reads = vi.spyOn(A.app.$dialogs, 'sendReadReceipt');
+		const chat = await chatScreen();
+		await waitFor(() => expect(chat.find('.chat-header').text()).toContain('Diary'));
+
+		// no checkpoint, guardian, photo or file actions; a notes tile, rename and delete instead
+		expect(chat.find('.checkpoint-btn').exists()).toBe(false);
+		expect(chat.find('.attach-btn').exists()).toBe(false);
+		expect(chat.find('.avatar').exists()).toBe(false);
+		expect(chat.find('.note-tile').exists()).toBe(true);
+		expect(chat.findAll('.note-action').length).toBe(2);
+
+		await send(chat, 'first thought');
+		const { notes } = await notesOf();
+		const ctx = noteDialogContext(notes, note.id);
+		await waitFor(() => expect([...server.table('dialog_messages').values()].map((r) => [r.sender_hash, r.dialog_hash])).toEqual([[ctx.authorHash, ctx.dialogHash]]));
+		expect(ctx.authorHash).not.toBe(A.hash);
+		await waitFor(() => expect(bubbles(chat).length).toBe(1));
+		// a message read from the server alone (no optimistic copy) is mine too: its author is the notes identity
+		await A.app.$dialogs.sendMessage({ noteId: note.id } as never, 'second thought', () => {});
+		await waitFor(() => expect(bubbles(chat).length).toBe(2));
+		await waitFor(() => expect(bubbles(chat).map((b) => b.classes().includes('justify-content-end'))).toEqual([true, true]));
+
+		// its message takes neither a reaction nor a quote
+		await chat.find('.message-bubble').trigger('contextmenu');
+		await flushPromises();
+		expect(chat.find('.context-menu').exists()).toBe(true);
+		expect(chat.findAll('.context-menu-emoji').length).toBe(0);
+		expect(chat.find('.context-menu').text()).not.toContain('Reply');
+		expect(chat.find('.context-menu').text()).not.toContain('Confirm read');
+
+		await new Promise((resolve) => setTimeout(resolve, 1_000));
+		expect(server.posts.filter((p) => p.relation === 'dialog_message_receipts' || p.relation === 'dialog_message_reactions')).toEqual([]);
+		expect([receipts.mock.calls.length, reads.mock.calls.length]).toEqual([0, 0]);
+	}, 60_000);
+
+	it('is renamed and deleted from its header', async () => {
+		await register(A);
+		const store = await notesStore();
+		const { note } = await store.create('Draft');
+		nav.route.name = 'note';
+		nav.route.params = { noteId: note.id };
+		const chat = await chatScreen();
+		await waitFor(() => expect(chat.find('.chat-header').text()).toContain('Draft'));
+
+		swalAnswer = (opts) => (opts.input === 'text' ? { isConfirmed: true, value: 'Final' } : {});
+		await chat.find('.note-action[aria-label="Rename note"]').trigger('click');
+		await waitFor(() => expect(chat.find('.chat-header').text()).toContain('Final'));
+		expect(swalCalls.at(-1)).toMatchObject({ inputValue: 'Draft' });
+
+		swalAnswer = (opts) => ({ isConfirmed: opts.icon === 'warning' });
+		await chat.find('.note-action[aria-label="Delete note"]').trigger('click');
+		await waitFor(() => expect(nav.pushed.at(-1)).toEqual({ name: 'notes' }));
+		await waitFor(() => expect(store.notes.map((n) => n.id)).not.toContain(note.id));
+	}, 60_000);
+
+	it('an unnamed note is read, not written to, and can be deleted', async () => {
+		await register(A);
+		const store = await notesStore();
+		const { note } = await store.create('Lost');
+		const messageId = (await A.app.$dialogs.sendMessage({ noteId: note.id } as never, 'still here', () => {})) as unknown as string;
+		await waitFor(() => expect(server.table('dialog_messages').get(messageId)).toBeTruthy());
+		// the list loses its entry (another device): the note is found unnamed
+		const { keys, notes } = await notesOf();
+		const { _getStorageJsonCodecForTests } = await import('@/lib/data/storageIntent');
+		const { putStorageRow } = await import('@/lib/data/userStorage');
+		const codec = _getStorageJsonCodecForTests()!;
+		const rowOf = (uuid: string) => server.table('user_storage').get(`${A.hash}|${uuid}`) as { value_b64?: string } | undefined;
+		const root = await codec.decrypt(rowOf(deriveRootSlotUuid(fromBase64(keys.crypt_skey)))!.value_b64!);
+		const uuid = (root.slots as Record<string, string>).notes;
+		const { valueB64 } = await codec.encrypt({ notes: {} });
+		await putStorageRow({ userHash: A.hash, uuid, valueB64, hashB64: null, signSkey: fromBase64(keys.sign_skey) });
+		const ctx = noteDialogContext(notes, note.id);
+		await waitFor(() => expect(store.recovered.map((n) => n.peerHash)).toEqual([ctx.peerHash]));
+
+		const list = await notesList();
+		await waitFor(() => expect(rowTitles(list, '._unnamed')).toEqual(['Unnamed note']));
+
+		nav.route.name = 'note_unnamed';
+		nav.route.params = { peerHash: ctx.peerHash };
+		const chat = await chatScreen();
+		await waitFor(() => expect(chat.find('.chat-header').text()).toContain('Unnamed note'));
+		await waitFor(() => expect(chat.text()).toContain('still here'));
+		expect(chat.find('.chat-footer').exists()).toBe(false);
+		expect(chat.find('.note-action[aria-label="Rename note"]').exists()).toBe(false);
+
+		swalAnswer = (opts) => ({ isConfirmed: opts.icon === 'warning' });
+		await chat.find('.note-action[aria-label="Delete note"]').trigger('click');
+		await waitFor(() => expect(server.table('dialog_keys').get(`${ctx.dialogHash}|${ctx.authorHash}`)?.deleted_flag).toBe(true), 30_000);
+		expect(server.table('dialog_messages').get(messageId)?.deleted_flag).toBe(true);
+	}, 90_000);
+});
+
+describe('a note\'s unsent text', () => {
+	it('is kept for that note alone, across leaving and coming back', async () => {
+		await register(A);
+		const store = await notesStore();
+		const { note: first } = await store.create('First');
+		const { note: second } = await store.create('Second');
+
+		openNote(first.id);
+		let chat = await chatScreen();
+		await waitFor(() => expect(chat.find('.chat-header').text()).toContain('First'));
+		const { notes } = await notesOf();
+		const self = noteDialogContext(notes, first.id).authorHash;
+		const { loadDraft } = await import('@/lib/data/drafts');
+		// typed once the note's stored draft is read: the debounced save keeps it under this note
+		await new Promise((resolve) => setTimeout(resolve, 500));
+		await chat.find('.chat-footer input[type="text"]').setValue('half a thought');
+		await waitFor(() => expect(loadDraft(self, `note:${first.id}`)).resolves.toMatchObject({ text: 'half a thought' }));
+		chat.unmount();
+		await flushPromises();
+
+		openNote(second.id);
+		chat = await chatScreen();
+		await waitFor(() => expect(chat.find('.chat-header').text()).toContain('Second'));
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		expect(draftInput(chat).value).toBe('');
+		chat.unmount();
+		await flushPromises();
+
+		openNote(first.id);
+		chat = await chatScreen();
+		await waitFor(() => expect(draftInput(chat).value).toBe('half a thought'));
+	}, 60_000);
+});
+
+describe('switching the account', () => {
+	it('leaves an open note for the new account\'s notes', async () => {
+		await register(A);
+		const store = await notesStore();
+		const { note } = await store.create('Mine');
+		openNote(note.id);
+		const chat = await chatScreen();
+		await waitFor(() => expect(chat.find('.chat-header').text()).toContain('Mine'));
+		expect(nav.replaced).toEqual([]);
+
+		const { userPQStore } = await import('@/store/userPQ.store');
+		const $userPQ = userPQStore() as unknown as { currentUserHash: string | null };
+		const before = $userPQ.currentUserHash;
+		$userPQ.currentUserHash = 'u_' + 'f'.repeat(128);
+		try {
+			await waitFor(() => expect(nav.replaced).toEqual([{ name: 'notes' }]));
+		} finally {
+			$userPQ.currentUserHash = before;
+		}
+	}, 60_000);
+});
+
+describe('the people to chat with', () => {
+	it('leave out this account\'s own note identities', async () => {
+		await register(A);
+		const store = await notesStore();
+		const { note } = await store.create('Private');
+		await A.app.$dialogs.sendMessage({ noteId: note.id } as never, 'publishes the note cards', () => {});
+		const { notes } = await notesOf();
+		const ctx = noteDialogContext(notes, note.id);
+		await waitFor(() => expect([ctx.authorHash, ctx.peerHash].every((h) => server.table('user_cards').has(h))).toBe(true));
+
+		const users = await mountScreen((await import('@/components/UserList.vue')).default);
+		await waitFor(() => expect(users.findAll('._user').length).toBeGreaterThan(0), 10_000).catch(() => undefined);
+		const html = users.html();
+		expect(html).not.toContain(ctx.authorHash.slice(2, 20));
+		expect(html).not.toContain(ctx.peerHash.slice(2, 20));
+		const { userPQStore } = await import('@/store/userPQ.store');
+		const listed = userPQStore().allNetworkUsers.map((u: { user_hash: string }) => u.user_hash);
+		expect(listed).toEqual(expect.arrayContaining([ctx.authorHash, ctx.peerHash]));
+	}, 60_000);
+});

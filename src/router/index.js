@@ -29,6 +29,27 @@ const routes = [
 	},
 
 	{
+		path: '/notes',
+		name: 'notes',
+		component: () => import('../views/Page_Empty.vue'),
+		meta: { auth: true, name: 'Notes' },
+	},
+	// A note of the account opens in the chat screen, written by its notes identity.
+	{
+		path: '/note/:noteId',
+		name: 'note',
+		component: () => import('../views/chats/Page_Chat.vue'),
+		meta: { auth: true, name: 'Note' },
+	},
+	// A recovered note: its dialog, with no entry in the list — read and deleted only.
+	{
+		path: '/note/unnamed/:peerHash',
+		name: 'note_unnamed',
+		component: () => import('../views/chats/Page_Chat.vue'),
+		meta: { auth: true, name: 'Unnamed note' },
+	},
+
+	{
 		path: '/rooms',
 		name: 'rooms',
 		component: () => import('../views/rooms/Page_Room_Empty.vue'),

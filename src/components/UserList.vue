@@ -6,6 +6,7 @@ import { ref, computed, onMounted, onBeforeUnmount, watch, inject } from 'vue'
 import { userPQStore } from '@/store/userPQ.store'
 import { useDialogsStore } from '@/store/dialogs.store'
 import { useAccountSyncStatus } from '@/composables/useAccountSyncStatus'
+import { isNoteIdentity, onNoteIdentitiesChange } from '@/lib/data/noteDialogs'
 import type { UserCardRow } from '@buckitup/pq-client/types'
 
 const emit = defineEmits<{ select: [address: string, opts?: { checkpoint?: boolean | string }] }>()
@@ -38,10 +39,18 @@ const select = (address: string) => {
   emit('select', address)
 }
 
+// The cards of this account's own notes (the notes identity, a note's peer)
+// are no one to chat with: they are left out, as each becomes known
+// (noteDialogs.ts — from sign-in, and as the notes list is read).
+const noteIdentitiesSeen = ref(0)
+const stopNoteIdentities = onNoteIdentitiesChange(() => { noteIdentitiesSeen.value++ })
+onBeforeUnmount(stopNoteIdentities)
+
 const filtered = computed(() => {
+  void noteIdentitiesSeen.value
   let list = users.value
   if ($userPQ.currentUserHash) {
-    list = list.filter((u) => u.user_hash !== $userPQ.currentUserHash)
+    list = list.filter((u) => u.user_hash !== $userPQ.currentUserHash && !isNoteIdentity(u.user_hash))
   }
   if (search.value) {
     const term = search.value.toLowerCase()

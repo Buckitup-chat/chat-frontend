@@ -14,8 +14,18 @@ const noteDialogHashes = new Set<string>();
 // ingest.ts). Marked with their dialogs; they stay marked.
 const noteIdentityHashes = new Set<string>();
 
+const identityListeners = new Set<() => void>();
+
+/** Told each time an identity of a note becomes known here (a list of people hides them). */
+export function onNoteIdentitiesChange(listener: () => void): () => void {
+	identityListeners.add(listener);
+	return () => { identityListeners.delete(listener); };
+}
+
 export function markNoteIdentity(userHash: string): void {
+	if (noteIdentityHashes.has(userHash)) return;
 	noteIdentityHashes.add(userHash);
+	for (const listener of identityListeners) listener();
 }
 
 export function markNoteDialog(dialogHash: string, identities: readonly string[] = []): void {

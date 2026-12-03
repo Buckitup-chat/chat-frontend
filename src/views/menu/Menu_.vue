@@ -4,9 +4,9 @@
 		<nav class="_rail" aria-label="Sections">
 			<div class="_logo" v-if="!$breakpoint.lt('md')"><i class="_icon_logo"></i></div>
 
-			<router-link v-for="tab in tabs" :key="tab.key" :to="tab.to" class="_tab" :class="[`_${tab.key}`, { _active: menu === tab.key }]"
-				:aria-label="tab.label" :aria-current="menu === tab.key ? 'page' : undefined" :title="tab.label">
-				<i :class="menu === tab.key ? `_icon_${tab.icon}_filled` : `_icon_${tab.icon}`"></i>
+			<router-link v-for="tab in tabs" :key="tab.key" :to="tab.to" class="_tab" :class="[`_${tab.key}`, { _active: activeTab === tab.key }]"
+				:aria-label="tab.label" :aria-current="activeTab === tab.key ? 'page' : undefined" :title="tab.label">
+				<i :class="activeTab === tab.key ? `_icon_${tab.icon}_filled` : `_icon_${tab.icon}`"></i>
 				<span>{{ tab.label }}</span>
 			</router-link>
 		</nav>
@@ -143,10 +143,14 @@
 
 <script setup>
 import TransferDock from '@/components/chat/TransferDock.vue';
+import { useNotesStore } from '@/store/notes.store';
 import { useBreakpoint } from '@/composables/useBreakpoint';
 import { shallowRef, defineAsyncComponent, inject, watch, computed } from 'vue';
 const $route = inject('$route');
 const $breakpoint = useBreakpoint();
+// The notes list is followed from sign-in, wherever the person is: its notes'
+// identities are known at once, and a deletion goes on without Notes open.
+useNotesStore();
 
 const tabs = [
 	{ key: 'chats', label: 'Chats', icon: 'chats', to: '/chats' },
@@ -160,11 +164,13 @@ const menuRegistry = {
 	users: { component: 'Menu_Users', title: 'Network Users' },
 	rooms: { component: 'Menu_Rooms', title: 'Rooms' },
 	chats: { component: 'Menu_Chats', title: 'Chats' },
+	notes: { component: 'Menu_Notes', title: 'Notes' },
 	account: { component: 'Menu_Account', title: 'Account' },
 };
 const menu = computed(() => {
 	const routeName = $route.name;
 	if (!routeName) return null;
+	if (routeName === 'notes' || routeName.startsWith('note')) return 'notes';
 	if (routeName.includes('contact') || routeName === 'contacts') return 'contacts';
 	if (routeName === 'users') return 'users';
 	if (routeName.includes('room') || routeName === 'rooms') return 'rooms';
@@ -172,6 +178,8 @@ const menu = computed(() => {
 	if (routeName.includes('account') || routeName.includes('backup')) return 'account';
 	return null;
 });
+// Notes live in the Chats section: its tab stays the current one.
+const activeTab = computed(() => (menu.value === 'notes' ? 'chats' : menu.value));
 const component = shallowRef(null);
 watch(menu, (val) => {
 	const registry = val && menuRegistry[val];

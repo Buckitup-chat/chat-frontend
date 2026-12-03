@@ -1,4 +1,7 @@
 <template>
+	<!-- Notes are chats with yourself: they open from the top of the chats list. -->
+	<UiRow class="_notes_entry mb-2" icon="notes" tone="accent" title="Notes" sub="Chats with yourself, on all your devices" button
+		@select="openNotes" />
 	<div class="text-center mt-4" v-if="isLoading">
 		<div class="spinner-border text-primary" role="status" style="width: 1.5rem; height: 1.5rem;">
 			<span class="visually-hidden">Loading...</span>
@@ -13,6 +16,7 @@
 import { useMenu } from '@/composables/useMenu';
 
 import Chats_List from '@/views/chats/Chats_List.vue';
+import UiRow from '@/components/ui/UiRow.vue';
 import { ref, inject, watch, onMounted, computed } from 'vue';
 import { userPQStore } from '@/store/userPQ.store';
 
@@ -33,6 +37,10 @@ const select = (address, opts = {}) => {
 		...(opts.checkpoint ? { query: { checkpoint: opts.checkpoint === true ? '1' : opts.checkpoint } } : {}),
 	});
 	closeMenu();
+};
+
+const openNotes = () => {
+	$router.push({ name: 'notes' });
 };
 
 const isLoading = computed(() => !$userPQ.isInitialized);

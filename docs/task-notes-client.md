@@ -22,11 +22,9 @@ your other devices.").
 | Note dialog contexts in the session | `EncryptionManagerPQ.noteDialog`, `recoveredNoteDialog`, bound to the session; `noteWrites.ts` `checkNoteRow` |
 | PR 2: notes dialogs in `dialogs.store` | Reading, sending text, editing and retracting a message done |
 | PR 3: the note list | Done: reading, creating, renaming and deleting notes; recovered (unnamed) notes found, read and deleted |
-| PR 4: UI | To do |
+| PR 4: UI | Done: Notes in the Chats menu, list, search, new, rename, delete, unnamed notes, the owner notice, per-note drafts and the note chat |
 | PR 5: guarded mode | To do |
 
-Notes dialogs are reachable through `dialogs.store` only, and the list through
-`notes.store`: no view opens either yet. The UI is PR 4.
 
 ## The session
 
@@ -413,13 +411,36 @@ alike, rather than fail the whole read.
 
 ## PR 4: UI
 
-- Route `/note/:noteId`, served by `Page_Chat`.
-- For notes hide receipts ("saved", not "delivered"), reactions, gallery, guardian
-  invites, checkpoints; files come later.
-- "Notes" entry in the chats menu; list, new, rename, delete, search per the
-  design.
-- `UserList` and contact search hide derived cards.
-- The "waits for an owner" state from #107 item 1.
+Built from the app's own components and style (the menu shell, `UiRow`,
+`ChatWindow`), in the visual language of the Personas design: no separate
+design system.
+
+- **Navigation.** Notes live inside Chats: a "Notes" row at the top of the
+  chats list (`Menu_Chats.vue`) opens the notes list, which leads back to
+  Chats; the rail keeps Chats marked while the notes are open (`Menu_.vue`).
+  The menu shell follows the notes list from sign-in, so a note's identities
+  are known and a deletion goes on wherever the person is. When the account
+  changes while a note is open, the page goes to the new account's notes.
+- **The list** (`src/views/menu/views/Menu_Notes.vue`): rows like the chats
+  list, searched by name; "New note" asks for a name (`notePrompts.ts`,
+  checked by `normalizeNoteName`) and opens the note. A note being deleted says
+  so, or why it is not. Notes the list does not name are listed apart as
+  "Unnamed notes"; while they cannot be checked, the section says so. A list
+  that cannot be read or reached says so; it is never shown as empty.
+- **No owner yet** (#107 item 1): while the account's sync status is
+  `awaiting_owner`, the list says "Notes are kept on this device until this
+  server has an owner".
+- **A note** opens in `Page_Chat`: `/note/:noteId`, and
+  `/note/unnamed/:peerHash` for an unnamed one. "Me" is the notes identity
+  (`selfHashOf`): its messages are the person's own. `ChatWindow` `noteMode`
+  offers text only — no reactions, quotes, read or delivered receipts, files,
+  checkpoints, guardian invitations or peer photos — and the page sends no
+  receipt. The header renames and deletes the note. An unnamed note is
+  `readOnly`: read and deleted, never written to. Unsent text is kept per
+  note: `ChatWindow` `draftKey` (`note:<note id>`, `note:peer:<peer hash>`)
+  names the draft, under the notes identity, in the app's draft store.
+- **People.** `UserList` leaves out this account's own note identities
+  (`noteDialogs.ts` `isNoteIdentity`, followed as they become known).
 
 ## PR 5: guarded mode (spec phase 3)
 
