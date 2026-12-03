@@ -35,6 +35,7 @@ import { hasMessageIntent } from '@/lib/data/intents';
 import { serialized } from '@/lib/data/serialized';
 import { useDialogsStore } from '@/store/dialogs.store';
 import { userPQStore } from '@/store/userPQ.store';
+import { isNoteIdentity } from '@/lib/data/noteDialogs';
 
 let seq = 0;
 
@@ -74,6 +75,10 @@ export const useTransfersStore = defineStore('transfers', () => {
 	// ---------- queueing ----------
 
 	const enqueueBatch = async (peerHash, files, caption = '') => {
+		// Files go to a contact's dialog only. A note takes none (SDK 1.4.0
+		// defines no note attachments), and the account must never upload one
+		// for it: refused before anything is stored or sent.
+		if (!peerHash || isNoteIdentity(peerHash)) throw new Error('Attachments in notes are not supported yet');
 		const { v7 } = await import('uuid');
 		// Unique beyond this page: it names the batch's record and lock.
 		const batchId = `batch_${v7()}`;

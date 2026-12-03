@@ -818,6 +818,7 @@ const { avatarUrl, viewer, openGallery } = usePeerGallery({ peerHash, messages: 
 // rest — per-row pause/resume/cancel, ordering, and sending the message when
 // the last live row lands.
 const handleSendFile = (files, caption) => {
+    if (isNote.value) return; // a note takes no attachments yet (ChatWindow offers none)
     $transfers.enqueueBatch(peerHash.value, files, caption).catch((e) => {
         console.error('Failed to enqueue transfers:', e);
     });
@@ -870,7 +871,9 @@ const fetchImage = async (part) => {
 };
 
 // Kick off fetches for images that appeared in the rendered list.
+// A note's file is never fetched: attachments in notes are not supported yet (fileIntegrity.ts).
 watch(() => decryptedMessages.value, (msgs) => {
+    if (isNote.value) return;
     for (const m of msgs || []) {
         for (const p of m.parts || []) {
             if (p.kind === 'image') fetchImage(p);
@@ -955,6 +958,7 @@ const handleKeepFile = async (on) => {
 };
 
 watch(() => decryptedMessages.value, (msgs) => {
+    if (isNote.value) return; // nor looked up
     for (const m of msgs || []) {
         for (const p of m.parts || []) {
             const key = fileKey(p);

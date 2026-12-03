@@ -101,6 +101,13 @@
             <!-- §1.4 video: ThumbHash frame with a play button; playback
                  starts on the first chunk. The bar underneath is two-layer —
                  played over the buffer the browser has actually decrypted. -->
+            <div v-for="a in noteAttachmentsOf(msg)" :key="a.fileId" class="msg-file _note_attachment">
+              <span class="msg-file-icon">📄</span>
+              <div class="msg-file-body">
+                <div class="msg-file-name">{{ a.name }}</div>
+                <div class="msg-file-meta">Attachments in notes are not supported yet</div>
+              </div>
+            </div>
             <div v-for="v in videosOf(msg)" :key="v.fileId" class="msg-video">
               <div class="msg-video-frame" :style="{ aspectRatio: v.widthAspect + ' / ' + v.heightAspect }"
                 :role="videos[fileKey(v)]?.url ? undefined : 'button'"
@@ -744,9 +751,16 @@ const toggleQuoteChain = (msg, qi) => {
 // A deleted message carries no parts; the copies this account kept of its
 // files stand in for them, as file rows that open from this device (a kept
 // entry is a file part with more fields).
-const filesOf = (msg) => (msg._deleted
+const filesOf = (msg) => (props.noteMode ? [] : msg._deleted
   ? props.keptByMessage[msg.id] || []
   : (msg.parts || []).filter((p) => p.kind === 'file'));
+
+// A note shows no file of its own: attachments in notes are not supported yet
+// (SDK 1.4.0), so one written by another client is named, never fetched.
+const NOTE_ATTACHMENT_KINDS = new Set(['file', 'image', 'video']);
+const noteAttachmentsOf = (msg) => (props.noteMode && !msg._deleted
+  ? (msg.parts || []).filter((p) => NOTE_ATTACHMENT_KINDS.has(p.kind))
+  : []);
 
 const audioElements = new Map();
 const playWhenReady = new Set();
@@ -818,8 +832,8 @@ const partial = (part) => {
 const refusedFile = (part) => !!props.refused[fileKey(part)];
 /** The uploader deleted the file: its manifest says so (a download answered so is recorded there too). */
 const deletedOnServer = (part) => !!props.availability[fileKey(part)]?.deleted;
-const imagesOf = (msg) => (msg.parts || []).filter((p) => p.kind === 'image');
-const videosOf = (msg) => (msg.parts || []).filter((p) => p.kind === 'video');
+const imagesOf = (msg) => (props.noteMode ? [] : (msg.parts || []).filter((p) => p.kind === 'image'));
+const videosOf = (msg) => (props.noteMode ? [] : (msg.parts || []).filter((p) => p.kind === 'video'));
 
 // Two layers, both read off the element itself: how far playback got, and
 // how much the browser actually holds decrypted.

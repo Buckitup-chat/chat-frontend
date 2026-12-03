@@ -24,6 +24,7 @@ your other devices.").
 | PR 3: the note list | Done: reading, creating, renaming and deleting notes; recovered (unnamed) notes found, read and deleted |
 | PR 4: UI | Done: Notes in the Chats menu, list, search, new, rename, delete, unnamed notes, the owner notice, per-note drafts and the note chat |
 | PR 5: access modes | Done: on-demand vouch in `guarded` and `trust`, per-signer approval holds, read sessions as the notes identity, the chain-depth outcome |
+| PR 6: attachments and voice notes | Blocked on the SDK: 1.4.0 defines no note attachments. Done meanwhile: attachments refused in notes at every entry point, and a note's file never read |
 
 
 ## The session
@@ -510,6 +511,59 @@ refuses it (`src/lib/notes/notesAccess.ts`).
   server left `trust`) (`readSession.ts` `notesReadSucceeded`). When the
   session ends, parked reads wake and stop.
 
+## PR 6: attachments and voice notes
+
+### Blocker: SDK attachment support for notes
+
+The chat spec gives a note files as in any dialog, with the notes identity as
+the uploader (`pq_notes_to_self.proposed.md` § A note is a dialog). SDK 1.4.0
+does not define them yet
+([notes contract, Integration limitations](https://github.com/Buckitup-chat/pq-library/blob/bb3a1f3b6e15f3516ab89cf5dad6094342e9c751/docs/notes.md)):
+
+1. `checkNoteWrite` (`@buckitup/pq-client/noteDialog`) refuses a `files`
+   manifest as `not_a_note_relation`. A `files` row carries no dialog hash,
+   so the SDK has to define how a note owns a file: a manifest of the notes
+   identity (`uploader_hash` = the note's author), signed by it, which a
+   recovered note takes only as a deletion. Chunks need no SDK change:
+   `uploadFileChunks` already takes any uploader and its key.
+2. `planNoteDeletion` and `NoteDeletionState` carry no files: deleting a note
+   would leave the notes identity's manifests and chunks on the server. Either
+   that is accepted, as for a contact's dialog (the app writes no file
+   tombstones), or the plan gains the note's files and a manifest deletion row.
+
+The frontend writes neither until the SDK does; a second rule kept in the app
+would be a second contract. No backend change is needed: `file` and
+`file_chunk` writes are gated by their uploader, which the notes identity's
+vouch already covers (PR 5).
+
+Once the SDK defines them, the frontend part is: uploads signed by the notes
+identity, the manifest queued as its write (`signer: { kind: 'notes' }`),
+its approval hold scoped to it, chunk reads in `trust` with its read session
+(`readSession.ts`), and the note's attach, drop and paste enabled.
+
+### Voice notes
+
+Voice notes depend on note attachments: a recording is an audio file sent as
+an attachment. The app records no audio yet (it plays audio files), so voice
+notes also need a recorder in the chat input. SDK 1.4.0 has no `voice`
+content kind: a voice note is a `file` part with an audio type, with no
+duration or waveform, unless the SDK adds one.
+
+### Until then
+
+- No entry point offers a file in a note: `ChatWindow` shows no attach
+  button and takes no drop or paste in `noteMode`, `Page_Chat` sends none,
+  and the transfer queue refuses a batch with no peer or a note identity as
+  its peer before anything is stored or uploaded (`transfers.store.js`).
+- A note's file is never read: `fileIntegrity.ts` `readVerifiedFile` refuses
+  a file uploaded by an identity of a note (`NoteAttachmentUnsupportedError`)
+  before any request, since a read would go out with the account's read
+  session and tie the account to the note. `Page_Chat` asks no availability
+  and fetches no image in a note.
+- A note message carrying a file, image or video part (written by another
+  client) shows the part's name with "Attachments in notes are not supported
+  yet", in the file row style, with no download or state action.
+
 ## Acceptance
 
 - [ ] Nothing the account signs lands in a note dialog: no receipts, reactions
@@ -527,3 +581,5 @@ refuses it (`src/lib/notes/notesAccess.ts`).
       go to that server; its note writes stay held.
 - [ ] No notes card is published at registration or sign-in, only with the
       first message of the first note.
+- [ ] Files and voice notes in a note, uploaded by the notes identity and read
+      on another device of the account (after SDK note attachment support).

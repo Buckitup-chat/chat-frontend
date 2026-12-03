@@ -302,6 +302,83 @@ describe('a note opened', () => {
 	}, 90_000);
 });
 
+describe('attachments in a note (not supported by SDK 1.4.0)', () => {
+	const fileReads = () => fetched.filter((url) => /table=files|table=file_chunks|\/file_chunk\//.test(url));
+	let fetched: string[] = [];
+	beforeEach(() => {
+		fetched = [];
+		const route = server.route!;
+		server.route = (url, init) => { fetched.push(String(url)); return route(url, init); };
+	});
+
+	it('are offered nowhere: a file dropped or pasted into a note queues and uploads nothing', async () => {
+		await register(A);
+		const store = await notesStore();
+		const { note } = await store.create('Plans');
+		openNote(note.id);
+		const { useTransfersStore } = await import('@/store/transfers.store');
+		const enqueue = vi.spyOn(useTransfersStore(), 'enqueueBatch');
+		const chat = await chatScreen();
+		await waitFor(() => expect(chat.find('.chat-header').text()).toContain('Plans'));
+		expect(chat.find('.attach-btn').exists()).toBe(false);
+
+		const file = new File(['plan'], 'plan.txt', { type: 'text/plain' });
+		await chat.find('.chat-window').trigger('drop', { dataTransfer: { types: ['Files'], files: [file], items: [{ kind: 'file' }] } });
+		await chat.find('.chat-footer input[type="text"]').trigger('paste', { clipboardData: { files: [file], types: ['Files'] } });
+		await flushPromises();
+		expect(enqueue).not.toHaveBeenCalled();
+		expect(server.posts.filter((p) => String(p.relation) === 'files')).toEqual([]);
+	}, 60_000);
+
+	it('the transfer queue takes no note: nothing is stored or uploaded for one', async () => {
+		await register(A);
+		const store = await notesStore();
+		const { note } = await store.create('Plans');
+		const { notes } = await notesOf();
+		const ctx = noteDialogContext(notes, note.id);
+		const { useTransfersStore } = await import('@/store/transfers.store');
+		const transfers = useTransfersStore();
+		const file = new File(['plan'], 'plan.txt', { type: 'text/plain' });
+		await expect(transfers.enqueueBatch('', [file])).rejects.toThrow(/not supported/);
+		// the note's identities are known here once the note is opened (noteDialogs.ts)
+		A.app.$dialogs.getDialogIdentity({ noteId: note.id } as never);
+		await expect(transfers.enqueueBatch(ctx.peerHash, [file])).rejects.toThrow(/not supported/);
+		expect(transfers.items?.length ?? 0).toBe(0);
+		expect(server.posts.filter((p) => String(p.relation) === 'files')).toEqual([]);
+	}, 60_000);
+
+	it('a note message carrying a file, from another client, is named as unsupported and its file never read', async () => {
+		await register(A);
+		const store = await notesStore();
+		const { note } = await store.create('Plans');
+		await A.app.$dialogs.sendMessage({ noteId: note.id } as never, 'first', () => {});
+		const { notes } = await notesOf();
+		const ctx = noteDialogContext(notes, note.id);
+		await waitFor(() => expect(server.table('dialog_keys').get(`${ctx.dialogHash}|${ctx.authorHash}`)).toBeTruthy());
+
+		// what a client writing note attachments would put on the server
+		const { buildNoteMessageRow } = await import('@buckitup/pq-client/noteDialog');
+		const { signRow } = await import('@buckitup/pq-client/rows');
+		const part = { kind: 'file', name: 'scan.pdf', size: 4, mimeType: 'application/pdf', createdAt: 1_700_000_000, fileId: 'file_' + '1'.repeat(32), encSecretB64: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=' };
+		const row = await buildNoteMessageRow(ctx, { parts: [part] as never, refs: {}, ownerTimestamp: Math.floor(Date.now() / 1000) + 5 });
+		server.apply('dialog_messages', 'insert', signRow('dialog_messages', row as never, notes.identity.signSkey) as never);
+
+		openNote(note.id);
+		const chat = await chatScreen();
+		await waitFor(() => expect(chat.find('._note_attachment').exists()).toBe(true));
+		expect(chat.find('._note_attachment').text()).toContain('scan.pdf');
+		expect(chat.find('._note_attachment').text()).toContain('Attachments in notes are not supported yet');
+		expect(chat.findAll('.msg-file').length).toBe(1);
+		await new Promise((resolve) => setTimeout(resolve, 500));
+		expect(fileReads()).toEqual([]);
+
+		// and no read path goes out for it, whoever asks
+		const { readVerifiedFile, NoteAttachmentUnsupportedError } = await import('@/lib/data/fileIntegrity');
+		await expect(readVerifiedFile(part.fileId, ctx.authorHash)).rejects.toBeInstanceOf(NoteAttachmentUnsupportedError);
+		expect(fileReads()).toEqual([]);
+	}, 60_000);
+});
+
 describe('a note\'s unsent text', () => {
 	it('is kept for that note alone, across leaving and coming back', async () => {
 		await register(A);
