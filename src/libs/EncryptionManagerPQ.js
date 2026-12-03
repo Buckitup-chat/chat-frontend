@@ -2043,8 +2043,9 @@ export class EncryptionManagerPQ extends EventTarget {
    * ours names one; `unavailable` when the shape is not live (waited for a
    * bounded time) or its row does not verify, and nothing is known here.
    */
-  async #provenSlotRow(userHash, uuid, assertCurrent) {
-    const known = await getKnownStorageRow(userHash, uuid);
+  // `serverOnly`: the server's latest verified revision alone, never a copy of this device's.
+  async #provenSlotRow(userHash, uuid, assertCurrent, { serverOnly = false } = {}) {
+    const known = serverOnly ? null : await getKnownStorageRow(userHash, uuid);
     assertCurrent();
     const live = await getLiveServerStateWithin(userHash, uuid, NOTES_LIVE_WAIT_MS);
     assertCurrent();
@@ -2069,8 +2070,8 @@ export class EncryptionManagerPQ extends EventTarget {
    * or the address it gives the notes slot is not a slot address. Only `none`
    * is an absence.
    */
-  async #notesSlotAddress(userHash, assertCurrent) {
-    const root = await this.#provenSlotRow(userHash, this.#rootSlotUuid(), assertCurrent);
+  async #notesSlotAddress(userHash, assertCurrent, opts = {}) {
+    const root = await this.#provenSlotRow(userHash, this.#rootSlotUuid(), assertCurrent, opts);
     if (root.state === 'unavailable') return { kind: 'unavailable', reason: `the account record: ${root.reason}` };
     if (root.state === 'absent') return { kind: 'none' };
     let record;
@@ -2097,16 +2098,18 @@ export class EncryptionManagerPQ extends EventTarget {
    * none naming the slot, or a tombstone — and `unavailable` when it is not
    * (the server cannot be read or verified, and this device holds no copy).
    * `found` with whatever it decrypts to, `undecryptable` when it does not.
-   * Bound to the account it was asked for.
+   * Bound to the account it was asked for. `serverOnly`: as the server holds it,
+   * live and verified, without this device's own copies — evidence for a
+   * deletion, never what this device has not yet sent.
    */
-  async readNotesSlot() {
+  async readNotesSlot({ serverOnly = false } = {}) {
     if (!this.#cryptSkey) return { kind: 'undecryptable', error: new Error('Crypt key not loaded') };
     const assertCurrent = this.#sessionFence('notes slot');
     const userHash = this.#currentUserHash;
-    const address = await this.#notesSlotAddress(userHash, assertCurrent);
+    const address = await this.#notesSlotAddress(userHash, assertCurrent, { serverOnly });
     if (address.kind === 'unavailable' || address.kind === 'undecryptable' || address.kind === 'invalid') return address;
     if (address.kind === 'none') return { kind: 'absent' };
-    const slot = await this.#provenSlotRow(userHash, address.uuid, assertCurrent);
+    const slot = await this.#provenSlotRow(userHash, address.uuid, assertCurrent, { serverOnly });
     if (slot.state === 'unavailable') return { kind: 'unavailable', reason: `the notes slot: ${slot.reason}` };
     if (slot.state === 'absent') return { kind: 'absent' };
     try {

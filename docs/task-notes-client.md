@@ -21,7 +21,7 @@ your other devices.").
 | Review follow-ups of PR 1 | Issue #107. Items 2, 4, 5 merged in #130: fresh owner/server-card checks before replay, quarantined-card queue checks, and distinct device-read failure outcomes. Item 1 merged in #151. Item 3 is decided, below |
 | Note dialog contexts in the session | `EncryptionManagerPQ.noteDialog`, `recoveredNoteDialog`, bound to the session; `noteWrites.ts` `checkNoteRow` |
 | PR 2: notes dialogs in `dialogs.store` | Reading, sending text, editing and retracting a message done |
-| PR 3: the note list | Reading, creating and renaming done; deleting a note to do |
+| PR 3: the note list | Reading, creating, renaming and deleting a note done; unnamed (recovered) notes to do |
 | PR 4: UI | To do |
 | PR 5: guarded mode | To do |
 
@@ -315,13 +315,70 @@ What a call returns: `synced`, `queued`, `awaiting-approval` or
 `awaiting-recovery`, as `saveStorageJsonPatch`; it throws only when the change
 could not be stored.
 
+### Deleting a note
+
+`deleteNote(id)` deletes a note in the order the SDK's `planNoteDeletion`
+gives (`src/lib/notes/noteDeletion.ts`): every message retracted, then the
+notes identity's `dialog_keys` row marked deleted, then the list entry
+removed. Each phase starts only once the previous one shows on the server.
+
+**Progress.** The deletion is recorded on this device first: the account's
+notes being deleted, in its encrypted local store, read back before it
+counts. Every change to those records is read, made and written under one
+lock across this device's tabs, so two deletions never write over each
+other's progress. Each step plans again from the server's state, so a deletion
+interrupted anywhere — a reload, a lost connection, another device's change
+— resumes where it is. The store takes every deletion a step further whenever
+something it waits for may have changed: the account's storage or outbox, a
+deleted note's dialog, `online`, a sign-in.
+
+**A session's step.** A run of the deletions pins the session it starts in,
+and every step is fenced to it: checked after each wait, and right before
+each write and each record it keeps. The writes themselves (`deleteMessage`,
+`storeNoteDialogKeyDeletion`, `saveNotesOps`) pin that same session. A step
+still under way after a logout or an account switch writes nothing, for
+anyone.
+
+**A step** (`stepNoteDeletion`):
+
+1. Writes nothing while a write of the note is on its way: a message, a
+   revision or the key in the outbox or as an intent, or a notes-list change
+   naming the note. Every record of the account is read, or the step waits. A
+   write of the note the server refused stops the deletion as `failed`.
+2. Reads the evidence: the note's messages and key from its dialog's shapes,
+   only while they are live (waited for at most 5 seconds); the list entry
+   from the notes slot as the server holds it, live and verified
+   (`readNotesSlot({ serverOnly: true })`), never this device's own unsent
+   copy of the list. Anything less is `blocked`, and the step waits.
+3. Tells a shape that has not caught up from a newer revision. Its
+   retractions and key deletion count as done on the server's answer, before
+   the shape shows them, so the deletion records the revision each was built
+   over: a message's base `sign_hash`, and the deleted key's `owner_timestamp`
+   (a key row has no `sign_hash`). While the shape still shows that very
+   revision live — the same message revision, a key no newer — it is behind,
+   and the step waits instead of writing that phase again. Any newer live
+   revision, such as another device's edit over the retraction or a key it
+   published again, superseded the write: the step does not wait, and
+   `planNoteDeletion` verifies it and plans that phase again over it.
+4. Writes the planned phase through the existing durable paths:
+   - each message's retraction is a note revision intent (`deleteMessage`);
+   - the key is a ready-row intent signed by the notes identity
+     (`messageIntent.ts` `storeNoteDialogKeyDeletion`);
+   - the entry is a `remove` notes-list change (`notesOps.ts`,
+     `planRemoveNote`), planned like the others against the latest slot.
+
+   It records what it wrote only once it is stored.
+
+What another device writes meanwhile is taken in: a new message of the note is
+retracted before the key, and a rename does not keep the entry. Once the key
+is deleted, the note takes no new message (`ensureNoteDialogKey`). A note
+being deleted takes no rename.
+
 ### To do
 
-- Delete in this order, as the SDK's `planNoteDeletion` gives it: message
-  tombstones, the `dialog_keys` row's `deleted_flag`, the slot entry
-  (`planRemoveNote`).
 - A note missing from the slot is still reachable through the notes
-  identity's `dialog_keys` rows; list it as "Unnamed note" (may come later).
+  identity's `dialog_keys` rows; list it as "Unnamed note" and let it be
+  deleted (`recoveredNoteDialog`).
 
 ## PR 4: UI
 

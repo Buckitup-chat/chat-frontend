@@ -199,6 +199,9 @@ const view = (relation: Relation, scope: (r: Row) => boolean = () => true, repor
 	const matchers = new Set<UpToDateMatcher>();
 	const preloads = new Set<() => void>();
 	let started = false;
+	// Once a view has caught up, a frozen copy is a shape that falls behind,
+	// not one still connecting: it is loaded, and stays live.
+	let caughtUp = false;
 	const start = () => {
 		if (started) return;
 		started = true;
@@ -209,6 +212,7 @@ const view = (relation: Relation, scope: (r: Row) => boolean = () => true, repor
 	const rowsNow = () => [...tableNow().values()].filter((r) => scope(r) && !server.isHidden(relation, r));
 	const hasRows = () => net.mode === 'online' || net.mode === 'offline-warm';
 	const upToDate = () => {
+		caughtUp = true;
 		for (const m of [...matchers]) if (m.fn({ headers: { control: 'up-to-date' } })) { matchers.delete(m); m.resolve(true); }
 		for (const p of [...preloads]) { preloads.delete(p); p(); }
 	};
@@ -222,7 +226,10 @@ const view = (relation: Relation, scope: (r: Row) => boolean = () => true, repor
 	return {
 		preload(): Promise<void> {
 			start();
-			if (net.mode === 'online' && !connecting()) return Promise.resolve();
+			if (net.mode === 'online' && (!connecting() || caughtUp)) {
+				caughtUp = true;
+				return Promise.resolve();
+			}
 			if (net.mode === 'error-ready') return Promise.resolve();
 			return new Promise((resolve) => preloads.add(resolve));
 		},

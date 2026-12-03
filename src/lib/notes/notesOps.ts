@@ -4,14 +4,16 @@
 // verified slot (storageIntent.ts), so a change another device made in between
 // is kept, and a rename never brings back a note removed meanwhile.
 import {
-	ABSENT_NOTES_SLOT, applyNotesPatch, foundNotesSlot, planCreateNote, planRenameNote,
+	ABSENT_NOTES_SLOT, applyNotesPatch, foundNotesSlot, planCreateNote, planRemoveNote, planRenameNote,
 	type NoteCreation, type NotesSlot, type NotesSlotState,
 } from '@buckitup/pq-client/notesList';
 
 export type NoteOp =
 	/** The request keeps its note id across retries: a retry never makes a second note. */
 	| { kind: 'create'; request: NoteCreation }
-	| { kind: 'rename'; id: string; name: string };
+	| { kind: 'rename'; id: string; name: string }
+	/** The list entry, removed last when a note is deleted (noteDeletion.ts); removing one that is not there changes nothing. */
+	| { kind: 'remove'; id: string };
 
 export type NotesOpsPlan =
 	/** The slot value to write. `dropped`: renames of notes no longer in the list. */
@@ -24,6 +26,7 @@ export type NotesOpsPlan =
 export function isNoteOp(v: unknown): v is NoteOp {
 	const op = v as { kind?: unknown; request?: { id?: unknown }; id?: unknown; name?: unknown } | null;
 	if (op?.kind === 'create') return typeof op.request?.id === 'string';
+	if (op?.kind === 'remove') return typeof op.id === 'string';
 	return op?.kind === 'rename' && typeof op.id === 'string' && typeof op.name === 'string';
 }
 
@@ -33,7 +36,9 @@ export function planNotesOps(state: NotesSlotState, ops: readonly NoteOp[]): Not
 	let changed = false;
 	const dropped: NoteOp[] = [];
 	for (const op of ops) {
-		const change = op.kind === 'create' ? planCreateNote(current, op.request) : planRenameNote(current, op.id, op.name);
+		const change = op.kind === 'create' ? planCreateNote(current, op.request)
+			: op.kind === 'rename' ? planRenameNote(current, op.id, op.name)
+				: planRemoveNote(current, op.id);
 		switch (change.kind) {
 			case 'patch':
 				current = foundNotesSlot(applyNotesPatch(current, change.patch));

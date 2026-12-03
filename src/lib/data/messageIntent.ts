@@ -21,7 +21,7 @@ import { EncryptionManagerPQ } from '@/libs/EncryptionManagerPQ';
 import { decodeHexOrBase64 } from '@/libs/enigma';
 import { fileRefsOf, type ContentPart } from '@buckitup/pq-client/content';
 import {
-	buildNoteDialogKeyRow, buildNoteEditRow, buildNoteMessageRow, buildNoteRetractionRow, type NoteDialogContext,
+	buildNoteDialogKeyDeletion, buildNoteDialogKeyRow, buildNoteEditRow, buildNoteMessageRow, buildNoteRetractionRow, type NoteDialogContext,
 } from '@buckitup/pq-client/noteDialog';
 import { ensureDerivedCard, type DerivedCard } from '@/lib/notes/derivedCard';
 import { checkNoteRow } from '@/lib/notes/noteWrites';
@@ -451,6 +451,34 @@ async function ensureNoteDialogKey(ctx: NoteDialogContext, owner: string, token:
 	if (intentId === null) throw new Error('This action could not be stored for sending. Nothing was sent — try again.');
 	try {
 		// The account's key runs its outbox; the row is signed and proven by the notes identity (readyRow.signer).
+		await signAndDispatchIntent(intentId, readyRow, await signSkeyBytes(), { token });
+	} catch (e) {
+		await storedDespite(e, async () => !!(await ownPendingRowOf('dialog_keys', keyId, owner)));
+	}
+}
+
+/**
+ * Marks a note's dialog key deleted (noteDeletion.ts): the notes identity's
+ * revision of `keyRow`, the verified key the deletion plan found, stored as a
+ * ready-row intent and sent through the account's outbox like the key itself.
+ * Only within the session `token` pins: the deletion's own. Resolves once it
+ * is stored; delivery is the outbox's.
+ */
+export async function storeNoteDialogKeyDeletion(noteId: string, keyRow: Row, token: SessionToken): Promise<void> {
+	assertSessionUnchanged(token, 'storeNoteDialogKeyDeletion:start');
+	const owner = token.userHash;
+	const em = EncryptionManagerPQ.getInstance() as unknown as { noteDialog(noteId: string): NoteDialogContext };
+	const ctx = em.noteDialog(noteId);
+	const readyRow: ReadyRowIntent = {
+		kind: 'ready-row', relation: 'dialog_keys', mutationType: 'update', signer: NOTES_SIGNER,
+		row: unsignedRow(buildNoteDialogKeyDeletion(ctx, keyRow, nextOwnerTimestamp(Number(keyRow.owner_timestamp))) as unknown as Row),
+	};
+	requireNoteRow(ctx, readyRow);
+	assertSessionUnchanged(token, 'storeNoteDialogKeyDeletion:beforeStore');
+	const intentId = await enqueueIntent(readyRow, owner, 'dialog_keys');
+	if (intentId === null) throw new Error('The note\'s deletion could not be stored. Nothing was sent — try again.');
+	const keyId = `${ctx.dialogHash}|${ctx.authorHash}`;
+	try {
 		await signAndDispatchIntent(intentId, readyRow, await signSkeyBytes(), { token });
 	} catch (e) {
 		await storedDespite(e, async () => !!(await ownPendingRowOf('dialog_keys', keyId, owner)));

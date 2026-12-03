@@ -6,16 +6,27 @@
 // survives a reload, waits out a connection, and never brings back a note
 // removed meanwhile. Nothing is written over a slot that is not a notes
 // record, or that this device cannot decrypt.
+//
+// Deleting a note (lib/notes/noteDeletion.ts) is recorded on this device and
+// taken a step further whenever something it waits for may have changed: the
+// account's storage or outbox, a deleted note's dialog, the connection, a
+// sign-in. Each step plans again from what the server holds.
 import { defineStore } from 'pinia';
 import { computed, ref, watch } from 'vue';
 import {
 	ABSENT_NOTES_SLOT, foundNotesSlot, newNoteCreation, normalizeNoteName, parseNotesSlot,
 	type Note, type NotesSlotState,
 } from '@buckitup/pq-client/notesList';
+import type { NoteDialogContext } from '@buckitup/pq-client/noteDialog';
 import { EncryptionManagerPQ } from '@/libs/EncryptionManagerPQ';
-import { getUserStorageCollection } from '@/lib/data/collections';
+import { getDialogCollections, getUserStorageCollection } from '@/lib/data/collections';
+import { onOutboxChange, sameSessionToken, currentSessionToken, type SessionToken } from '@/lib/data/outbox';
+import { pinActiveSession } from '@/lib/data/sessionGuard';
+import { storeNoteDialogKeyDeletion } from '@/lib/data/messageIntent';
 import { userPQStore } from '@/store/userPQ.store';
+import { useDialogsStore } from '@/store/dialogs.store';
 import type { NoteOp } from '@/lib/notes/notesOps';
+import { beginNoteDeletion, deletionsOf, stepNoteDeletion, type NoteDeletionStatus } from '@/lib/notes/noteDeletion';
 
 /** Where a change stands once stored: on the server, or durably on its way there. */
 export type NoteWriteStatus = 'synced' | 'queued' | 'awaiting-recovery' | 'awaiting-approval';
@@ -40,8 +51,9 @@ type NotesSlotRead =
 
 /** What the store uses of EncryptionManagerPQ (a JS module). */
 interface NotesSlotAccess {
-	readNotesSlot(): Promise<NotesSlotRead>;
+	readNotesSlot(opts?: { serverOnly?: boolean }): Promise<NotesSlotRead>;
 	saveNotesOps(ops: NoteOp[]): Promise<NoteWriteStatus>;
+	noteDialog(noteId: string): NoteDialogContext;
 }
 const em = () => EncryptionManagerPQ.getInstance() as unknown as NotesSlotAccess;
 
@@ -49,6 +61,7 @@ const messageOf = (e: unknown): string => String((e as Error)?.message ?? e);
 
 export const useNotesStore = defineStore('notes', () => {
 	const $userPQ = userPQStore();
+	const $dialogs = useDialogsStore();
 
 	/** Whose list `state` is: an account switch never shows the previous account's notes. */
 	const current = ref<{ owner: string; state: NotesListState } | null>(null);
@@ -56,6 +69,17 @@ export const useNotesStore = defineStore('notes', () => {
 	let unsubscribe: (() => void) | null = null;
 	/** The read under way, and the session it reads for: another session's never holds up this one's. */
 	let reading: { session: number; promise: Promise<void>; again: boolean } | null = null;
+
+	/** Where each note this account is deleting here stands, for the account it was read for. */
+	const deletionState = ref<{ owner: string; byId: Record<string, NoteDeletionStatus> } | null>(null);
+	const deletions = computed<Record<string, NoteDeletionStatus>>(() =>
+		deletionState.value && deletionState.value.owner === $userPQ.currentUserHash ? deletionState.value.byId : {});
+	let driving: { session: number; promise: Promise<void>; again: boolean } | null = null;
+	const followed = new Map<string, () => void>();
+	const unfollowAll = () => {
+		for (const stop of followed.values()) stop();
+		followed.clear();
+	};
 
 	const state = computed<NotesListState>(() =>
 		current.value && current.value.owner === $userPQ.currentUserHash ? current.value.state : { kind: 'loading' });
@@ -97,6 +121,110 @@ export const useNotesStore = defineStore('notes', () => {
 		return read.promise;
 	};
 
+
+	onOutboxChange((changed) => { if (changed === $userPQ.currentUserHash) void driveDeletions(); });
+	if (typeof window !== 'undefined') window.addEventListener('online', () => { void driveDeletions(); });
+
+	const entryIn = (shown: NotesListState, id: string): 'listed' | 'absent' | 'unknown' => {
+		if (shown.kind !== 'listed') return 'unknown';
+		return shown.notes.some((n) => n.id === id) || shown.invalid.includes(id) ? 'listed' : 'absent';
+	};
+
+	/** The note's entry in the list as this device shows it: unknown unless the list is proven. */
+	const listEntryOf = async (id: string): Promise<'listed' | 'absent' | 'unknown'> => {
+		await load();
+		return entryIn(state.value, id);
+	};
+
+	/**
+	 * The note's entry as the server holds it, live and verified: the
+	 * evidence a deletion plans on, never this device's own unsent copy.
+	 */
+	const serverListEntryOf = async (id: string): Promise<'listed' | 'absent' | 'unknown'> => {
+		try {
+			return entryIn(stateOf(await em().readNotesSlot({ serverOnly: true })), id);
+		} catch {
+			return 'unknown';
+		}
+	};
+
+	/** A deleted note's dialog changes as the server takes its retractions and its key: the deletion goes on. */
+	const follow = (id: string, ctx: NoteDialogContext) => {
+		if (followed.has(id)) return;
+		const colls = getDialogCollections(ctx.dialogHash);
+		const subs = [colls.messages, colls.keys].map((c) => c.subscribeChanges(() => { void driveDeletions(); }));
+		followed.set(id, () => { for (const sub of subs) sub.unsubscribe(); });
+	};
+
+	/**
+	 * Takes every deletion of the signed-in account one step further. One run
+	 * at a time per session; a reason to run during it runs it once more.
+	 */
+	const driveDeletions = (): Promise<void> => {
+		if (driving && driving.session === session) {
+			driving.again = true;
+			return driving.promise;
+		}
+		const owner = $userPQ.currentUserHash;
+		if (!owner) return Promise.resolve();
+		let token: SessionToken;
+		try {
+			token = pinActiveSession(owner, 'notes deletion');
+		} catch {
+			return Promise.resolve();
+		}
+		const run = { session, promise: Promise.resolve(), again: false };
+		// The run, and every write of it, belongs to the session it started in.
+		const stillMine = () => run.session === session && $userPQ.currentUserHash === owner && sameSessionToken(token, currentSessionToken());
+		run.promise = (async () => {
+			do {
+				run.again = false;
+				const ids = Object.keys(await deletionsOf(owner).catch(() => ({})));
+				const byId: Record<string, NoteDeletionStatus> = {};
+				for (const id of ids) {
+					if (!stillMine()) return;
+					let status: NoteDeletionStatus;
+					try {
+						const ctx = em().noteDialog(id);
+						follow(id, ctx);
+						status = await stepNoteDeletion(token, ctx, {
+							retract: (messageId) => $dialogs.deleteMessage({ noteId: id }, messageId),
+							deleteKey: (keyRow) => storeNoteDialogKeyDeletion(id, keyRow, token),
+							removeEntry: async () => {
+								await em().saveNotesOps([{ kind: 'remove', id }]);
+								if (stillMine()) await load();
+							},
+							listEntry: () => serverListEntryOf(id),
+						});
+					} catch (e) {
+						status = { kind: 'waiting', reason: messageOf(e) };
+					}
+					if (status.kind === 'done') followed.get(id)?.();
+					if (status.kind === 'done') followed.delete(id);
+					else byId[id] = status;
+				}
+				if (!stillMine()) return;
+				deletionState.value = { owner, byId };
+			} while (run.again);
+		})().finally(() => { if (driving === run) driving = null; });
+		driving = run;
+		return run.promise;
+	};
+
+	/**
+	 * Deletes a note: its messages, then its dialog key, then its list entry
+	 * (lib/notes/noteDeletion.ts). Recorded on this device first; it goes on
+	 * by itself across reloads and reconnections until the note is gone.
+	 */
+	const deleteNote = async (id: string): Promise<void> => {
+		const owner = $userPQ.currentUserHash;
+		if (!owner) throw new Error('No user is currently logged in');
+		const token = pinActiveSession(owner, 'deleteNote');
+		if (await listEntryOf(id) !== 'listed') throw new Error('This note is not in the list; nothing was deleted');
+		await beginNoteDeletion(token, id);
+		await driveDeletions();
+	};
+
 	// The account's storage changes as this or another device writes it: the
 	// list follows. Each account is followed only while it is signed in.
 	watch(() => $userPQ.currentUserHash, (owner) => {
@@ -105,10 +233,17 @@ export const useNotesStore = defineStore('notes', () => {
 		unsubscribe = null;
 		current.value = null;
 		reading = null;
+		deletionState.value = null;
+		driving = null;
+		unfollowAll();
 		if (!owner) return;
-		const sub = getUserStorageCollection(owner).subscribeChanges(() => { void load(); });
+		const sub = getUserStorageCollection(owner).subscribeChanges(() => {
+			void load();
+			void driveDeletions();
+		});
 		unsubscribe = () => sub.unsubscribe();
 		void load();
+		void driveDeletions();
 	}, { immediate: true });
 
 	/** The change, stored for the account it was asked for, then the list as it stands. */
@@ -137,8 +272,9 @@ export const useNotesStore = defineStore('notes', () => {
 		if (state.value.kind === 'listed' && !state.value.notes.some((n) => n.id === id)) {
 			throw new Error('This note is not in the list; nothing was renamed');
 		}
+		if (deletions.value[id]) throw new Error('This note is being deleted; nothing was renamed');
 		return save({ kind: 'rename', id, name: normalized });
 	};
 
-	return { state, notes, load, create, rename };
+	return { state, notes, deletions, load, create, rename, deleteNote, driveDeletions };
 });
