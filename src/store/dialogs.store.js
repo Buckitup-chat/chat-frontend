@@ -666,11 +666,17 @@ export const useDialogsStore = defineStore('dialogs', () => {
         const owner = $userPQ.currentUserHash;
         if (!owner) return null;
         if (typeof target === 'string') return contactDialogIdentity(owner, target);
-        const identity = noteDialogIdentity(owner, EncryptionManagerPQ.getInstance().noteDialog(target.noteId));
+        const em = EncryptionManagerPQ.getInstance();
+        // `{ notePeer }`: a recovered note, known by its peer alone (noteDialogDirectory).
+        const ctx = target.notePeer !== undefined ? em.recoveredNoteDialog(target.notePeer) : em.noteDialog(target.noteId);
+        const identity = noteDialogIdentity(owner, ctx);
         sessionCaches(currentSessionToken());
         noteIdentities.set(identity.dialogHash, identity);
         return identity;
     };
+
+    /** What an intent records of the note it is for: its id, or a recovered note's peer. */
+    const noteRefOf = (note) => (!note ? {} : note.noteId !== null ? { noteId: note.noteId } : { notePeer: note.peerHash });
 
     /** The author of this side's rows in `dialogHash`: the notes identity in a note known to this session, the account otherwise. */
     const selfHashOf = (dialogHash) => {
@@ -857,6 +863,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
         const ownerHash = $userPQ.currentUserHash;
         const note = typeof target === 'string' || !ownerHash ? null : getDialogIdentity(target);
         if (!note) contactPeer(target, 'message from the account');
+        if (note && note.noteId === null) throw Object.assign(new Error('A recovered note takes no new message: it can only be read or deleted'), { permanent: true });
         if (note && kind !== 'message') throw new Error(`A note takes messages only, not ${kind}`);
         if (note && parts.some((p) => p.kind !== 'text')) throw new Error('A note takes text only for now');
         const peerHash = note ? note.peerHash : target;
@@ -896,7 +903,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
 
         const payload = {
             kind, relation: 'dialog_messages', peerHash, dialogHash, messageId, ownerHash, ownerTimestamp: nowSec, parts, observedTails,
-            ...(note ? { noteId: note.noteId } : {}),
+            ...noteRefOf(note),
         };
         const intentId = await enqueueIntent(payload, ownerHash, 'dialog_messages');
         if (intentId === null) {
@@ -1186,6 +1193,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
         const token = pinActiveSession(myHash, 'editMessage:start');
         carriesMemo.delete(`${myHash}|${dialogHash}`);
         const current = await ownMessageBase(dialogHash, messageId, myHash, token, 'editMessage', note);
+        if (note && note.noteId === null) throw Object.assign(new Error('A recovered note takes no edit: it can only be read or deleted'), { permanent: true });
         if (note && current.deleted_flag) throw new Error('This message was deleted: it takes no edit');
         // A note is text only: its edit is the new text, with nothing of the
         // current content to keep — readable or not yet (its key still queued).
@@ -1208,7 +1216,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
                 if (outcome === 'failed') throw new Error('This edit could not be stored for sending. Nothing was sent — try again.');
             }
             const id = await enqueueIntent(
-                { kind: 'edit', relation: 'dialog_messages', peerHash, dialogHash, messageId, ownerHash: myHash, parts, observedTails, ...(note ? { noteId: note.noteId } : {}) },
+                { kind: 'edit', relation: 'dialog_messages', peerHash, dialogHash, messageId, ownerHash: myHash, parts, observedTails, ...noteRefOf(note) },
                 myHash,
                 'dialog_messages'
             );
@@ -1325,7 +1333,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
             const observedTails = await captureObservedTails(dialogHash, myHash, selfHash);
             assertSessionUnchanged(token, 'deleteMessage:beforeCommit');
             const id = await enqueueIntent(
-                { kind: 'delete', relation: 'dialog_messages', peerHash, dialogHash, messageId, ownerHash: myHash, observedTails, ...(note ? { noteId: note.noteId } : {}) },
+                { kind: 'delete', relation: 'dialog_messages', peerHash, dialogHash, messageId, ownerHash: myHash, observedTails, ...noteRefOf(note) },
                 myHash,
                 'dialog_messages'
             );

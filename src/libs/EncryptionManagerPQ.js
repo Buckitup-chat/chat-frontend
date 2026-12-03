@@ -16,7 +16,7 @@ import {
 import { VaultLockedError } from '@/lib/data/keyCustody';
 import { holdSessionIdentities, isDerivedSigner, releaseSessionIdentities } from '@/lib/data/sessionIdentities';
 import { accountNotes } from '@buckitup/pq-client/notes';
-import { noteDialogContext, recoveredNoteDialogContext } from '@buckitup/pq-client/noteDialog';
+import { noteDialogContext, noteDialogDirectory, recoveredNoteDialogContext } from '@buckitup/pq-client/noteDialog';
 import { NOTES_SLOT } from '@buckitup/pq-client/notesList';
 
 /** Canonical uuid text: every slot address (slotId.ts) is one. */
@@ -827,6 +827,22 @@ export class EncryptionManagerPQ extends EventTarget {
     const ctx = recoveredNoteDialogContext(this.#sessionNotes('recoveredNoteDialog'), peerHash);
     markNoteDialog(ctx.dialogHash, [ctx.authorHash, ctx.peerHash]);
     return ctx;
+  }
+
+  /**
+   * The notes of the open account (SDK noteDialogDirectory): the list's
+   * `listed` notes with their dialogs, then the dialogs the notes identity
+   * keeps that have no entry — recovered, unnamed — from `keyRows`, the
+   * notes identity's `dialog_keys` rows as read. Each row is verified there
+   * against the notes identity's key; one that is not is `ignored`. Bound to
+   * the session as noteDialog is. Every dialog it names is marked a note's.
+   * @returns {import('@buckitup/pq-client/noteDialog').NoteDialogDirectory}
+   */
+  noteDirectory(listed, keyRows) {
+    const notes = this.#sessionNotes('noteDirectory');
+    const directory = noteDialogDirectory(notes, listed, keyRows);
+    for (const entry of directory.entries) markNoteDialog(entry.dialogHash, [notes.identity.userHash, entry.peerHash]);
+    return directory;
   }
 
   /** The card of a derived identity of the open account (sessionIdentities.ts): its signer, its user_hash, and the row signed for a timestamp. */

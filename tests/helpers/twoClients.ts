@@ -273,6 +273,7 @@ export const createCollectionsModule = async () => {
 	mirrorUserCards(cards);
 	const storage = new Map<string, View>();
 	const dialogs = new Map<string, DialogViews>();
+	const notesKeys = new Map<string, View>();
 	const dialogFor = (dialogHash: string) => {
 		if (!dialogs.has(dialogHash)) {
 			const inDialog = (r: Row) => r.dialog_hash === dialogHash;
@@ -294,6 +295,15 @@ export const createCollectionsModule = async () => {
 			return storage.get(userHash);
 		},
 		resetUserStorageCollection: () => {},
+		getNotesKeysCollection: (notesHash: string) => {
+			if (!notesKeys.has(notesHash)) {
+				const link = createShapeLink();
+				const coll = view('dialog_keys', (r) => r.sender_hash === notesHash, () => link.report());
+				registerShapeLink(coll, link);
+				notesKeys.set(notesHash, coll);
+			}
+			return notesKeys.get(notesHash)!;
+		},
 		getDialogCollections: dialogFor,
 		withDialogCollections: async <T>(dialogHash: string, read: (colls: DialogViews) => T) => read(dialogFor(dialogHash)),
 		isDialogWarm: () => true,

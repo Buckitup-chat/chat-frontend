@@ -313,7 +313,7 @@ async function materializeUnkeyed(
 			return materializeNewMessage(payload, token);
 		case 'edit':
 		case 'delete': {
-			if (payload.noteId !== undefined) return materializeNoteRevision(payload, token);
+			if (payload.noteId !== undefined || payload.notePeer !== undefined) return materializeNoteRevision(payload, token);
 			const myKey = await ownSenderMsgKey(payload.peerHash);
 			assertSessionUnchanged(token, 'materializeMessageIntent:afterKeyDerive');
 			const base = await trustedRowBase('dialog_messages', payload.messageId, payload.ownerHash, payload.dialogHash);
@@ -390,12 +390,24 @@ async function materializeUnkeyed(
 
 const NOTES_SIGNER: DerivedSigner = { kind: 'notes' };
 
-/** The note's context for this session (EncryptionManagerPQ.noteDialog), checked against what the intent recorded. */
+/** A note by its id, or a recovered note by its peer alone. */
+export type NoteTarget = { noteId: string } | { notePeer: string };
+
+/** The note's context for this session: EncryptionManagerPQ.noteDialog, or recoveredNoteDialog for a recovered note. */
+function noteDialogOf(target: NoteTarget): NoteDialogContext {
+	const em = EncryptionManagerPQ.getInstance() as unknown as {
+		noteDialog(noteId: string): NoteDialogContext;
+		recoveredNoteDialog(peerHash: string): NoteDialogContext;
+	};
+	return 'notePeer' in target ? em.recoveredNoteDialog(target.notePeer) : em.noteDialog(target.noteId);
+}
+
+/** The note's context for this session, checked against what the intent recorded. */
 function noteContextFor(payload: MessageIntentPayload | MessageRevisionIntentPayload): NoteDialogContext {
-	const em = EncryptionManagerPQ.getInstance() as unknown as { noteDialog(noteId: string): NoteDialogContext };
-	const ctx = em.noteDialog(payload.noteId!);
+	const notePeer = 'notePeer' in payload ? payload.notePeer : undefined;
+	const ctx = noteDialogOf(notePeer !== undefined ? { notePeer } : { noteId: payload.noteId! });
 	if (ctx.dialogHash !== payload.dialogHash || ctx.peerHash !== payload.peerHash) {
-		throw new Error(`materializeMessageIntent: the note ${payload.noteId} is not the dialog this message was written for`);
+		throw new Error(`materializeMessageIntent: the note ${payload.noteId ?? notePeer} is not the dialog this message was written for`);
 	}
 	return ctx;
 }
@@ -464,11 +476,10 @@ async function ensureNoteDialogKey(ctx: NoteDialogContext, owner: string, token:
  * Only within the session `token` pins: the deletion's own. Resolves once it
  * is stored; delivery is the outbox's.
  */
-export async function storeNoteDialogKeyDeletion(noteId: string, keyRow: Row, token: SessionToken): Promise<void> {
+export async function storeNoteDialogKeyDeletion(target: NoteTarget, keyRow: Row, token: SessionToken): Promise<void> {
 	assertSessionUnchanged(token, 'storeNoteDialogKeyDeletion:start');
 	const owner = token.userHash;
-	const em = EncryptionManagerPQ.getInstance() as unknown as { noteDialog(noteId: string): NoteDialogContext };
-	const ctx = em.noteDialog(noteId);
+	const ctx = noteDialogOf(target);
 	const readyRow: ReadyRowIntent = {
 		kind: 'ready-row', relation: 'dialog_keys', mutationType: 'update', signer: NOTES_SIGNER,
 		row: unsignedRow(buildNoteDialogKeyDeletion(ctx, keyRow, nextOwnerTimestamp(Number(keyRow.owner_timestamp))) as unknown as Row),

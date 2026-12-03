@@ -406,6 +406,24 @@ describe('N. a note\'s reads carry no credential of the account', () => {
 		}
 	});
 
+	it('N6 the notes identity\'s own keys are read with no bearer, and a refused read of them opens no session of the account', async () => {
+		const ACCOUNT = 'u_' + 'a'.repeat(128);
+		const { getNotesKeysCollection, getOutboundDialogKeysCollection } = await import('@/lib/data/collections');
+		getOutboundDialogKeysCollection(ACCOUNT);
+		getNotesKeysCollection(NOTES_IDENTITY);
+		const keysOf = (sender: string) =>
+			captured.find((o) => o.shapeOptions?.params?.table === 'dialog_keys' && o.shapeOptions.params.where === `sender_hash = '${sender}'`);
+
+		// the account reads its own keys with its session ...
+		await keysOf(ACCOUNT).shapeOptions.onError(await errorFor('dialog_keys'));
+		expect(keysOf(ACCOUNT).shapeOptions.headers.Authorization()).toMatch(/^Bearer tok-/);
+		// ... the notes identity's never carry it
+		expect(keysOf(NOTES_IDENTITY).shapeOptions.headers.Authorization()).toBe('');
+		const before = opens().length;
+		expect(await keysOf(NOTES_IDENTITY).shapeOptions.onError(await errorFor('dialog_keys'))).toBeUndefined();
+		expect(opens().length).toBe(before);
+	});
+
 	it('N2 a refused read of a note\'s dialog opens no session of the account: it stops, unavailable', async () => {
 		const { getDialogCollections } = await import('@/lib/data/collections');
 		const { markNoteDialog } = await import('@/lib/data/noteDialogs');

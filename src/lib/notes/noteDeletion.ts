@@ -45,7 +45,14 @@ interface DeletionRecord {
 	retracted?: Record<string, string>;
 	deletedKeyAt?: number;
 }
+/** By deletion key: a note's id, or `peer:<peer_hash>` for a recovered note (deletionKeyOf). */
 type DeletionRecords = Record<string, DeletionRecord>;
+
+/** What a deletion is of: a note of the list, or a recovered note known by its peer alone. */
+export type NoteDeletionTarget = { noteId: string } | { notePeer: string };
+
+export const deletionKeyOf = (target: NoteDeletionTarget): string => ('notePeer' in target ? `peer:${target.notePeer}` : target.noteId);
+export const deletionTargetOf = (key: string): NoteDeletionTarget => (key.startsWith('peer:') ? { notePeer: key.slice('peer:'.length) } : { noteId: key });
 
 const recordsKey = (owner: string) => `notes-deletions|${owner}`;
 
@@ -71,9 +78,9 @@ async function updateDeletions(token: SessionToken, change: (records: DeletionRe
 	});
 }
 
-/** Records that `noteId` is being deleted: from here on every step, after a reload too, takes it further. */
-export async function beginNoteDeletion(token: SessionToken, noteId: string): Promise<void> {
-	await updateDeletions(token, (records) => (records[noteId] ? records : { ...records, [noteId]: {} }));
+/** Records that the note of `key` (deletionKeyOf) is being deleted: from here on every step, after a reload too, takes it further. */
+export async function beginNoteDeletion(token: SessionToken, key: string): Promise<void> {
+	await updateDeletions(token, (records) => (records[key] ? records : { ...records, [key]: {} }));
 }
 
 /** The writes of the step, from the app's existing durable paths. */
@@ -111,9 +118,10 @@ async function pendingNoteWrites(owner: string, ctx: NoteDialogContext): Promise
 		return { kind: 'pending', reason: `this device's writes cannot be read now (${String((e as Error)?.message ?? e)})` };
 	}
 	if (intents.issues.some((issue) => issue.owner === 'current')) return { kind: 'pending', reason: 'a stored change of this account cannot be read now' };
-	const noteId = ctx.noteId!;
+	const noteId = ctx.noteId;
+	const named = (ops: unknown) => noteId !== null && namesNote(ops, noteId);
 	for (const entry of outbox) {
-		const ofNote = rowOf(entry.mutations[0])?.dialog_hash === ctx.dialogHash || namesNote(entry.notesOps, noteId);
+		const ofNote = rowOf(entry.mutations[0])?.dialog_hash === ctx.dialogHash || named(entry.notesOps);
 		if (!ofNote || entry.status === 'accepted' || entry.status === 'discarded') continue;
 		if (entry.status === 'quarantined') return { kind: 'refused', reason: `a write of the note was refused: ${entry.lastError ?? 'by the server'}` };
 		return { kind: 'pending', reason: 'a write of the note is on its way' };
@@ -121,7 +129,7 @@ async function pendingNoteWrites(owner: string, ctx: NoteDialogContext): Promise
 	for (const { intent } of intents.entries) {
 		const stored = intent as { dialogHash?: unknown; row?: Row; notesOps?: unknown; resolved?: unknown };
 		if (stored.resolved === true) continue;
-		if (stored.dialogHash === ctx.dialogHash || stored.row?.dialog_hash === ctx.dialogHash || namesNote(stored.notesOps, noteId)) {
+		if (stored.dialogHash === ctx.dialogHash || stored.row?.dialog_hash === ctx.dialogHash || named(stored.notesOps)) {
 			return { kind: 'pending', reason: 'a change of the note is stored and not yet sent' };
 		}
 	}
@@ -163,13 +171,11 @@ async function deletionEvidence(ctx: NoteDialogContext, listEntry: NoteDeletionW
  * before every write and every record it keeps, so a step still running after
  * a logout or an account switch writes nothing, for anyone.
  */
-export async function stepNoteDeletion(token: SessionToken, ctx: NoteDialogContext, writes: NoteDeletionWrites): Promise<NoteDeletionStatus> {
+export async function stepNoteDeletion(token: SessionToken, key: string, ctx: NoteDialogContext, writes: NoteDeletionWrites): Promise<NoteDeletionStatus> {
 	const owner = token.userHash;
 	const fence = (step: string) => assertSessionUnchanged(token, `stepNoteDeletion:${step}`);
-	const noteId = ctx.noteId;
-	if (!noteId) return { kind: 'failed', reason: 'a note without an id is not deleted here' };
 	fence('start');
-	const record = (await deletionsOf(owner))[noteId];
+	const record = (await deletionsOf(owner))[key];
 	if (!record) return { kind: 'done' };
 
 	const pending = await pendingNoteWrites(owner, ctx);
@@ -206,16 +212,16 @@ export async function stepNoteDeletion(token: SessionToken, ctx: NoteDialogConte
 				fence('beforeRetract');
 				await writes.retract(id);
 			}
-			await updateDeletions(token, (records) => (records[noteId]
-				? { ...records, [noteId]: { ...records[noteId], retracted: { ...records[noteId].retracted, ...bases } } }
+			await updateDeletions(token, (records) => (records[key]
+				? { ...records, [key]: { ...records[key], retracted: { ...records[key].retracted, ...bases } } }
 				: records));
 			return { kind: 'retracting', messages: Object.keys(bases).length };
 		}
 		case 'delete_dialog_key':
 			fence('beforeKeyDeletion');
 			await writes.deleteKey(plan.dialogKey);
-			await updateDeletions(token, (records) => (records[noteId]
-				? { ...records, [noteId]: { ...records[noteId], deletedKeyAt: Number(plan.dialogKey.owner_timestamp) } }
+			await updateDeletions(token, (records) => (records[key]
+				? { ...records, [key]: { ...records[key], deletedKeyAt: Number(plan.dialogKey.owner_timestamp) } }
 				: records));
 			return { kind: 'deleting_key' };
 		case 'remove_list_entry':
@@ -225,7 +231,7 @@ export async function stepNoteDeletion(token: SessionToken, ctx: NoteDialogConte
 		case 'done':
 			await updateDeletions(token, (records) => {
 				const rest = { ...records };
-				delete rest[noteId];
+				delete rest[key];
 				return rest;
 			});
 			return { kind: 'done' };

@@ -314,6 +314,44 @@ export function getOutboundDialogKeysCollection(userHash: string) {
 	return coll;
 }
 
+// ---------- the dialogs of the account's notes ----------
+
+// The notes identity's own dialog_keys rows: one per note it ever wrote in,
+// named or not (SDK noteDialogDirectory finds the recovered ones among them).
+// Read with no credential of the account, as a note's dialog is
+// (noteDialogs.ts): a read session of the account would tie the two.
+const notesKeys = new Map<string, ReturnType<typeof buildNotesKeys>>();
+
+const buildNotesKeys = (notesHash: string) => {
+	const link = createShapeLink();
+	const coll = createCollection(
+		electricCollectionOptions<DialogKeyRow>({
+			id: `dk-notes-${notesHash.slice(0, 24)}`,
+			shapeOptions: {
+				url: electricUrl('/shapes'),
+				params: { table: 'dialog_keys', where: `sender_hash = '${assertUserHash(notesHash)}'` },
+				...shapeDefaults,
+				headers: { Authorization: () => '' },
+				...gatedStream(link, 'dialog_keys', link.fetchClient, () => true),
+			},
+			getKey: (r) => `${r.dialog_hash}|${r.sender_hash}`,
+			gcTime: DIALOG_GC_MS,
+		}),
+	);
+	registerShapeLink(coll, link);
+	return coll;
+};
+
+/** The dialog_keys rows of the notes identity `notesHash`, read with no credential of the account. */
+export function getNotesKeysCollection(notesHash: string) {
+	let coll = notesKeys.get(notesHash);
+	if (!coll) {
+		coll = buildNotesKeys(notesHash);
+		notesKeys.set(notesHash, coll);
+	}
+	return coll;
+}
+
 // ---------- per-dialog collections ----------
 
 export interface DialogCollections {

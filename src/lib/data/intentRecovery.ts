@@ -64,6 +64,8 @@ export interface MessageRevisionIntentPayload {
 	observedTails: Record<string, string>;
 	/** A revision of a message of this note of the account, by its notes identity; a contact dialog when absent. */
 	noteId?: string;
+	/** A retraction in a recovered note: a dialog of the notes identity known by its peer alone, with no note id. */
+	notePeer?: string;
 }
 
 export interface ReactionIntentPayload {
@@ -520,8 +522,9 @@ async function handOverDurably(intentId: string, readyRow: ReadyRowIntent, signS
  */
 /** A note's message or revision the client refuses for good: built again, it is refused again. */
 export const isRefusedNoteIntent = (payload: unknown, e: unknown): boolean => {
-	const stored = payload as { kind?: unknown; noteId?: unknown } | null;
-	return (stored?.kind === 'message' || stored?.kind === 'edit' || stored?.kind === 'delete') && stored.noteId !== undefined
+	const stored = payload as { kind?: unknown; noteId?: unknown; notePeer?: unknown } | null;
+	return (stored?.kind === 'message' || stored?.kind === 'edit' || stored?.kind === 'delete')
+		&& (stored.noteId !== undefined || stored.notePeer !== undefined)
 		&& (e as { permanent?: unknown } | null)?.permanent === true;
 };
 

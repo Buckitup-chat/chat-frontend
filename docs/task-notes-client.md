@@ -21,7 +21,7 @@ your other devices.").
 | Review follow-ups of PR 1 | Issue #107. Items 2, 4, 5 merged in #130: fresh owner/server-card checks before replay, quarantined-card queue checks, and distinct device-read failure outcomes. Item 1 merged in #151. Item 3 is decided, below |
 | Note dialog contexts in the session | `EncryptionManagerPQ.noteDialog`, `recoveredNoteDialog`, bound to the session; `noteWrites.ts` `checkNoteRow` |
 | PR 2: notes dialogs in `dialogs.store` | Reading, sending text, editing and retracting a message done |
-| PR 3: the note list | Reading, creating, renaming and deleting a note done; unnamed (recovered) notes to do |
+| PR 3: the note list | Done: reading, creating, renaming and deleting notes; recovered (unnamed) notes found, read and deleted |
 | PR 4: UI | To do |
 | PR 5: guarded mode | To do |
 
@@ -374,11 +374,42 @@ retracted before the key, and a rename does not keep the entry. Once the key
 is deleted, the note takes no new message (`ensureNoteDialogKey`). A note
 being deleted takes no rename.
 
-### To do
+### Recovered notes
 
-- A note missing from the slot is still reachable through the notes
-  identity's `dialog_keys` rows; list it as "Unnamed note" and let it be
-  deleted (`recoveredNoteDialog`).
+A note's dialog outlives its list entry: one whose entry is gone — another
+device's list, a restore, a deletion stopped before its key — is still the
+notes identity's. The store lists these as `recovered` (unnamed), from the
+SDK's `noteDialogDirectory`: the notes identity's own `dialog_keys` rows,
+each verified against its key, less the notes the list names and the keys
+already deleted. A row that does not verify is left out. The list names a
+note by every entry under a valid note id, its metadata malformed or not: such
+an entry is still the list's note, never a recovered one. A key that is not a
+note id (`isNoteId`) names no dialog and is left out, for discovery, for
+registering the list's notes and for a recovered note's deletion evidence
+alike, rather than fail the whole read.
+
+- **Discovery** (`notes.store.ts` `recoveredOf`, `EncryptionManagerPQ.noteDirectory`):
+  the notes identity's rows come from their own shape
+  (`collections.ts` `getNotesKeysCollection`), read with no credential of the
+  account, as a note's dialog is. They count only while that shape is live
+  (waited for at most 5 seconds) and the list is proven; anything less is
+  `unavailable`, never "none". The store reads them again when they change.
+  The list's own notes are registered as notes (`noteDirectory` with no key
+  rows) every time the list is read, whether or not those keys can be read:
+  their dialogs are read with no credential of the account, and none of their
+  identities is taken for a contact.
+- **Reading:** `dialogs.store` takes `{ notePeer }` as a note
+  (`recoveredNoteDialog`): its rows are the notes identity's and decrypt as
+  such. A recovered note has no note id, so it takes no new message and no
+  edit: it is read or deleted.
+- **Deleting** (`deleteRecovered(peerHash)`): as `deleteNote`, recorded by
+  its peer (`peer:<peer_hash>`), with no list entry to remove: its messages
+  are retracted (revision intents naming `notePeer`), then its key is marked
+  deleted. It is then recovered no more. That it has no entry is evidence like
+  any other: read from the notes slot as the server holds it, live and
+  verified — `listed` when an entry of the server's list is that dialog's
+  note, `unknown` while the server's list is not proven, and the deletion
+  waits. This device's own copy of the list never counts.
 
 ## PR 4: UI
 

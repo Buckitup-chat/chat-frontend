@@ -17,16 +17,20 @@ import {
 	ABSENT_NOTES_SLOT, foundNotesSlot, newNoteCreation, normalizeNoteName, parseNotesSlot,
 	type Note, type NotesSlotState,
 } from '@buckitup/pq-client/notesList';
-import type { NoteDialogContext } from '@buckitup/pq-client/noteDialog';
+import type { NoteDialogContext, NoteDialogDirectory } from '@buckitup/pq-client/noteDialog';
+import { isNoteId } from '@buckitup/pq-client/notes';
 import { EncryptionManagerPQ } from '@/libs/EncryptionManagerPQ';
-import { getDialogCollections, getUserStorageCollection } from '@/lib/data/collections';
+import { getDialogCollections, getNotesKeysCollection, getUserStorageCollection } from '@/lib/data/collections';
+import { settled } from '@/lib/data/shapeLink';
 import { onOutboxChange, sameSessionToken, currentSessionToken, type SessionToken } from '@/lib/data/outbox';
 import { pinActiveSession } from '@/lib/data/sessionGuard';
 import { storeNoteDialogKeyDeletion } from '@/lib/data/messageIntent';
 import { userPQStore } from '@/store/userPQ.store';
 import { useDialogsStore } from '@/store/dialogs.store';
 import type { NoteOp } from '@/lib/notes/notesOps';
-import { beginNoteDeletion, deletionsOf, stepNoteDeletion, type NoteDeletionStatus } from '@/lib/notes/noteDeletion';
+import {
+	beginNoteDeletion, deletionKeyOf, deletionTargetOf, deletionsOf, stepNoteDeletion, type NoteDeletionStatus,
+} from '@/lib/notes/noteDeletion';
 
 /** Where a change stands once stored: on the server, or durably on its way there. */
 export type NoteWriteStatus = 'synced' | 'queued' | 'awaiting-recovery' | 'awaiting-approval';
@@ -54,7 +58,32 @@ interface NotesSlotAccess {
 	readNotesSlot(opts?: { serverOnly?: boolean }): Promise<NotesSlotRead>;
 	saveNotesOps(ops: NoteOp[]): Promise<NoteWriteStatus>;
 	noteDialog(noteId: string): NoteDialogContext;
+	recoveredNoteDialog(peerHash: string): NoteDialogContext;
+	noteDirectory(listed: readonly Note[], keyRows: readonly Record<string, unknown>[]): NoteDialogDirectory;
+	readonly notesUserHash: string | null;
 }
+
+/** A note's dialog the notes identity keeps with no entry in the list: unnamed, read and deleted by its peer. */
+export interface RecoveredNote {
+	peerHash: string;
+	dialogHash: string;
+}
+
+/** The recovered notes, as far as they are known: only a live read of the notes identity's keys says there are none. */
+export type RecoveredNotesState =
+	| { kind: 'loading' }
+	| { kind: 'listed'; notes: RecoveredNote[] }
+	| { kind: 'unavailable'; reason: string };
+
+const NOTES_KEYS_LIVE_WAIT_MS = 5_000;
+const liveWithin = async (coll: unknown): Promise<boolean> => {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const state = await Promise.race([
+		settled(coll as Parameters<typeof settled>[0]),
+		new Promise<{ state: 'failed' }>((resolve) => { timer = setTimeout(() => resolve({ state: 'failed' }), NOTES_KEYS_LIVE_WAIT_MS); }),
+	]).finally(() => clearTimeout(timer));
+	return state.state === 'live';
+};
 const em = () => EncryptionManagerPQ.getInstance() as unknown as NotesSlotAccess;
 
 const messageOf = (e: unknown): string => String((e as Error)?.message ?? e);
@@ -64,7 +93,8 @@ export const useNotesStore = defineStore('notes', () => {
 	const $dialogs = useDialogsStore();
 
 	/** Whose list `state` is: an account switch never shows the previous account's notes. */
-	const current = ref<{ owner: string; state: NotesListState } | null>(null);
+	const current = ref<{ owner: string; state: NotesListState; recovered: RecoveredNotesState } | null>(null);
+	let unfollowKeys: (() => void) | null = null;
 	let session = 0;
 	let unsubscribe: (() => void) | null = null;
 	/** The read under way, and the session it reads for: another session's never holds up this one's. */
@@ -84,6 +114,31 @@ export const useNotesStore = defineStore('notes', () => {
 	const state = computed<NotesListState>(() =>
 		current.value && current.value.owner === $userPQ.currentUserHash ? current.value.state : { kind: 'loading' });
 	const notes = computed<Note[]>(() => (state.value.kind === 'listed' ? state.value.notes : []));
+	const recoveredState = computed<RecoveredNotesState>(() =>
+		current.value && current.value.owner === $userPQ.currentUserHash ? current.value.recovered : { kind: 'loading' });
+	const recovered = computed<RecoveredNote[]>(() => (recoveredState.value.kind === 'listed' ? recoveredState.value.notes : []));
+
+	/**
+	 * The dialogs the notes identity keeps that the list does not name
+	 * (noteDialogDirectory): from its own dialog_keys rows, read live, and a
+	 * proven list. Anything less is not known, never "none".
+	 */
+	const recoveredOf = async (listState: NotesListState): Promise<RecoveredNotesState> => {
+		if (listState.kind !== 'listed') return { kind: 'unavailable', reason: 'the notes list is not known' };
+		const notesHash = em().notesUserHash;
+		if (!notesHash) return { kind: 'unavailable', reason: 'the notes identity is not open' };
+		const keys = getNotesKeysCollection(notesHash) as unknown as { toArray: Record<string, unknown>[] };
+		if (!unfollowKeys) {
+			const sub = (keys as unknown as { subscribeChanges(cb: () => void): { unsubscribe(): void } }).subscribeChanges(() => { void load(); });
+			unfollowKeys = () => sub.unsubscribe();
+		}
+		if (!(await liveWithin(keys))) return { kind: 'unavailable', reason: 'the notes identity\'s dialogs cannot be read now' };
+		const directory = em().noteDirectory(entriesOf(listState), keys.toArray);
+		return {
+			kind: 'listed',
+			notes: directory.entries.flatMap((e) => (e.kind === 'recovered' ? [{ peerHash: e.peerHash, dialogHash: e.dialogHash }] : [])),
+		};
+	};
 
 	const stateOf = (read: NotesSlotRead): NotesListState => {
 		if (read.kind === 'undecryptable') return { kind: 'unreadable', reason: messageOf(read.error) };
@@ -114,7 +169,16 @@ export const useNotesStore = defineStore('notes', () => {
 					next = { kind: 'unreadable', reason: messageOf(e) };
 				}
 				if (!stillMine()) return;
-				current.value = { owner, state: next };
+				current.value = { owner, state: next, recovered: current.value?.owner === owner ? current.value.recovered : { kind: 'loading' } };
+				registerNamed(next);
+				let recoveredNext: RecoveredNotesState;
+				try {
+					recoveredNext = await recoveredOf(next);
+				} catch (e) {
+					recoveredNext = { kind: 'unavailable', reason: messageOf(e) };
+				}
+				if (!stillMine()) return;
+				current.value = { owner, state: next, recovered: recoveredNext };
 			} while (read.again);
 		})().finally(() => { if (reading === read) reading = null; });
 		reading = read;
@@ -134,6 +198,45 @@ export const useNotesStore = defineStore('notes', () => {
 	const listEntryOf = async (id: string): Promise<'listed' | 'absent' | 'unknown'> => {
 		await load();
 		return entryIn(state.value, id);
+	};
+
+	/**
+	 * Every entry of the list the directory can place: its valid notes, and
+	 * the entries whose metadata is malformed under a valid note id — still the
+	 * list's own notes, never recovered ones. A key that is not a note id names
+	 * no dialog (isNoteId), and is left out rather than fail the whole read.
+	 */
+	const entriesOf = (shown: Extract<NotesListState, { kind: 'listed' }>): Note[] =>
+		[...shown.notes, ...shown.invalid.filter(isNoteId).map((id) => ({ id, name: '', createdAt: 0 }))];
+
+	/**
+	 * Makes the dialogs and identities of the list's notes known as a note's
+	 * (noteDialogs.ts) as soon as the list is read: their reads carry no
+	 * credential of the account, and none of them is taken for a contact —
+	 * whether or not the notes identity's keys can be read (recovered notes).
+	 */
+	const registerNamed = (shown: NotesListState) => {
+		if (shown.kind !== 'listed') return;
+		try {
+			em().noteDirectory(entriesOf(shown), []);
+		} catch {
+			// the notes are not open in this session: nothing to register
+		}
+	};
+
+	/**
+	 * A recovered note's absence from the list, as the server holds it, live
+	 * and verified: listed when an entry of the server's list is that dialog's
+	 * note. Never this device's own copy of the list.
+	 */
+	const serverRecoveredEntryOf = async (peerHash: string): Promise<'listed' | 'absent' | 'unknown'> => {
+		try {
+			const shown = stateOf(await em().readNotesSlot({ serverOnly: true }));
+			if (shown.kind !== 'listed') return 'unknown';
+			return em().noteDirectory(entriesOf(shown), []).entries.some((e) => e.peerHash === peerHash) ? 'listed' : 'absent';
+		} catch {
+			return 'unknown';
+		}
 	};
 
 	/**
@@ -185,16 +288,19 @@ export const useNotesStore = defineStore('notes', () => {
 					if (!stillMine()) return;
 					let status: NoteDeletionStatus;
 					try {
-						const ctx = em().noteDialog(id);
+						// A note of the list, or a recovered note: no entry, so its plan ends with the key.
+						const target = deletionTargetOf(id);
+						const ctx = 'notePeer' in target ? em().recoveredNoteDialog(target.notePeer) : em().noteDialog(target.noteId);
 						follow(id, ctx);
-						status = await stepNoteDeletion(token, ctx, {
-							retract: (messageId) => $dialogs.deleteMessage({ noteId: id }, messageId),
-							deleteKey: (keyRow) => storeNoteDialogKeyDeletion(id, keyRow, token),
+						status = await stepNoteDeletion(token, id, ctx, {
+							retract: (messageId: string) => $dialogs.deleteMessage(target, messageId),
+							deleteKey: (keyRow: Record<string, unknown>) => storeNoteDialogKeyDeletion(target, keyRow, token),
 							removeEntry: async () => {
-								await em().saveNotesOps([{ kind: 'remove', id }]);
+								if ('notePeer' in target) throw new Error('A recovered note has no list entry');
+								await em().saveNotesOps([{ kind: 'remove', id: target.noteId }]);
 								if (stillMine()) await load();
 							},
-							listEntry: () => serverListEntryOf(id),
+							listEntry: () => ('notePeer' in target ? serverRecoveredEntryOf(target.notePeer) : serverListEntryOf(target.noteId)),
 						});
 					} catch (e) {
 						status = { kind: 'waiting', reason: messageOf(e) };
@@ -221,7 +327,21 @@ export const useNotesStore = defineStore('notes', () => {
 		if (!owner) throw new Error('No user is currently logged in');
 		const token = pinActiveSession(owner, 'deleteNote');
 		if (await listEntryOf(id) !== 'listed') throw new Error('This note is not in the list; nothing was deleted');
-		await beginNoteDeletion(token, id);
+		await beginNoteDeletion(token, deletionKeyOf({ noteId: id }));
+		await driveDeletions();
+	};
+
+	/**
+	 * Deletes a recovered note (one of `recovered`): its messages, then its
+	 * dialog key, as deleteNote does — it has no list entry. Recorded on this
+	 * device first, by its peer.
+	 */
+	const deleteRecovered = async (peerHash: string): Promise<void> => {
+		const owner = $userPQ.currentUserHash;
+		if (!owner) throw new Error('No user is currently logged in');
+		const token = pinActiveSession(owner, 'deleteRecovered');
+		if (!recovered.value.some((n) => n.peerHash === peerHash)) throw new Error('This is not a recovered note of this account; nothing was deleted');
+		await beginNoteDeletion(token, deletionKeyOf({ notePeer: peerHash }));
 		await driveDeletions();
 	};
 
@@ -236,6 +356,8 @@ export const useNotesStore = defineStore('notes', () => {
 		deletionState.value = null;
 		driving = null;
 		unfollowAll();
+		unfollowKeys?.();
+		unfollowKeys = null;
 		if (!owner) return;
 		const sub = getUserStorageCollection(owner).subscribeChanges(() => {
 			void load();
@@ -276,5 +398,5 @@ export const useNotesStore = defineStore('notes', () => {
 		return save({ kind: 'rename', id, name: normalized });
 	};
 
-	return { state, notes, deletions, load, create, rename, deleteNote, driveDeletions };
+	return { state, notes, recoveredState, recovered, deletions, load, create, rename, deleteNote, deleteRecovered, driveDeletions };
 });

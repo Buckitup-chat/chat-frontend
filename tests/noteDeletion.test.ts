@@ -334,7 +334,7 @@ describe('a deletion\'s session and records', () => {
 		let switched = false;
 
 		// the account switches while the step reads its evidence
-		const stepping = stepNoteDeletion(token, await noteOf(note.id), {
+		const stepping = stepNoteDeletion(token, note.id, await noteOf(note.id), {
 			...writes,
 			listEntry: async () => {
 				await A.app.store.registerNewUser({ name: 'Bob', lock: 'legacy' } as never);
