@@ -127,8 +127,9 @@ export async function sendMutations(mutations: unknown[], signSkey: Uint8Array):
 		throw new IngestError(`ingest network error: ${e}`, { permanent: false, network: unanswered(e) });
 	}
 
-	// Any answer below 500 proves the connection, whatever it says about the write.
-	if (resp.status < 500) notifyServerAnswered();
+	// Any answer below 500 proves the connection, whatever it says about the
+	// write; a 429 asks for a pause, not for more requests.
+	if (resp.status < 500 && resp.status !== 429) notifyServerAnswered();
 
 	// The server reports per-row outcomes in the body even on 4xx.
 	let body: { results?: IngestRowResult[] } | null = null;

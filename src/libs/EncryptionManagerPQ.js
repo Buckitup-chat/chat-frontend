@@ -1415,8 +1415,8 @@ export class EncryptionManagerPQ extends EventTarget {
     this.#intentRecovery = createRecoveryScheduler(() => this.#runRecoveryPass(userHash));
     this.#intentRecoveryUser = userHash;
     this.#serverAnsweredUnsubscribe = onServerAnswered(() => this.#intentRecovery?.serverAnswered());
-    this.#intentWaitingUnsubscribe = onIntentWaiting((waitingUserHash) => {
-      if (waitingUserHash === userHash) this.#intentRecovery?.intentWaiting();
+    this.#intentWaitingUnsubscribe = onIntentWaiting((waitingUserHash, opts) => {
+      if (waitingUserHash === userHash) this.#intentRecovery?.intentWaiting(opts);
     });
 
     this.#recoverIntents(userHash);

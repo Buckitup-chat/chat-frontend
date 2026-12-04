@@ -29,6 +29,7 @@ import { WebLocksLeader } from '@tanstack/offline-transactions';
 import { IndexedDbStore } from './indexedDbStore';
 import { openDatabase } from './openDatabase';
 import { IngestError } from './ingest';
+import { RETRY_BASE_MS, RETRY_MAX_MS, RETRY_NETWORK_MAX_MS } from './retryPacing';
 import { ownerOf, shapeOfTable } from './writeContracts';
 import { VaultLockedError, AccountMismatchError } from './keyCustody';
 import { isDerivedSigner, type DerivedSigner } from './sessionIdentities';
@@ -206,13 +207,6 @@ const DEPENDS_ON_DURABLE_MARKERS_FIELD = 'dependsOnDurableMarkers' as const;
  * producer, and hitting it is reported, not absorbed.
  */
 export const MAX_OUTBOX_ENTRIES = 1000;
-
-const RETRY_BASE_MS = 5_000;
-const RETRY_MAX_MS = 5 * 60_000;
-// A missing connection is probed more often than a failing server is retried:
-// the probe costs the server nothing, and it is how a reconnection nobody
-// announced (no `online` event, as behind an always-on VPN) gets noticed.
-const RETRY_NETWORK_MAX_MS = 30_000;
 
 const indexedDb = new IndexedDbStore(DB_NAME);
 

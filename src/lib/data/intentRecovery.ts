@@ -1,4 +1,4 @@
-import { noteIntentWaiting, type RecoveryPassResult } from './intentRetry';
+import { asRecoveryPass, noteIntentWaiting, type RecoveryPassResult } from './intentRetry';
 import { rowMutation, signRow } from '@buckitup/pq-client/rows';
 import { sendMutationsAndAwaitShape, DurabilityError, type DeliveryHandle } from './ingest';
 import { intentsOf, resolveIntent, getIntent, updateIntent, enqueueIntent, markIntentAwaitingUnlock, resumeIntentAfterUnlock, type IntentEntry } from './intents';
@@ -607,15 +607,17 @@ export async function handOverEarlierOfEntity(
 	}
 }
 
-export async function recoverIntents(
-	userHash: string,
-	signingKey: SigningKeySource,
-	opts: {
-		materializeMessage?: (payload: DialogIntentPayload, token: SessionToken) => Promise<ReadyRowIntent | null>;
-		materializeStorage?: (payload: StorageIntentPayload, token: SessionToken) => Promise<ReadyRowIntent>;
-		applyContactAccess?: (entry: IntentEntry) => Promise<unknown>;
-	} = {}
-): Promise<RecoveryPassResult> {
+interface RecoveryOptions {
+	materializeMessage?: (payload: DialogIntentPayload, token: SessionToken) => Promise<ReadyRowIntent | null>;
+	materializeStorage?: (payload: StorageIntentPayload, token: SessionToken) => Promise<ReadyRowIntent>;
+	applyContactAccess?: (entry: IntentEntry) => Promise<unknown>;
+}
+
+export function recoverIntents(userHash: string, signingKey: SigningKeySource, opts: RecoveryOptions = {}): Promise<RecoveryPassResult> {
+	return asRecoveryPass(userHash, () => recoverIntentsOnce(userHash, signingKey, opts));
+}
+
+async function recoverIntentsOnce(userHash: string, signingKey: SigningKeySource, opts: RecoveryOptions): Promise<RecoveryPassResult> {
 	const token = currentSessionToken();
 	if (!token || token.userHash !== userHash) {
 		console.warn('[intents] recovery refused — no active session bound to', userHash);

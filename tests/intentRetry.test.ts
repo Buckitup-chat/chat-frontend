@@ -2,7 +2,7 @@
 // leaves intents waiting brings the next one itself, a server answer brings
 // it at once, and nothing runs after sign-out.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { createRecoveryScheduler, onIntentWaiting, type RecoveryPassResult } from '@/lib/data/intentRetry';
+import { asRecoveryPass, createRecoveryScheduler, noteIntentWaiting, onIntentWaiting, type RecoveryPassResult } from '@/lib/data/intentRetry';
 
 // No jitter: the pauses are then exact.
 beforeEach(() => {
@@ -147,6 +147,34 @@ describe('intent recovery pacing', () => {
 		release();
 		await vi.advanceTimersByTimeAsync(1_600);
 		expect(n).toBe(2);
+	});
+
+	it('a server answer does not hurry an intent a pass keeps leaving: the pauses grow', async () => {
+		const { run, calls } = pass([1, 1, 1, 1]);
+		const s = createRecoveryScheduler(run, { baseMs: 1_000, maxMs: 8_000 });
+		s.trigger();
+		await vi.advanceTimersByTimeAsync(0);
+		s.intentWaiting({ duringPass: true }); // reported by a helper inside that pass
+		s.serverAnswered();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(calls.n).toBe(1);
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(calls.n).toBe(2);
+	});
+
+	it('keeps a report from inside a pass in this tab', async () => {
+		vi.useRealTimers();
+		const heard: Array<[string, boolean]> = [];
+		const off = onIntentWaiting((userHash, { duringPass }) => heard.push([userHash, duringPass]));
+		const otherTab = new BroadcastChannel('buckitup-intent-waiting');
+		const posted: string[] = [];
+		otherTab.addEventListener('message', (ev) => posted.push(ev.data.userHash));
+		await asRecoveryPass('u_pass', async () => noteIntentWaiting('u_pass'));
+		noteIntentWaiting('u_send');
+		await vi.waitFor(() => expect(posted).toEqual(['u_send']));
+		expect(heard).toEqual([['u_pass', true], ['u_send', false]]);
+		otherTab.close();
+		off();
 	});
 
 	it('runs nothing after stop', async () => {
