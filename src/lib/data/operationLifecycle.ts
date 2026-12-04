@@ -68,11 +68,12 @@ export async function verifyAcceptedOperation(
 		: { ...observed, verification };
 }
 
-export function readAcceptedEvidence(relation: string, entityKey: string, ownerHash: string): Promise<StoredRead<Row>> {
+/** `author`: the row's writer when it is an identity derived from `ownerHash` (a note's rows); the account otherwise. */
+export function readAcceptedEvidence(relation: string, entityKey: string, ownerHash: string, author: string = ownerHash): Promise<StoredRead<Row>> {
 	return readAcceptedRecord(relation, entityKey, ownerHash, {
 		ownerOf: (row) => authorOf(relation, row),
 		entityKeyOf: (row) => entityKeyOf(relation, row),
-	});
+	}, author);
 }
 
 export async function readAcceptedOperation(

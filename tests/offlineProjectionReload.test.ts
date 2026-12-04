@@ -268,6 +268,8 @@ describe('projection storage failures', () => {
 		expect(projectionOf('M12 no intent')).toBeUndefined();
 		expect(server.posts.slice(postsBefore).filter((p) => p.relation === 'dialog_messages')).toEqual([]);
 		w = await hardReload();
+		// the history comes back, and the unsent message does not, even a moment later
+		await vi.waitFor(() => expect(feedOf(w).map((e) => e.text)).toEqual(HISTORY), { timeout: 15_000 });
 		await new Promise((r) => setTimeout(r, 1000));
 		expect(feedOf(w).map((e) => e.text)).toEqual(HISTORY);
 	}, 120_000);

@@ -1,5 +1,6 @@
 import { contractFor, entityKeyOf, OWNER_FIELD } from './writeContracts';
 import { awaitShapeVisibility, collectionForRelation, scopeForRelation } from './barrier';
+import { markSignedRows } from './noteDialogs';
 import { markUnconfirmed, clearUnconfirmed, isUnconfirmed } from './staleBase';
 import { recordAccepted } from './acceptedSnapshot';
 import { getOwnObservedTails } from './ownObservedTails';
@@ -69,8 +70,9 @@ export async function discoverDependencies(
 	const dialogHash = relation !== 'dialog_keys' && DIALOG_RELATIONS.includes(relation) && typeof row?.dialog_hash === 'string'
 		? row.dialog_hash
 		: '';
+	const keyPeer = relation === 'dialog_keys' && typeof row?.peer_hash === 'string' ? row.peer_hash : '';
 	const fileIds = new Set(opts.fileIds ?? []);
-	if (!chained && !cardOwner && !dialogHash && !fileIds.size) return { kind: 'found', dependsOn: [] };
+	if (!chained && !cardOwner && !dialogHash && !keyPeer && !fileIds.size) return { kind: 'found', dependsOn: [] };
 
 	let admission: DependencyDiscoveryBlock['admission'];
 	if (opts.admission) {
@@ -119,6 +121,15 @@ export async function discoverDependencies(
 	if (dialogHash) {
 		for (const e of all) {
 			if (e.relation === 'dialog_keys' && rowOfEntry(e)?.dialog_hash === dialogHash) deps.add(e.id);
+		}
+	}
+
+	// A dialog key names its peer, whose card the server needs first (the
+	// dialog_keys foreign key): a note peer's card may still be in this outbox.
+	if (keyPeer) {
+		for (const e of all) {
+			const entryType = (e.mutations[0] as MutationShape | undefined)?.type;
+			if (e.relation === 'user_cards' && entryType === 'insert' && ownerOf('user_cards', rowOfEntry(e)) === keyPeer) deps.add(e.id);
 		}
 	}
 
@@ -176,8 +187,12 @@ export async function confirmScope(scope: string): Promise<void> {
 export async function reconcileAccepted(
 	mutations: unknown[],
 	result: unknown = null,
-	opts: { recordAcceptedSnapshot?: boolean } = {}
+	// `derived`: the rows are signed by an identity derived from the account (their outbox entry's signer);
+	// `account`: that account, whose store keeps their accepted snapshot.
+	opts: { recordAcceptedSnapshot?: boolean; derived?: boolean; account?: string } = {}
 ): Promise<void> {
+	// Such rows are a note's: its dialog is read as a note's, a reload's replay included (noteDialogs.ts).
+	markSignedRows(mutations, opts.derived);
 	const sendResult = result as SendResult | null;
 	const first = mutations[0] as MutationShape | undefined;
 	const relation = first?.syncMetadata?.relation;
@@ -186,7 +201,11 @@ export async function reconcileAccepted(
 
 	const entityKey = entityKeyOf(relation, row);
 	if (opts.recordAcceptedSnapshot !== false && row && entityKey) {
-		const owner = ownerOf(relation, row);
+		// A derived identity's dialog rows (a note's key and messages) are kept
+		// in the account's store, as the account's own are: a later revision,
+		// the next message's refs and the sync status read them there, not
+		// from the server. Its cards are not: a card's snapshot is its owner's.
+		const owner = opts.derived ? (relation !== 'user_cards' && relation !== 'user_storage' ? opts.account : undefined) : ownerOf(relation, row);
 		if (owner) {
 			await recordAccepted(relation, entityKey, row, owner);
 		}

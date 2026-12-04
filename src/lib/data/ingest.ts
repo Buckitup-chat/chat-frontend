@@ -17,10 +17,12 @@ import { VaultLockedError, AccountMismatchError, resolveSigningKey, type Signing
 import { derivedSigner, sessionAccount, type DerivedSigner } from './sessionIdentities';
 import { readDeviceIdentity } from './deviceOwner';
 import { readShapeOnce } from './shapeRead';
+import { notesReadAccessChanged } from './readSession';
+import { markSignedRows, noteWriteRefusal } from './noteDialogs';
 import {
 	enqueue, stopDrainLoop as stopOutboxLoop, awaitEntryOutcome, dependencyBlockFor, wakeAccountSender, releaseNetworkBackoffs,
-	approvalHeldShapes, approvalProbeCandidate, sendApprovalProbe, onApprovalHeldChange, AWAITING_APPROVAL_MESSAGE, AWAITING_OWNER_MESSAGE,
-	awaitDeliveryVerdict, submitEntryToSender, SessionFencedError,
+	approvalHeldShapes, approvalProbeCandidate, isDerivedApprovalScope, sendApprovalProbe, onApprovalHeldChange, AWAITING_APPROVAL_MESSAGE, AWAITING_OWNER_MESSAGE,
+	awaitDeliveryVerdict, submitEntryToSender, SessionFencedError, dependencyCandidates, DependencyDiscoveryError, wakeOutbox,
 	type HeldReason, type DeliveryVerdict, type DiscoveryOutcome, type EntryOutcome, type OutboxEntry,
 } from './outbox';
 import { setWriteProber, syncBlockedWrites } from './accessGate';
@@ -281,6 +283,8 @@ export interface LiveSendOptions {
 	fileIds?: string[];
 	/** The write is signed by this identity derived from the open account, not by the account. */
 	signer?: DerivedSigner;
+	/** A notes-list write: the changes its row was planned from, kept on the outbox entry. */
+	notesOps?: unknown[];
 }
 
 export async function sendMutationsAndAwaitShape(
@@ -290,17 +294,27 @@ export async function sendMutationsAndAwaitShape(
 ): Promise<DeliveryHandle> {
 	// A derived identity's write is the account's record: it queues, seals and
 	// replays in the account's outbox, which keeps who signs it (sessionIdentities.ts).
+	markSignedRows(mutations, opts.signer);
 	const owner = opts.signer ? sessionAccount() : ownerOf(mutations);
 	if (opts.signer && derivedSigner(owner, opts.signer).userHash !== ownerOf(mutations)) {
 		throw new Error('sendMutationsAndAwaitShape: the rows are not the derived signer\'s');
 	}
+	// Whatever the caller, the account never signs a row into a note's dialog,
+	// nor opens a dialog with an identity of a note, and a note's identity
+	// writes only its own rows (noteDialogs.ts). Refused before it is stored.
+	const refusal = noteWriteRefusal(mutations, opts.signer);
+	if (refusal) throw Object.assign(new Error(`sendMutationsAndAwaitShape: ${refusal}`), { permanent: true });
 	let discovery: DiscoveryOutcome;
 	try {
 		discovery = await discoverDependencies(mutations, owner, opts.excludeFromDependencies, opts.fileIds ? { fileIds: opts.fileIds } : {});
 	} catch (e) {
 		discovery = { kind: 'blocked', block: dependencyBlockFor(e, { kind: 'discovery', observedKeys: null }) };
 	}
-	const extra = { ...(opts.fileIds?.length ? { fileIds: opts.fileIds } : {}), ...(opts.signer ? { signer: opts.signer } : {}) };
+	const extra = {
+		...(opts.fileIds?.length ? { fileIds: opts.fileIds } : {}),
+		...(opts.signer ? { signer: opts.signer } : {}),
+		...(opts.notesOps?.length ? { notesOps: opts.notesOps } : {}),
+	};
 	const outboxId = await enqueue(mutations, owner, discovery.kind === 'blocked'
 		? { discoveryBlocked: discovery.block, sourceIntentId: opts.sourceIntentId, observeAttempt: true, ...extra }
 		: { dependsOn: discovery.dependsOn, sourceIntentId: opts.sourceIntentId, observeAttempt: true, ...extra });
@@ -360,12 +374,92 @@ export async function sendMutationsAndAwaitShape(
  * it would tie the two. The key is taken when the request is made, so a
  * locked account throws VaultLockedError before anything is sent.
  */
+const namesDialogOrPeer = (m: unknown): boolean => {
+	const row = (m as { modified?: Record<string, unknown>; changes?: Record<string, unknown> } | null)?.modified
+		?? (m as { changes?: Record<string, unknown> } | null)?.changes;
+	return typeof row?.dialog_hash === 'string' || typeof row?.peer_hash === 'string';
+};
+
+/**
+ * Marks every note the account's queue names, from a complete read of it. A
+ * queue that cannot be read whole leaves the note rules unproven: never "no
+ * notes". While the account is locked that is the non-attempt a locked
+ * signing key is (VaultLockedError); otherwise the attempt fails, nothing is
+ * sent, and the schedule retries it.
+ */
+async function markQueuedNotes(account: string, signingKey: SigningKeySource): Promise<void> {
+	let entries: OutboxEntry[];
+	try {
+		({ entries } = await dependencyCandidates(account));
+	} catch (e) {
+		// A locked account throws VaultLockedError here, as at the signing key below.
+		await resolveSigningKey(signingKey);
+		const reason = e instanceof DependencyDiscoveryError ? e.reason : String((e as Error)?.message ?? e);
+		throw new IngestError(`outbox: the note rules cannot be checked, the queue cannot be read whole (${reason})`, { permanent: false });
+	}
+	for (const e of entries) markSignedRows(e.mutations, e.signer);
+}
+
+/** How long a notes-list write waits for the user-storage shape to go live before this attempt waits instead. */
+const NOTES_ROW_LIVE_WAIT_MS = 5_000;
+
+/**
+ * A notes-list row goes only while it is still planned against the slot's
+ * latest revision: its parent is the revision the server holds now, verified
+ * (the server checks only that the timestamp is newer, so an older plan would
+ * overwrite another device's change). Before every attempt — the first, a
+ * retry, after a reload. A row the server already holds, verified, goes and
+ * meets it: a sign_hash alone proves nothing, a forged row can carry it.
+ * While the latest revision cannot be read or verified the attempt waits; once
+ * another revision is the latest, the slot's undelivered notes writes are
+ * planned again from their changes (replanNotesWrites) and this row is dropped.
+ */
+async function requireNotesRowCurrent(account: string, mutations: unknown[]): Promise<void> {
+	const row = ((mutations[0] as { modified?: Record<string, unknown>; changes?: Record<string, unknown> } | undefined)?.modified
+		?? (mutations[0] as { changes?: Record<string, unknown> } | undefined)?.changes ?? {}) as { uuid?: string; sign_hash?: string | null; parent_sign_hash?: string | null };
+	const uuid = String(row.uuid ?? '');
+	const [{ getLiveServerStateWithin }, { verifyReplicatedRow }, { getVerifiedSignPkey }] = await Promise.all([
+		import('./userStorageBase'), import('./rowVerification'), import('./cardRegistry'),
+	]);
+	const live = await getLiveServerStateWithin(account, uuid, NOTES_ROW_LIVE_WAIT_MS);
+	if (live.state === 'unavailable') {
+		throw new IngestError('outbox: a notes-list write waits until the slot\'s latest revision can be read', { permanent: false });
+	}
+	const tip = live.state === 'found' ? live.row : null;
+	if (tip && (await verifyReplicatedRow('user_storage', tip as unknown as Record<string, unknown>, getVerifiedSignPkey)).status !== 'verified') {
+		throw new IngestError('outbox: a notes-list write waits until the slot\'s latest revision can be verified', { permanent: false });
+	}
+	if (tip && tip.sign_hash === row.sign_hash) return;
+	if ((tip?.sign_hash ?? null) === (row.parent_sign_hash ?? null)) return;
+	const { replanNotesWrites } = await import('./intentRecovery');
+	let replanned: boolean;
+	try {
+		replanned = await replanNotesWrites(account, uuid);
+	} catch (e) {
+		throw new IngestError(`outbox: a notes-list write planned against an older revision of the slot cannot be planned again now (${String((e as Error)?.message ?? e)})`, { permanent: false });
+	}
+	if (replanned) wakeOutbox(account);
+	throw new IngestError(replanned
+		? 'outbox: a notes-list write planned against an older revision of the slot is planned again'
+		: 'outbox: a notes-list write planned against an older revision of the slot waits to be planned again', { permanent: false });
+}
+
 const replaySend = (account: string, signingKey: SigningKeySource) => async (mutations: unknown[], entry?: OutboxEntry) => {
+	// Its confirmation reads the row's dialog: a note's is read as a note's (noteDialogs.ts).
+	markSignedRows(mutations, entry?.signer);
 	const author = ownerOf(mutations) || account;
 	const signer = entry?.signer ? derivedSigner(account, entry.signer) : null;
 	if (author !== (signer?.userHash ?? account)) {
 		throw new IngestError('outbox: the rows were not written by the account or the identity of it the entry names', { permanent: true });
 	}
+	// The note rules hold on every attempt: an entry stored before them, or by
+	// another build, is refused for good rather than sent. An account row
+	// naming a dialog or a peer is checked against every note the queue names,
+	// so a reload checks it before any note is opened.
+	if (!signer && mutations.some(namesDialogOrPeer)) await markQueuedNotes(account, signingKey);
+	const refusal = noteWriteRefusal(mutations, entry?.signer);
+	if (refusal) throw new IngestError(`outbox: ${refusal}`, { permanent: true });
+	if (entry?.notesOps?.length && entry.relation === 'user_storage') await requireNotesRowCurrent(account, mutations);
 	if (signer && entry?.relation === 'user_cards') await requireOwnerOrCard(author);
 	const key = signer ? await signer.signingKey() : await resolveSigningKey(signingKey);
 	try {
@@ -404,11 +498,12 @@ async function requireOwnerOrCard(cardHash: string): Promise<void> {
  * Whether the server holds a row of `userHash`'s card now, deleted or not: any
  * row means the insert only meets it. A read that got no answer is a fact
  * about the connection, and throws as one; a refused read tells nothing, and
- * counts as no.
+ * counts as no. Read with no credential of the account: the card is a derived
+ * identity's, and the account's read session would link the two.
  */
 export async function serverHoldsCard(userHash: string): Promise<boolean> {
 	try {
-		const rows = await readShapeOnce<{ user_hash?: unknown }>('user_cards', `user_hash='${userHash}'`);
+		const rows = await readShapeOnce<{ user_hash?: unknown }>('user_cards', `user_hash='${userHash}'`, undefined, { anonymous: true });
 		return rows.some((r) => r.user_hash === userHash);
 	} catch (e) {
 		if (unanswered(e)) throw new IngestError(`whether the server holds the card could not be read: a derived card waits for it (${e})`, { permanent: false, network: true });
@@ -416,37 +511,65 @@ export async function serverHoldsCard(userHash: string): Promise<boolean> {
 	}
 }
 
-// A derived identity's rows are not the account's own base rows: no accepted
-// snapshot is kept for them (they are never edited on top of one).
+// A derived identity's rows (a note's) keep their accepted snapshot in the
+// account's store, the entry's own (coordinator.ts reconcileAccepted).
 const senderHooks = {
-	reconcile: (mutations: unknown[], result?: unknown, entry?: OutboxEntry) =>
-		reconcileAccepted(mutations, result, entry?.signer ? { recordAcceptedSnapshot: false } : {}),
+	reconcile: async (mutations: unknown[], result?: unknown, entry?: OutboxEntry) => {
+		await reconcileAccepted(mutations, result, entry?.signer ? { derived: true, account: entry.userHash } : {});
+		// The notes identity's card is on the server: reads parked for it can open their sessions now.
+		if (entry?.signer?.kind === 'notes' && entry.relation === 'user_cards') notesReadAccessChanged();
+	},
 	rediscover: (entry: OutboxEntry) => rediscoverDependencies(entry),
 };
 
 let approvalSession: { userHash: string; signSkey: SigningKeySource } | null = null;
 
+/**
+ * Who takes the approval holds of the identities derived from the account
+ * (notesAccess.ts): the account vouches for them itself, so they are not the
+ * device owner's to approve and the gate banner does not show them. `probe`
+ * sends one held write of a scope and says whether the server took it.
+ */
+export type DerivedHoldsHandler = (account: string, scopes: string[], probe: (scope: string) => Promise<HeldWriteProbe>) => void;
+let derivedHolds: DerivedHoldsHandler | null = null;
+export function onDerivedApprovalHolds(handler: DerivedHoldsHandler | null): void {
+	derivedHolds = handler;
+}
+
 async function syncApprovalHeld(userHash: string): Promise<void> {
 	if (approvalSession?.userHash !== userHash) return;
-	let shapes: Set<string>;
+	let scopes: Set<string>;
 	try {
-		shapes = await approvalHeldShapes(userHash);
+		scopes = await approvalHeldShapes(userHash);
 	} catch {
 		return; // unreadable now: the gate keeps what it showed
 	}
-	if (approvalSession?.userHash === userHash) syncBlockedWrites(userHash, shapes);
+	if (approvalSession?.userHash !== userHash) return;
+	const derived = [...scopes].filter(isDerivedApprovalScope);
+	syncBlockedWrites(userHash, [...scopes].filter((scope) => !isDerivedApprovalScope(scope)));
+	derivedHolds?.(userHash, derived, (scope) => probeHeldScope(userHash, scope));
 }
 
-async function probeHeldWrite(userHash: string, shape: string): Promise<boolean> {
+/**
+ * What one held write of a scope met: `accepted` (the scope is released),
+ * `refused` (the trust chain refused it again), or `unknown` (no answer, or
+ * nothing held to send).
+ */
+export type HeldWriteProbe = 'accepted' | 'refused' | 'unknown';
+
+async function probeHeldScope(userHash: string, scope: string): Promise<HeldWriteProbe> {
 	const session = approvalSession;
-	if (session?.userHash !== userHash) return false;
-	const candidate = await approvalProbeCandidate(userHash, shape);
-	if (!candidate || approvalSession !== session) return false;
+	if (session?.userHash !== userHash) return 'unknown';
+	const candidate = await approvalProbeCandidate(userHash, scope);
+	if (!candidate || approvalSession !== session) return 'unknown';
 	const attempt = await sendApprovalProbe(userHash, candidate.id, replaySend(userHash, session.signSkey), senderHooks);
-	if (attempt?.kind !== 'accepted') return false;
+	if (attempt?.kind === 'failed' && attempt.error instanceof IngestError && attempt.error.approvalBlocked) return 'refused';
+	if (attempt?.kind !== 'accepted') return 'unknown';
 	if (approvalSession === session) wakeSender(userHash, session.signSkey);
-	return true;
+	return 'accepted';
 }
+
+const probeHeldWrite = async (userHash: string, scope: string): Promise<boolean> => (await probeHeldScope(userHash, scope)) === 'accepted';
 
 let approvalWired = false;
 function wireApproval(): void {

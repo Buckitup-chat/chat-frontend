@@ -7,6 +7,7 @@ import 'fake-indexeddb/auto';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { accountNotes } from '@buckitup/pq-client/notes';
 import { signedUserCard } from '@buckitup/pq-client/derivedIdentity';
+import { noteDialogContext, type NoteDialogContext } from '@buckitup/pq-client/noteDialog';
 import { verifyUserCard } from '@buckitup/pq-client/verifyCard';
 import { fromBase64 } from '@buckitup/pq-client/signature';
 import * as harness from './helpers/twoClients';
@@ -280,6 +281,107 @@ describe('a derived card', () => {
 	});
 });
 
+describe('a note dialog context', () => {
+	const OTHER_NOTE = 'ffeeddccbbaa99887766554433221100';
+	// By name: each app start of the harness loads its own copy of the modules, and of their error classes.
+	const LOCKED = expect.objectContaining({ name: 'VaultLockedError' });
+	const REFUSED = expect.objectContaining({ name: 'NoteDialogError' });
+	// sessionGuard.ts's SessionFencedError, which carries no name of its own
+	const FENCED = expect.objectContaining({ message: expect.stringMatching(/: fenced — /) });
+	/** What a context shows of itself, its keys included: equal contexts are the same dialog with the same keys. */
+	const facts = (ctx: NoteDialogContext) => ({
+		noteId: ctx.noteId,
+		authorHash: ctx.authorHash,
+		peerHash: ctx.peerHash,
+		dialogHash: ctx.dialogHash,
+		authorSignPkey: Array.from(ctx.authorSignPkey()),
+		senderMsgKey: Array.from(ctx.senderMsgKey()),
+	});
+
+	it('is the note\'s dialog between the notes identity and the note peer, the same as on any device of the account', async () => {
+		await register(A);
+		const { em, notes } = await session();
+		const ctx = em.noteDialog(NOTE_ID);
+
+		// another device of the account derives it from the keys alone
+		expect(facts(ctx)).toEqual(facts(noteDialogContext(await notes(), NOTE_ID)));
+		expect(ctx.authorHash).toBe(em.notesUserHash);
+		expect(ctx.peerHash).toBe(em.notePeerHash(NOTE_ID));
+		expect(ctx.authorHash).not.toBe(A.hash);
+		const card = ctx.peerCard(1_700_000_000);
+		expect([card.user_hash, verifyUserCard(card).status]).toEqual([ctx.peerHash, 'verified']);
+
+		// another note is another dialog of the same author
+		const other = em.noteDialog(OTHER_NOTE);
+		expect(other.authorHash).toBe(ctx.authorHash);
+		expect(other.dialogHash).not.toBe(ctx.dialogHash);
+		expect(() => em.noteDialog('NOT-A-NOTE')).toThrow(REFUSED);
+	});
+
+	it('ends with its session: after logout it reads no key, nor after the same account signs in again, which makes its own', async () => {
+		await register(A);
+		const { em } = await session();
+		const ctx = em.noteDialog(NOTE_ID);
+		const recovered = em.recoveredNoteDialog(ctx.peerHash);
+		const before = facts(ctx);
+
+		await A.app.store.logout();
+		for (const old of [ctx, recovered]) {
+			expect(() => old.senderMsgKey()).toThrow(FENCED);
+			expect(() => old.authorSignPkey()).toThrow(FENCED);
+		}
+		expect(() => ctx.peerCard(1_700_000_001)).toThrow(FENCED);
+		expect(() => em.noteDialog(NOTE_ID)).toThrow(LOCKED);
+		expect(() => em.recoveredNoteDialog(before.peerHash)).toThrow(LOCKED);
+
+		// the same account signed in again: a new session, whose contexts are the same dialog
+		await A.app.store.login(A.hash);
+		expect(facts(em.noteDialog(NOTE_ID))).toEqual(before);
+		// a context of the session that ended stays ended
+		for (const old of [ctx, recovered]) {
+			expect(() => old.senderMsgKey()).toThrow(FENCED);
+			expect(() => old.authorSignPkey()).toThrow(FENCED);
+		}
+		expect(() => ctx.peerCard(1_700_000_002)).toThrow(FENCED);
+	});
+
+	it('belongs to its session\'s account: another account open on the device has its own, and never lends its keys to the first one\'s', async () => {
+		await register(A);
+		const { em } = await session();
+		const ofA = em.noteDialog(NOTE_ID);
+		const factsOfA = facts(ofA);
+
+		// a second account of the device: registering it closes the first
+		await A.app.store.registerNewUser({ name: 'Bob', lock: 'legacy' } as never);
+		const bob = A.app.store.currentUserHash as unknown as string;
+		expect(bob).not.toBe(A.hash);
+		const ofBob = em.noteDialog(NOTE_ID);
+		expect(ofBob.authorHash).not.toBe(factsOfA.authorHash);
+		expect(ofBob.dialogHash).not.toBe(factsOfA.dialogHash);
+		// the first account's context reads nothing of the open one
+		expect(() => ofA.senderMsgKey()).toThrow(FENCED);
+		expect(() => ofA.peerCard(1_700_000_003)).toThrow(FENCED);
+
+		// switching back gives the first account its own dialog again; neither earlier context comes back
+		await A.app.store.login(A.hash);
+		expect(facts(em.noteDialog(NOTE_ID))).toEqual(factsOfA);
+		expect(() => ofA.senderMsgKey()).toThrow(FENCED);
+		expect(() => ofBob.senderMsgKey()).toThrow(FENCED);
+	});
+
+	it('of a recovered dialog is the same dialog without a note id, and signs no peer card', async () => {
+		await register(A);
+		const { em } = await session();
+		const named = em.noteDialog(NOTE_ID);
+		const recovered = em.recoveredNoteDialog(named.peerHash);
+
+		expect(facts(recovered)).toEqual({ ...facts(named), noteId: null });
+		expect(() => recovered.peerCard(1_700_000_000)).toThrow(REFUSED);
+		// the notes identity is the author of every note, never a peer
+		expect(() => em.recoveredNoteDialog(em.notesUserHash!)).toThrow(REFUSED);
+	});
+});
+
 describe('a note peer', () => {
 	it('queued in an earlier session, goes in the next one without the note being opened there', async () => {
 		await register(A);
@@ -316,4 +418,28 @@ describe('the account\'s outbox', () => {
 		expect(proofsBy(peer.userHash)).toEqual([]);
 		expect(server.table('user_cards').has(peer.userHash)).toBe(false);
 	}, 30_000);
+
+	it('keeps a derived write for its own account: another account\'s session neither sends nor drops it', async () => {
+		await register(A);
+		const { em, publish } = await session();
+		const notesHash = em.notesUserHash!;
+		deviceAdmin = null;
+		expect(await held(publish(NOTES))).toBe('awaiting_owner');
+
+		// another account takes the device, and the server gets its owner meanwhile
+		await A.app.store.registerNewUser({ name: 'Bob', lock: 'legacy' } as never);
+		const bob = A.app.store.currentUserHash as unknown as string;
+		deviceAdmin = OWNER;
+		// longer than the owner hold's first retry (outbox RETRY_BASE_MS), which would send it in a session of its account
+		await new Promise((resolve) => setTimeout(resolve, 7_000));
+		expect(server.table('user_cards').has(notesHash)).toBe(false);
+		expect(proofsBy(notesHash)).toEqual([]);
+		// the first account's records are sealed for it: the open one finds none of them its own
+		expect((await A.app.outbox.pendingEntries(bob)).filter((e) => e.signer)).toEqual([]);
+
+		// back in its own account's session, it was kept, and goes, proven by the notes identity
+		await A.app.store.login(A.hash);
+		await vi.waitFor(() => expect(server.table('user_cards').has(notesHash)).toBe(true), { timeout: 15_000, interval: 100 });
+		expect(proofsBy(notesHash)).toEqual([{ author: notesHash, valid: true }]);
+	}, 45_000);
 });

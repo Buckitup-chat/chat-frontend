@@ -6,11 +6,14 @@
     <div v-if="dropActive" class="drop-overlay">Drop to send to {{ title }}</div>
     <!-- Header -->
     <div class="chat-header d-flex align-items-center justify-content-between px-3 py-2 border-bottom">
-      <div class="d-flex align-items-center text-dark">
+      <div class="d-flex align-items-center text-dark overflow-hidden">
         <UiBackToList />
         <!-- Avatar -->
         <!-- Tapping the peer's picture opens their photo gallery. -->
-        <div
+        <!-- A note is a chat with yourself: its tile is the notes icon, not a peer's picture. -->
+        <div v-if="avatarIcon" class="note-tile bg-secondary rounded-circle me-2 d-flex align-items-center justify-content-center"
+          style="width: 40px; height: 40px; flex-shrink: 0;"><i :class="`_icon_${avatarIcon}`" class="bg-white"></i></div>
+        <div v-else
           class="avatar bg-secondary rounded-circle me-2 d-flex align-items-center justify-content-center overflow-hidden"
           :class="{ _pointer: peerHash }" :role="peerHash ? 'button' : undefined"
           style="width: 40px; height: 40px; flex-shrink: 0;"
@@ -19,15 +22,16 @@
             style="width: 100%; height: 100%; object-fit: cover;" />
           <Avatar v-else-if="avatarHash" :name="avatarHash" variant="bauhaus" style="width: 100%; height: 100%;" />
         </div>
-        <div class="fw-bold fs-5">{{ title }}</div>
+        <div class="fw-bold fs-5 text-truncate">{{ title }}</div>
       </div>
-      <div class="d-flex align-items-center">
+      <div class="d-flex align-items-center flex-shrink-0 ms-2">
+        <slot name="header-actions"></slot>
         <!-- Rooms mount this component too and bind no checkpoint handler;
              without a peer there is no dialog to attest. -->
-        <button v-if="peerHash" type="button" class="checkpoint-btn me-2" title="Sign a checkpoint of this dialog's history"
+        <button v-if="peerHash && capabilities.checkpoints" type="button" class="checkpoint-btn me-2" title="Sign a checkpoint of this dialog's history"
           :disabled="checkpointSigning" @click="emit('createCheckpoint')"><i class="_icon_checkpoint"></i>Checkpoint</button>
         <!-- Only a contact confirmed in person can be asked (pq_recovery_shares § Inviting). -->
-        <button v-if="peerHash && canInvite" type="button" class="btn btn-light btn-sm rounded-pill me-2" title="Ask to be your guardian"
+        <button v-if="peerHash && capabilities.contact && canInvite" type="button" class="btn btn-light btn-sm rounded-pill me-2" title="Ask to be your guardian"
           :disabled="inviting" @click="emit('inviteGuardian')">🛡</button>
       </div>
     </div>
@@ -98,6 +102,13 @@
             <!-- §1.4 video: ThumbHash frame with a play button; playback
                  starts on the first chunk. The bar underneath is two-layer —
                  played over the buffer the browser has actually decrypted. -->
+            <div v-for="a in noteAttachmentsOf(msg)" :key="a.fileId" class="msg-file _note_attachment">
+              <span class="msg-file-icon">📄</span>
+              <div class="msg-file-body">
+                <div class="msg-file-name">{{ a.name }}</div>
+                <div class="msg-file-meta">Attachments in notes are not supported yet</div>
+              </div>
+            </div>
             <div v-for="v in videosOf(msg)" :key="v.fileId" class="msg-video">
               <div class="msg-video-frame" :style="{ aspectRatio: v.widthAspect + ' / ' + v.heightAspect }"
                 :role="videos[fileKey(v)]?.url ? undefined : 'button'"
@@ -302,7 +313,7 @@
             <div v-if="msg._verify === 'waiting'" class="msg-unplaced-note">waiting for earlier messages…</div>
             <div v-else-if="msg._verify === 'blocked'" class="msg-unplaced-note msg-blocked-note">can't be placed: it follows a message that failed verification</div>
           </div>
-          <div v-if="reactions[msg.id] && Object.keys(reactions[msg.id]).length > 0"
+          <div v-if="capabilities.reactions && reactions[msg.id] && Object.keys(reactions[msg.id]).length > 0"
             class="reactions-container d-flex flex-wrap gap-1 mt-1">
             <button v-for="(data, emoji) in reactions[msg.id]" :key="emoji" type="button"
               class="reaction-badge btn btn-sm p-0 px-2 rounded-pill d-inline-flex align-items-center"
@@ -364,8 +375,8 @@
       </template>
     </div>
 
-    <!-- Footer / Input -->
-    <div class="chat-footer p-2 border-top">
+    <!-- Footer / Input: a recovered note is read, never written to. -->
+    <div v-if="capabilities.write" class="chat-footer p-2 border-top">
       <!-- The transfer panel (screen 10) mounts here from the page, so the
            queue sits where the board puts it: above the input, inside the
            dialog. -->
@@ -406,16 +417,19 @@
     <!-- Context Menu -->
     <div v-if="contextMenu" ref="contextMenuRef" class="context-menu"
       :style="{ top: contextMenu.y + 'px', left: contextMenu.x + 'px' }" @click.stop>
-      <div class="context-menu-reactions">
-        <button v-for="emoji in EMOJI_CHOICES" :key="emoji" type="button" class="context-menu-emoji"
-          @click="selectEmojiFromContext(emoji)">{{ emoji }}</button>
-      </div>
-      <div class="context-menu-divider"></div>
-      <button v-if="contextMenuMsg && contextMenuMsg._raw && contextMenuMsg._raw.sign_hash && !contextMenuMsg._deleted"
+      <!-- What the dialog does not take is not offered (dialogCapabilities.ts). -->
+      <template v-if="capabilities.reactions">
+        <div class="context-menu-reactions">
+          <button v-for="emoji in EMOJI_CHOICES" :key="emoji" type="button" class="context-menu-emoji"
+            @click="selectEmojiFromContext(emoji)">{{ emoji }}</button>
+        </div>
+        <div class="context-menu-divider"></div>
+      </template>
+      <button v-if="capabilities.replies && contextMenuMsg && contextMenuMsg._raw && contextMenuMsg._raw.sign_hash && !contextMenuMsg._deleted"
         type="button" class="context-menu-action" @click="startReply(contextMenuMsg)">
         <i class="_icon_reply icon-inline"></i>Reply
       </button>
-      <button v-if="contextMenuMsg && contextMenuMsg.isMine && contextMenuMsg._syncStatus === 'synced' && !isPhotoOnly(contextMenuMsg) && canEditText(contextMenuMsg.parts || [])" type="button" class="context-menu-action"
+      <button v-if="capabilities.write && contextMenuMsg && contextMenuMsg.isMine && contextMenuMsg._syncStatus === 'synced' && !isPhotoOnly(contextMenuMsg) && canEditText(contextMenuMsg.parts || [])" type="button" class="context-menu-action"
         @click="startEdit(contextMenuMsg)">
         <i class="_icon_edit_pen icon-inline"></i>Edit
       </button>
@@ -441,6 +455,7 @@
 
 <script setup>
 import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue';
+import { CONTACT_DIALOG } from '@/lib/data/dialogCapabilities';
 import { fileKey } from '@/lib/data/fileKey';
 import { fileSize } from '@/utils/formatBytes';
 import { contentToText, quoteSnapshot, canEditText } from '@buckitup/pq-client/content';
@@ -567,6 +582,21 @@ const props = defineProps({
   avatarSrc: {
     type: Function,
     default: () => ''
+  },
+  /** What this dialog offers (dialogCapabilities.ts): a contact's dialog everything, a note what it takes. */
+  capabilities: {
+    type: Object,
+    default: () => CONTACT_DIALOG
+  },
+  /** An icon (icons.scss) shown in the header instead of the peer's picture: a dialog with no person on the other side. */
+  avatarIcon: {
+    type: String,
+    default: ''
+  },
+  /** Which conversation the input draft belongs to, with myHash; the peer hash when absent (a note has none). */
+  draftKey: {
+    type: String,
+    default: ''
   }
 });
 
@@ -640,26 +670,28 @@ let draftTimer = null;
 // cannot be overwritten by a save of the still-empty input.
 let draftRestored = false;
 
+const draftOf = () => props.draftKey || props.peerHash;
+
 const persistDraft = (userHash, peerHash) => {
   saveDraft(userHash, peerHash, { text: newMessage.value, replyTo: replyTo.value, savedAt: Date.now() });
 };
 
-const flushDraft = (userHash = props.myHash, peerHash = props.peerHash) => {
+const flushDraft = (userHash = props.myHash, peerHash = draftOf()) => {
   clearTimeout(draftTimer);
   if (draftRestored) persistDraft(userHash, peerHash);
 };
 
 const dropDraft = () => {
   clearTimeout(draftTimer);
-  clearDraft(props.myHash, props.peerHash);
+  clearDraft(props.myHash, draftOf());
 };
 
 const restoreDraft = async () => {
   draftRestored = false;
-  const forPeer = props.peerHash;
+  const forPeer = draftOf();
   const typedBefore = newMessage.value;
   const draft = await loadDraft(props.myHash, forPeer);
-  if (forPeer !== props.peerHash) return; // dialog changed under the await
+  if (forPeer !== draftOf()) return; // dialog changed under the await
   draftRestored = true;
   // Keystrokes that landed while the load was in flight beat the stored copy
   // — a restore must never eat live typing.
@@ -671,11 +703,11 @@ const restoreDraft = async () => {
 watch([newMessage, replyTo], () => {
   if (!draftRestored) return;
   clearTimeout(draftTimer);
-  const [userHash, peerHash] = [props.myHash, props.peerHash];
+  const [userHash, peerHash] = [props.myHash, draftOf()];
   draftTimer = setTimeout(() => persistDraft(userHash, peerHash), DRAFT_DEBOUNCE_MS);
 });
 
-watch(() => [props.myHash, props.peerHash], (_now, [oldUser, oldPeer]) => {
+watch(() => [props.myHash, draftOf()], (_now, [oldUser, oldPeer]) => {
   flushDraft(oldUser, oldPeer);
   restoreDraft();
 });
@@ -721,9 +753,16 @@ const toggleQuoteChain = (msg, qi) => {
 // A deleted message carries no parts; the copies this account kept of its
 // files stand in for them, as file rows that open from this device (a kept
 // entry is a file part with more fields).
-const filesOf = (msg) => (msg._deleted
+const filesOf = (msg) => (!props.capabilities.attachments ? [] : msg._deleted
   ? props.keptByMessage[msg.id] || []
   : (msg.parts || []).filter((p) => p.kind === 'file'));
+
+// A dialog that takes no attachments (a note: SDK 1.4.0) shows none of its
+// own: one written by another client is named, never fetched.
+const NOTE_ATTACHMENT_KINDS = new Set(['file', 'image', 'video']);
+const noteAttachmentsOf = (msg) => (!props.capabilities.attachments && !msg._deleted
+  ? (msg.parts || []).filter((p) => NOTE_ATTACHMENT_KINDS.has(p.kind))
+  : []);
 
 const audioElements = new Map();
 const playWhenReady = new Set();
@@ -795,8 +834,8 @@ const partial = (part) => {
 const refusedFile = (part) => !!props.refused[fileKey(part)];
 /** The uploader deleted the file: its manifest says so (a download answered so is recorded there too). */
 const deletedOnServer = (part) => !!props.availability[fileKey(part)]?.deleted;
-const imagesOf = (msg) => (msg.parts || []).filter((p) => p.kind === 'image');
-const videosOf = (msg) => (msg.parts || []).filter((p) => p.kind === 'video');
+const imagesOf = (msg) => (!props.capabilities.attachments ? [] : (msg.parts || []).filter((p) => p.kind === 'image'));
+const videosOf = (msg) => (!props.capabilities.attachments ? [] : (msg.parts || []).filter((p) => p.kind === 'video'));
 
 // Two layers, both read off the element itself: how far playback got, and
 // how much the browser actually holds decrypted.
@@ -901,7 +940,7 @@ const visibleMessages = computed(() => props.messages.filter((msg) => !isPhotoOn
 
 // Only a dialog takes files: a room mounts this window with no peer and no
 // handler, and a file sent there would vanish.
-const canSendFiles = computed(() => !!props.peerHash);
+const canSendFiles = computed(() => !!props.peerHash && props.capabilities.attachments && props.capabilities.write);
 
 // Everything picked, dropped or pasted at once travels as ONE composed
 // message, captioned by whatever sits in the input (board screen 02: the
@@ -1082,7 +1121,7 @@ const handleDocumentClick = (event) => {
 // emitted when the message scrolls into view.
 const canAcknowledge = computed(() => {
   const m = contextMenuMsg.value;
-  return !!m && !m.isMine && !m._optimistic && !m._acknowledgedByMe && !m._acknowledgePending;
+  return props.capabilities.receipts && !!m && !m.isMine && !m._optimistic && !m._acknowledgedByMe && !m._acknowledgePending;
 });
 
 const acknowledgeFromContext = () => {
@@ -1214,6 +1253,7 @@ watch(() => props.messages, () => {
   pointer-events: none;
 }
 .drop-notice { margin: 0 4px 6px; font-size: 12px; color: #a15c00; }
+.note-tile i { width: 22px; height: 22px; }
 .attach-btn ._icon_attach { width: 1.5rem; height: 1.5rem; background-color: #5a5a5a; }
 
 .chat-header {

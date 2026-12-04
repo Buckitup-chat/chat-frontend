@@ -26,11 +26,12 @@
 //      session-local Promise chain — the ordering survives reload and holds
 //      across tabs (§6).
 import { kvGet, kvSet } from './localStore';
-import { getServerState, getHeldServerRow, entityKeyFor } from './userStorageBase';
+import { getServerState, getHeldServerRow, entityKeyFor, localSlotKey } from './userStorageBase';
 import { getAccepted } from './acceptedSnapshot';
 import { enqueueIntent, updateIntent, intentsOf } from './intents';
 import { materializeSignEnqueueStorageIntent } from './intentRecovery';
-import { materializeStorageIntent, mergeJsonPatch, projectJsonPatchValue, type StorageIntentPayload } from './storageIntent';
+import { materializeStorageIntent, mergeJsonPatch, projectJsonPatchValue, projectNotesOpsValue, type StorageIntentPayload } from './storageIntent';
+import type { NoteOp } from '@/lib/notes/notesOps';
 import { pinActiveSession, assertSessionUnchanged } from './sessionGuard';
 import { SessionFencedError, pendingEntries, awaitEntryOutcome, type EntryOutcome } from './outbox';
 import { IngestError, type DeliveryHandle } from './ingest';
@@ -70,7 +71,7 @@ interface LocalStorageEntry {
 // storageIntent.ts). External callers keep importing it from here.
 export { getServerState };
 
-const kvKey = (userHash: string, uuid: string) => `us|${userHash}|${uuid}`;
+const kvKey = localSlotKey;
 
 // Older builds stored the bare row (with a synthetic `version`) instead of
 // the entry wrapper. Normalize on read; the next write rewrites the new shape.
@@ -149,6 +150,8 @@ interface StorageEdit {
 	deletedFlag: boolean;
 	valueB64?: string;
 	jsonPatch?: Record<string, unknown>;
+	/** Notes-list changes: kept as changes, after any still waiting (notesOps.ts). */
+	notesOps?: NoteOp[];
 }
 
 const provisionalRow = (
@@ -183,10 +186,16 @@ async function findUnresolvedStorageIntent(
 }
 
 async function coalesceOrCreateStorageIntent(edit: StorageEdit): Promise<string | null> {
-	const { userHash, uuid, deletedFlag, valueB64, jsonPatch } = edit;
+	const { userHash, uuid, deletedFlag, valueB64, jsonPatch, notesOps } = edit;
 	const existing = await findUnresolvedStorageIntent(userHash, uuid);
+	if (existing && !!notesOps !== !!existing.payload.notesOps) {
+		// The notes slot is written by its changes alone, every other slot never by them.
+		throw new Error(`user_storage ${uuid}: a notes-list change cannot join a write of another kind`);
+	}
 	if (existing) {
-		const next: StorageIntentPayload = jsonPatch
+		const next: StorageIntentPayload = notesOps
+			? { ...existing.payload, deletedFlag, notesOps: [...existing.payload.notesOps!, ...notesOps], revision: (existing.payload.revision ?? 0) + 1 }
+			: jsonPatch
 			? {
 				...existing.payload,
 				deletedFlag,
@@ -206,6 +215,7 @@ async function coalesceOrCreateStorageIntent(edit: StorageEdit): Promise<string 
 		kind: 'storage', relation: 'user_storage', userHash, uuid, deletedFlag,
 		valueB64: valueB64 ?? '',
 		...(jsonPatch ? { jsonPatch } : {}),
+		...(notesOps ? { notesOps } : {}),
 		revision: 0,
 	};
 	return enqueueIntent(payload, userHash, 'user_storage');
@@ -244,10 +254,12 @@ async function upsertStorageEditLive(
 	// With no known value there is nothing to merge onto: a record holding
 	// only the patch would hide the rest of it (the slot map, the vault) for
 	// as long as the write waits — unless the caller knows there is no rest.
-	const projectedValue = edit.jsonPatch
-		? await freshestKnownValue(userHash, uuid).then((base) =>
-			(base || opts.knownEmpty ? projectJsonPatchValue(base, edit.jsonPatch!) : undefined))
-		: edit.valueB64;
+	const projectedValue = edit.notesOps
+		? await knownValueNow(userHash, uuid).then((base) => projectNotesOpsValue(base, edit.notesOps!, opts.knownEmpty))
+		: edit.jsonPatch
+			? await freshestKnownValue(userHash, uuid).then((base) =>
+				(base || opts.knownEmpty ? projectJsonPatchValue(base, edit.jsonPatch!) : undefined))
+			: edit.valueB64;
 	const projected = provisionalRow(userHash, uuid, projectedValue, deletedFlag, local?.row ?? null);
 	// Nothing new to show: the local copy must not outrank the server's — not
 	// on the first such edit, and not on a later one over that empty copy.
@@ -266,6 +278,10 @@ async function upsertStorageEditLive(
 
 	if (result.kind === 'already-claimed') {
 		return { row: projected, sync: Promise.resolve({ status: 'syncing' as const }) };
+	}
+	if (result.kind === 'settled') {
+		// Nothing was written, and this device's copy is dropped: the slot shows its own value.
+		return { row: local?.row ?? projected, sync: Promise.resolve({ status: 'synced' as const }) };
 	}
 	if (result.kind === 'base-unavailable' || result.kind === 'awaiting-unlock') {
 		assertSessionUnchanged(token, 'upsertStorageEditLive:beforeAwaitingRecoveryBaseUnavailable');
@@ -286,6 +302,11 @@ async function upsertStorageEditLive(
 			return { row: finalRow, sync: Promise.resolve({ status: 'synced' as const }) };
 		}
 		const message = outcome.kind === 'rejected' ? outcome.error : 'discarded before delivery';
+		if (outcome.kind === 'discarded' && edit.notesOps) {
+			// A notes-list row is dropped only to be planned again from its changes (replanNotesWrites).
+			await kvSet(key, { row: projected, hash_b64: hashB64, syncStatus: 'awaiting-recovery', syncError: message } satisfies LocalStorageEntry, userHash);
+			return { row: projected, sync: Promise.resolve({ status: 'awaiting-recovery' as const }) };
+		}
 		await kvSet(key, { row: projected, hash_b64: hashB64, syncStatus: 'failed', syncError: message } satisfies LocalStorageEntry, userHash);
 		console.warn(`[userStorage] ${uuid}: sync failed:`, message);
 		return { row: projected, sync: Promise.resolve({ status: 'failed' as const, error: message }) };
@@ -356,6 +377,17 @@ async function queuedSlotWrites(userHash: string, uuid: string): Promise<string[
 	}
 }
 
+/** freshestKnownValue without waiting for the user-storage shape: what this device holds now. */
+async function knownValueNow(userHash: string, uuid: string): Promise<string | null> {
+	const [shown, accepted] = await Promise.all([
+		getKnownStorageRow(userHash, uuid).catch(() => null),
+		getAccepted('user_storage', entityKeyFor(userHash, uuid), userHash).catch(() => null) as Promise<UserStorageRow | null>,
+	]);
+	const best = [shown, accepted].filter((r): r is UserStorageRow => !!r?.value_b64)
+		.reduce<UserStorageRow | null>((a, b) => (!a || tsOf(b) > tsOf(a) ? b : a), null);
+	return best?.value_b64 ?? null;
+}
+
 /** The freshest value of a slot this device knows: its own copy, what it last had accepted, or the server's. */
 async function freshestKnownValue(userHash: string, uuid: string): Promise<string | null> {
 	const [shown, accepted] = await Promise.all([
@@ -424,6 +456,31 @@ export async function saveStorageJsonPatch(
 	if (sync.status === 'failed') throw new Error('The change could not be saved', { cause: sync.error });
 	// 'syncing' here means another context holds this intent for signing: it
 	// is durable and on its way, like a queued write.
+	return sync.status === 'syncing' ? 'queued' : sync.status;
+}
+
+export interface SaveNotesOpsOptions {
+	userHash: string;
+	uuid: string;
+	notesOps: NoteOp[];
+	signSkey: Uint8Array | null;
+	knownEmpty?: boolean;
+}
+
+/**
+ * Changes to the notes list (notesOps.ts), saved as saveStorageJsonPatch saves
+ * an edit: once durable on this device, where it is shown from, with the
+ * outbox or intent recovery taking it to the server. Kept as the changes
+ * themselves and planned against the latest slot each time they are written.
+ * 'synced' also when the slot already held them.
+ */
+export async function saveStorageNotesOps(
+	opts: SaveNotesOpsOptions
+): Promise<'synced' | 'queued' | 'awaiting-recovery' | 'awaiting-approval'> {
+	const { userHash, uuid, notesOps, signSkey, knownEmpty = false } = opts;
+	const write = await upsertStorageEditLive({ userHash, uuid, deletedFlag: false, notesOps }, null, signSkey, { untilQueued: true, knownEmpty });
+	const sync = await write.sync;
+	if (sync.status === 'failed') throw new Error('The change could not be saved', { cause: sync.error });
 	return sync.status === 'syncing' ? 'queued' : sync.status;
 }
 

@@ -25,6 +25,7 @@ import { wireBool } from '@buckitup/pq-client/schema';
 import { verifyReplicatedRow, verifyRowWithKey, type SignPkeyResolver } from './rowVerification';
 import { readShapeOnce } from './shapeRead';
 import { fileKey } from './fileKey';
+import { isNoteIdentity } from './noteDialogs';
 
 type Row = Record<string, unknown>;
 
@@ -196,6 +197,19 @@ const readVerifiedFileNow = async (
 	return { manifest, hashes: new ChunkHashes(manifest, rows, opts.signal) };
 };
 
+/**
+ * A file uploaded by an identity of a note. SDK 1.4.0 defines no attachments
+ * for a note (`checkNoteWrite` refuses `files`), so this client neither
+ * writes nor reads one: a read would go out with the account's read session
+ * and tie the account to the note.
+ */
+export class NoteAttachmentUnsupportedError extends Error {
+	constructor(readonly fileId: string) {
+		super(`file ${fileId} belongs to a note: attachments in notes are not supported yet`);
+		this.name = 'NoteAttachmentUnsupportedError';
+	}
+}
+
 /** Reads in flight, so an image's availability check and its download verify it once. */
 const inFlight = new Map<string, Promise<VerifiedFile | null>>();
 
@@ -209,6 +223,7 @@ export const readVerifiedFile = (
 	uploaderHash: string,
 	opts: { signal?: AbortSignal; resolveSignPkey?: SignPkeyResolver } = {},
 ): Promise<VerifiedFile | null> => {
+	if (isNoteIdentity(uploaderHash)) return Promise.reject(new NoteAttachmentUnsupportedError(fileId));
 	if (opts.signal || opts.resolveSignPkey) return readVerifiedFileNow(fileId, uploaderHash, opts);
 	const key = fileKey({ uploaderHash, fileId });
 	let read = inFlight.get(key);

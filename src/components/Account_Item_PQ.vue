@@ -1,8 +1,12 @@
 <template>
   <div class="_account" ref="root">
     <div class="_avatar">
-      <Avatar :name="acc.user_hash" variant="bauhaus" v-if="acc.user_hash && !avatarSrc" />
-      <img loading="lazy" :src="avatarSrc" v-if="avatarSrc" @error="(event) => (event.target.src = defaultAvatar)" />
+      <!-- A row that is not a person (Notes, a note) shows its icon in the circle. -->
+      <span v-if="icon" class="_avatar_icon"><i :class="`_icon_${icon}`"></i></span>
+      <template v-else>
+        <Avatar :name="acc.user_hash" variant="bauhaus" v-if="acc.user_hash && !avatarSrc" />
+        <img loading="lazy" :src="avatarSrc" v-if="avatarSrc" @error="(event) => (event.target.src = defaultAvatar)" />
+      </template>
     </div>
     <div class="_info">
       <div class="d-flex">
@@ -40,6 +44,17 @@
     overflow: hidden;
     margin-right: 0.6rem;
     flex-shrink: 0; // Prevents shrinking when text overflows
+
+    ._avatar_icon {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      width: 100%;
+      height: 100%;
+      background: var(--color-accent-tint);
+
+      i { width: 1.25rem; height: 1.25rem; background-color: var(--color-accent); }
+    }
 
     img,
     svg {
@@ -96,8 +111,10 @@ const defaultAvatar = '/img/profile.webp';
 const $userPQ = userPQStore();
 const $avatars = useAvatarsStore();
 
-const { account } = defineProps({
+const { account, icon } = defineProps({
   account: { type: Object },
+  /** An icon name (icons.scss) shown instead of a person's picture. */
+  icon: { type: String, default: '' },
 });
 
 const acc = computed(() => account);

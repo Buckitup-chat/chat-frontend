@@ -27,7 +27,8 @@ import type {
 
 import { electricUrl } from './shapeRead';
 import { FetchError } from '@electric-sql/client';
-import { bearerFor, handleShapeAuth401, whenSignedIn } from './readSession';
+import { bearerFor, handleShapeAuth401, whenSignedIn, notesBearerFor, notesReadSucceeded, openNotesSession, waitForNotesReadAccess, type NotesReadOwner } from './readSession';
+import { isNoteDialog, isNoteDialogIdentity } from './noteDialogs';
 import { isShapeBlocked, markShapeUnblocked, waitForUnblock } from './accessGate';
 
 // Electric serializes Postgres bigint (int8) as string; timestamps fit in 2^53.
@@ -57,8 +58,11 @@ const assertUserHash = (value: string): string => {
 
 const shapeDefaults = { parser, runtimeVisibility: alwaysActiveVisibility };
 
-const gatedStream = (link: ShapeLink, table: string, fetchClient: typeof fetch = link.fetchClient) => {
+// `notesOwner`: whose notes identity a read is, when it is a note's (null otherwise).
+const gatedStream = (link: ShapeLink, table: string, fetchClient: typeof fetch = link.fetchClient, notesOwner: () => NotesReadOwner | null = () => null) => {
 	let parkedOn: string | null = null;
+	// A note read parked on a refused session or a missing card, until it reads again.
+	let notesParked: NotesReadOwner | null = null;
 	return {
 		fetchClient: (async (input, init) => {
 			const response = await fetchClient(input, init);
@@ -66,9 +70,32 @@ const gatedStream = (link: ShapeLink, table: string, fetchClient: typeof fetch =
 				markShapeUnblocked(parkedOn);
 				parkedOn = null;
 			}
+			// Read again, with a session or with none needed (the server left
+			// `trust`): the wait is over, and so is the status it raised.
+			if (response.ok && notesParked) {
+				notesReadSucceeded(notesParked);
+				notesParked = null;
+			}
 			return response;
 		}) as typeof fetch,
 		onError: async (error: Error) => {
+			// A note's dialog is read as the notes identity, never with the
+			// account's session. Refused by the trust chain, it waits for the
+			// account's vouch (notesAccess.ts); before the notes identity's
+			// card is on the server, it waits for the card (ingest.ts). Either
+			// way it tries again when woken. With no session to be had at all
+			// (no account, another account's note), it is unavailable and stops.
+			const owns = notesOwner();
+			if (error instanceof FetchError && error.status === 401 && owns) {
+				const json = error.json as { error?: string; shape?: string } | undefined;
+				const opened = json?.error === 'read_session_required' && json.shape ? await openNotesSession(json.shape, table, owns) : 'unavailable';
+				if (opened === 'opened') return {};
+				link.report();
+				if (opened === 'unavailable') return;
+				notesParked = owns;
+				await waitForNotesReadAccess(opened === 'no_card' ? 'card' : 'access');
+				return {};
+			}
 			if (error instanceof FetchError && error.status === 401) {
 				const json = error.json as { error?: string; shape?: string } | undefined;
 				if (json?.error === 'read_session_required' && json.shape) {
@@ -307,6 +334,46 @@ export function getOutboundDialogKeysCollection(userHash: string) {
 	return coll;
 }
 
+// ---------- the dialogs of the account's notes ----------
+
+// The notes identity's own dialog_keys rows: one per note it ever wrote in,
+// named or not (SDK noteDialogDirectory finds the recovered ones among them).
+// Read with no credential of the account, as a note's dialog is
+// (noteDialogs.ts): with the notes identity's read session where one is
+// needed, never the account's, which would tie the two.
+const notesKeys = new Map<string, ReturnType<typeof buildNotesKeys>>();
+
+const buildNotesKeys = (notesHash: string) => {
+	const link = createShapeLink();
+	const ownsKeys: NotesReadOwner = (identity) => identity === notesHash;
+	const coll = createCollection(
+		electricCollectionOptions<DialogKeyRow>({
+			id: `dk-notes-${notesHash.slice(0, 24)}`,
+			shapeOptions: {
+				url: electricUrl('/shapes'),
+				params: { table: 'dialog_keys', where: `sender_hash = '${assertUserHash(notesHash)}'` },
+				...shapeDefaults,
+				headers: { Authorization: () => notesBearerFor('dialog_keys', ownsKeys) },
+				...gatedStream(link, 'dialog_keys', link.fetchClient, () => ownsKeys),
+			},
+			getKey: (r) => `${r.dialog_hash}|${r.sender_hash}`,
+			gcTime: DIALOG_GC_MS,
+		}),
+	);
+	registerShapeLink(coll, link);
+	return coll;
+};
+
+/** The dialog_keys rows of the notes identity `notesHash`, read with no credential of the account (the notes identity's session in `trust`). */
+export function getNotesKeysCollection(notesHash: string) {
+	let coll = notesKeys.get(notesHash);
+	if (!coll) {
+		coll = buildNotesKeys(notesHash);
+		notesKeys.set(notesHash, coll);
+	}
+	return coll;
+}
+
 // ---------- per-dialog collections ----------
 
 export interface DialogCollections {
@@ -317,13 +384,18 @@ export interface DialogCollections {
 	receipts: ReturnType<typeof buildDialogCollections>['receipts'];
 }
 
-const dialogShape = (table: string, dialogHash: string, link: ShapeLink) => ({
-	url: electricUrl('/shapes'),
-	params: { table, where: `dialog_hash = '${assertDialogHash(dialogHash)}'` },
-	...shapeDefaults,
-	headers: { Authorization: () => bearerFor(table) },
-	...gatedStream(link, table),
-});
+// A note's dialog is read with no credential of the account: the notes identity's session in `trust` (noteDialogs.ts).
+const dialogShape = (table: string, dialogHash: string, link: ShapeLink) => {
+	// Read only by the notes identity of this note, as marked (noteDialogs.ts).
+	const ownsNote: NotesReadOwner = (identity) => isNoteDialogIdentity(dialogHash, identity);
+	return {
+		url: electricUrl('/shapes'),
+		params: { table, where: `dialog_hash = '${assertDialogHash(dialogHash)}'` },
+		...shapeDefaults,
+		headers: { Authorization: () => (isNoteDialog(dialogHash) ? notesBearerFor(table, ownsNote) : bearerFor(table)) },
+		...gatedStream(link, table, link.fetchClient, () => (isNoteDialog(dialogHash) ? ownsNote : null)),
+	};
+};
 
 const buildDialogCollections = (dialogHash: string) => {
 	const suffix = dialogHash.slice(0, 24);

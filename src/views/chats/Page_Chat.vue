@@ -1,7 +1,8 @@
 <template>
     <div class="h-100 w-100">
         <ChatWindow ref="chatWindowRef" :title="chatName" :avatarUrl="avatarUrl" :avatarHash="avatarHash" :messages="displayMessages"
-            :showAuthorName="false" :my-hash="$userPQ.currentUserHash" :peer-hash="peerHash" :reactions="displayReactions"
+            :showAuthorName="false" :my-hash="selfHash" :peer-hash="peerHash" :reactions="displayReactions"
+            :capabilities="capabilities" :avatar-icon="isNote ? 'notes' : ''" :draft-key="draftKey"
             :version-counts="versionCountByMsgId"
             :downloads="downloadsByKey" :images="imagesByKey"
             :availability="availabilityByKey" :videos="videosByKey" :audios="audiosByKey" :refused="refusedFiles"
@@ -18,7 +19,16 @@
             @sendMessage="handleSendMessage"
             @toggleReaction="handleToggleReaction" @editMessage="handleEditMessage"
             @acknowledgeMessage="handleAcknowledge">
-            <template #above-input><TransferPanel :current-peer="peerHash" /></template>
+            <template #above-input><TransferPanel v-if="capabilities.attachments" :current-peer="peerHash" /></template>
+            <template #header-actions>
+                <template v-if="isNote">
+                    <!-- The header's own pill buttons (ChatWindow's guardian invitation). -->
+                    <button v-if="capabilities.write" type="button" class="note-action btn btn-light btn-sm rounded-pill me-2" title="Rename"
+                        aria-label="Rename note" :disabled="!!deletion" @click="handleRenameNote"><i class="_icon_edit_pen"></i></button>
+                    <button type="button" class="note-action btn btn-light btn-sm rounded-pill me-2" title="Delete note" aria-label="Delete note"
+                        :disabled="!!deletion && deletion.kind !== 'failed'" @click="handleDeleteNote"><i class="_icon_delete"></i></button>
+                </template>
+            </template>
         </ChatWindow>
         <CheckpointDiffModal v-if="checkpointDiff" :created-at="checkpointDiff.createdAt"
             :changes="checkpointDiff.changes" :future-added="checkpointDiff.futureAdded"
@@ -46,10 +56,6 @@
             :index="viewer.index.value" count-join="of" @update:index="viewer.show" @close="viewer.close" />
     </div>
 </template>
-
-<style lang="scss" scoped>
-@import '@/scss/variables.scss';
-</style>
 
 <script setup>
 import { ref, computed, watch, inject, nextTick, onBeforeUnmount } from 'vue';
@@ -84,6 +90,9 @@ import { useAvatarsStore } from '@/store/avatars.store';
 import { usePeerGallery } from '@/composables/usePeerGallery';
 import { useGuardianInvites } from '@/composables/useGuardianInvites';
 import { useRecoveryShares } from '@/composables/useRecoveryShares';
+import { useNotesStore } from '@/store/notes.store';
+import { CONTACT_DIALOG, noteDialog } from '@/lib/data/dialogCapabilities';
+import { promptNoteName, confirmNoteDeletion } from '@/lib/notes/notePrompts';
 
 const $route = useRoute();
 const $router = useRouter();
@@ -92,11 +101,56 @@ const $userPQ = userPQStore();
 const $dialogs = useDialogsStore();
 const $transfers = useTransfersStore();
 const $avatars = useAvatarsStore();
+// The notes list, for a note's name and its deletion; a contact's chat never loads it.
+let notesStore = null;
+const $notes = () => (notesStore ??= useNotesStore());
 
-const peerHash = computed(() => $route.params.address);
-const dialogHash = computed(() => $dialogs.getDialogHash(peerHash.value));
+// A note of the account (route `note`) or a recovered one (`note_unnamed`)
+// opens in this same screen: its writer is the notes identity, never the
+// account, and what only a contact's dialog takes — receipts, reactions,
+// quotes, files, checkpoints, guardians, the peer's photos — is not offered.
+const noteTarget = computed(() => {
+    if ($route.name === 'note') return { noteId: String($route.params.noteId) };
+    if ($route.name === 'note_unnamed') return { notePeer: String($route.params.peerHash) };
+    return null;
+});
+const isNote = computed(() => !!noteTarget.value);
+const isRecovered = computed(() => $route.name === 'note_unnamed');
+// What this dialog offers (dialogCapabilities.ts): the one place a note differs from a contact's dialog in the window.
+const capabilities = computed(() => (isNote.value ? noteDialog(isRecovered.value) : CONTACT_DIALOG));
+const noteIdentity = computed(() => {
+    if (!noteTarget.value || !$userPQ.currentUserHash) return null;
+    try {
+        return $dialogs.getDialogIdentity(noteTarget.value);
+    } catch (e) {
+        console.warn('[chat] the note is not open in this session:', e);
+        return null;
+    }
+});
+// What the dialog store takes: a contact's peer hash, or the note.
+const dialogTarget = computed(() => noteTarget.value ?? $route.params.address);
+// A contact's peer hash; a note has none.
+const peerHash = computed(() => (isNote.value ? '' : $route.params.address));
+const dialogHash = computed(() => (isNote.value ? noteIdentity.value?.dialogHash ?? null : $dialogs.getDialogHash(peerHash.value)));
+// Who "me" is here: the notes identity in a note, the account otherwise.
+const selfHash = computed(() => (isNote.value ? noteIdentity.value?.selfHash ?? '' : $userPQ.currentUserHash));
+const deletionKey = computed(() => (noteTarget.value ? ('notePeer' in noteTarget.value ? `peer:${noteTarget.value.notePeer}` : noteTarget.value.noteId) : ''));
+const deletion = computed(() => (deletionKey.value ? $notes().deletions[deletionKey.value] ?? null : null));
+// Each note keeps its own unsent text: every note is written by the same notes identity.
+const draftKey = computed(() => (deletionKey.value ? `note:${deletionKey.value}` : ''));
+
+// A note belongs to the account it was opened under: when the account
+// changes, the note's route means nothing to the new one — back to its notes.
+watch(() => $userPQ.currentUserHash, (now, before) => {
+    if (isNote.value && before && now !== before) void $router.replace({ name: 'notes' });
+});
 
 const chatName = computed(() => {
+    if (noteTarget.value) {
+        if ('notePeer' in noteTarget.value) return 'Unnamed note';
+        const id = noteTarget.value.noteId;
+        return $notes().notes.find((n) => n.id === id)?.name ?? 'Note';
+    }
     const address = peerHash.value;
     if (!address) return 'User';
 
@@ -110,6 +164,32 @@ const chatName = computed(() => {
 
 
 const avatarHash = computed(() => peerHash.value || '');
+
+const handleRenameNote = async () => {
+    const target = noteTarget.value;
+    if (!target || !('noteId' in target)) return;
+    const name = await promptNoteName($swal, { title: 'Rename note', confirm: 'Rename', value: chatName.value });
+    if (name === null || name === chatName.value) return;
+    try {
+        await $notes().rename(target.noteId, name);
+    } catch (e) {
+        $swal.fire({ icon: 'error', title: 'Note not renamed', text: String(e?.message || e) });
+    }
+};
+
+// Deleting a note goes on by itself, across reloads, until the note is gone
+// (notes.store deleteNote); the list shows how far it is.
+const handleDeleteNote = async () => {
+    const target = noteTarget.value;
+    if (!target || !(await confirmNoteDeletion($swal, chatName.value))) return;
+    try {
+        if ('notePeer' in target) await $notes().deleteRecovered(target.notePeer);
+        else await $notes().deleteNote(target.noteId);
+        await $router.push({ name: 'notes' });
+    } catch (e) {
+        $swal.fire({ icon: 'error', title: 'Note not deleted', text: String(e?.message || e) });
+    }
+};
 
 // Electric shape → TanStack DB collections for this dialog (lazy, per-dialog)
 const dialogCollections = computed(() => (dialogHash.value ? getDialogCollections(dialogHash.value) : null));
@@ -220,7 +300,7 @@ const scheduleDecrypt = (newRows) => {
                 // which stays a deliberate act. A tombstone is a revision
                 // like any other and gets its own receipt: the sender learns
                 // the deletion reached the peer, not just the server.
-                if (verdict.status === 'verified' && row.sender_hash !== $userPQ.currentUserHash && row.sign_hash) {
+                if (capabilities.value.receipts && verdict.status === 'verified' && row.sender_hash !== $userPQ.currentUserHash && row.sign_hash) {
                     $dialogs.sendDeliveredReceipt(peerHash.value, {
                         messageId: row.message_id, messageSignHash: row.sign_hash,
                     });
@@ -229,7 +309,7 @@ const scheduleDecrypt = (newRows) => {
                 const timestamp = `${date.getHours().toString().padStart(2, '0')}:${date.getMinutes().toString().padStart(2, '0')}`;
                 const base = {
                     id: row.message_id,
-                    isMine: row.sender_hash === $userPQ.currentUserHash,
+                    isMine: row.sender_hash === selfHash.value,
                     timestamp,
                     _syncStatus: 'synced',
                     _fingerprint: presentedRowFingerprint(row),
@@ -304,7 +384,7 @@ const scheduleDecrypt = (newRows) => {
                 // inside the gate rather than at its own admission, and
                 // once it is marked verified the pending filter above
                 // excludes it from every later pass.
-                if (entry._raw.sender_hash !== $userPQ.currentUserHash) {
+                if (capabilities.value.receipts && entry._raw.sender_hash !== $userPQ.currentUserHash) {
                     $dialogs.sendDeliveredReceipt(peerHash.value, {
                         messageId: entry._raw.message_id, messageSignHash: entry._raw.sign_hash,
                     });
@@ -719,6 +799,7 @@ const { avatarUrl, viewer, openGallery } = usePeerGallery({ peerHash, messages: 
 // rest — per-row pause/resume/cancel, ordering, and sending the message when
 // the last live row lands.
 const handleSendFile = (files, caption) => {
+    if (!capabilities.value.attachments) return; // ChatWindow offers none
     $transfers.enqueueBatch(peerHash.value, files, caption).catch((e) => {
         console.error('Failed to enqueue transfers:', e);
     });
@@ -771,7 +852,9 @@ const fetchImage = async (part) => {
 };
 
 // Kick off fetches for images that appeared in the rendered list.
+// A note's file is never fetched: attachments in notes are not supported yet (fileIntegrity.ts).
 watch(() => decryptedMessages.value, (msgs) => {
+    if (!capabilities.value.attachments) return;
     for (const m of msgs || []) {
         for (const p of m.parts || []) {
             if (p.kind === 'image') fetchImage(p);
@@ -856,6 +939,7 @@ const handleKeepFile = async (on) => {
 };
 
 watch(() => decryptedMessages.value, (msgs) => {
+    if (!capabilities.value.attachments) return; // nor looked up
     for (const m of msgs || []) {
         for (const p of m.parts || []) {
             const key = fileKey(p);
@@ -961,7 +1045,7 @@ const handleDownloadFile = async (filePart) => {
 
 const handleDeleteMessage = async (messageId) => {
     try {
-        await $dialogs.deleteMessage(peerHash.value, messageId);
+        await $dialogs.deleteMessage(dialogTarget.value, messageId);
     } catch (e) {
         console.error('Failed to delete message:', e);
     }
@@ -1112,7 +1196,7 @@ const handleCheckpointJump = async (messageId) => {
 };
 
 const handleSendMessage = (text, replyTo = null) => {
-    if (!text.trim() || !peerHash.value || !dialogHash.value) return;
+    if (!text.trim() || !dialogTarget.value || !dialogHash.value || !capabilities.value.write) return;
     const dialogHashVal = dialogHash.value;
     const nowSec = Math.floor(Date.now() / 1000);
     const messageId = "dmsg_" + uuidv7();
@@ -1132,7 +1216,7 @@ const handleSendMessage = (text, replyTo = null) => {
     (async () => {
         let captured;
         try {
-            captured = await $dialogs.captureMessageIntent(peerHash.value, content, messageId, nowSec);
+            captured = await $dialogs.captureMessageIntent(dialogTarget.value, content, messageId, nowSec);
         } catch (e) {
             console.error("Failed to store message:", e);
             $swal.fire({ icon: 'error', title: 'Could not send', text: String(e.message || e) });
@@ -1149,13 +1233,13 @@ const handleSendMessage = (text, replyTo = null) => {
 const pendingEdits = ref(new Map()); // message_id -> { text, status, token, targetSignHash, targetOwnerTimestamp, error? }
 
 const handleEditMessage = async (messageId, newText) => {
-    if (!peerHash.value || !newText.trim()) return;
+    if (!dialogTarget.value || !newText.trim() || !capabilities.value.write) return;
     const text = newText.trim();
     const edited = decryptedMessages.value.find((m) => m.id === messageId);
     const myToken = claimPendingEdit(pendingEdits.value, messageId, text, edited?._raw?.sign_hash ?? null);
     pendingEdits.value = new Map(pendingEdits.value);
     try {
-        const { status, signHash, ownerTimestamp } = await $dialogs.editMessage(peerHash.value, messageId, text);
+        const { status, signHash, ownerTimestamp } = await $dialogs.editMessage(dialogTarget.value, messageId, text);
         if (status === 'awaiting_unlock') {
             // Stored; it goes out after the unlock. Shown as waiting, not as failed.
             if (awaitPendingEditUnlock(pendingEdits.value, messageId, myToken)) pendingEdits.value = new Map(pendingEdits.value);

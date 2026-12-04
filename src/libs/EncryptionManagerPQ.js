@@ -16,6 +16,12 @@ import {
 import { VaultLockedError } from '@/lib/data/keyCustody';
 import { holdSessionIdentities, isDerivedSigner, releaseSessionIdentities } from '@/lib/data/sessionIdentities';
 import { accountNotes } from '@buckitup/pq-client/notes';
+import { noteDialogContext, noteDialogDirectory, recoveredNoteDialogContext } from '@buckitup/pq-client/noteDialog';
+import { NOTES_SLOT } from '@buckitup/pq-client/notesList';
+
+/** Canonical uuid text: every slot address (slotId.ts) is one. */
+const SLOT_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+import { markNoteDialog, markNoteIdentity } from '@/lib/data/noteDialogs';
 import { signedUserCard, wipeIdentity } from '@buckitup/pq-client/derivedIdentity';
 import { generateIdentityKeys, cardKeyFields } from '@buckitup/pq-client/identity';
 import { writeIdentityKeys } from '@buckitup/pq-client/vault';
@@ -26,16 +32,18 @@ import {
 } from '@/lib/data/outbox';
 import { recoverIntents, signAndDispatchIntent } from '@/lib/data/intentRecovery';
 import { requestContactAccess, applyContactAccessIntent } from '@/lib/data/contactVouches';
+// Loaded with the session, not with this module: it pulls in the write and read paths.
+const notesAccess = () => import('@/lib/notes/notesAccess');
 import { classifySlotPrior, contactsPriorOf } from '@buckitup/pq-client/contactAccess';
-import { getStorageRow, getKnownStorageRow, putStorageRow, putStorageJsonPatch, saveStorageJsonPatch, upsertStorageJsonPatch, upsertStorageRow } from '@/lib/data/userStorage';
-import { getLiveServerState, entityKeyFor } from '@/lib/data/userStorageBase';
+import { getStorageRow, getKnownStorageRow, putStorageRow, putStorageJsonPatch, saveStorageJsonPatch, saveStorageNotesOps, upsertStorageJsonPatch, upsertStorageRow } from '@/lib/data/userStorage';
+import { getLiveServerState, getLiveServerStateWithin, entityKeyFor } from '@/lib/data/userStorageBase';
 import { getAccepted } from '@/lib/data/acceptedSnapshot';
 import { verifyReplicatedRow } from '@/lib/data/rowVerification';
 import { getVerifiedSignPkey } from '@/lib/data/cardRegistry';
-import { SessionFencedError } from '@/lib/data/sessionGuard';
+import { SessionFencedError, pinActiveSession, assertSessionUnchanged } from '@/lib/data/sessionGuard';
 import { wireBool } from '@buckitup/pq-client/schema';
 import { obtainGalleryMapping, initialGalleryMapping } from '@/lib/avatars/galleryMapping';
-import { setStorageJsonCodec } from '@/lib/data/storageIntent';
+import { setStorageJsonCodec, NOTES_LIVE_WAIT_MS } from '@/lib/data/storageIntent';
 import { kvGet, kvSet, kvDelete } from '@/lib/data/localStore';
 import { publishVault, assertVaultReadableAnonymously } from '@/lib/recovery/vault';
 import { PASSKEY_RECOVERY_SLOT, recoverySalt, renewPasskeyRecoveryAtLogin } from '@/lib/recovery/passkeyRecovery';
@@ -713,6 +721,13 @@ export class EncryptionManagerPQ extends EventTarget {
     // Before the auth event: a listener may write as a derived identity at once.
     this.#dropNotes();
     holdSessionIdentities(userHash, (signer) => this.#derivedSigner(userHash, signer));
+    // The notes identity is known from the start, never taken for a contact
+    // (noteDialogs.ts). A device with no crypt key has no notes to know.
+    try {
+      this.#openNotes(userHash);
+    } catch {
+      // no notes on this device
+    }
     this.#dispatchAuthChange();
 
     // Writes queued before a reload/crash can replay now that the signing key
@@ -736,7 +751,11 @@ export class EncryptionManagerPQ extends EventTarget {
     if (!(this.#cryptSkey instanceof Uint8Array)) {
       throw new Error('this device holds no crypt key of the account: its notes are not available here');
     }
-    this.#notes ??= accountNotes({ signSkey: this.#signSkey, cryptSkey: this.#cryptSkey });
+    if (!this.#notes) {
+      this.#notes = accountNotes({ signSkey: this.#signSkey, cryptSkey: this.#cryptSkey });
+      // Never a contact of the account (noteDialogs.ts).
+      markNoteIdentity(this.#notes.identity.userHash);
+    }
     return this.#notes;
   }
 
@@ -762,6 +781,70 @@ export class EncryptionManagerPQ extends EventTarget {
   /** The peer of note `noteId`: the other side of the note's dialog. */
   notePeerHash(noteId) {
     return this.#openNotes().peerHash(noteId);
+  }
+
+  // The open account's notes as the SDK's note dialog contexts read them,
+  // pinned to this session (sessionGuard.ts): every use opens them again, so
+  // a context holds no key of its own. After logout or an account switch it
+  // throws SessionFencedError, even once the same account signs in again: it
+  // never reads wiped keys, another account's, or a later session's.
+  // The session wipes its notes (#dropNotes); a context never does.
+  #sessionNotes(step) {
+    const account = this.#currentUserHash;
+    this.#openNotes(account);
+    const session = pinActiveSession(account, step);
+    const open = () => {
+      assertSessionUnchanged(session, step);
+      return this.#openNotes(account);
+    };
+    return Object.freeze({
+      get identity() { return open().identity; },
+      peerHash: (noteId) => open().peerHash(noteId),
+      peer: (noteId) => open().peer(noteId),
+      peerSignSkey: (noteId) => open().peerSignSkey(noteId),
+      wipe: () => {},
+    });
+  }
+
+  /**
+   * The dialog of note `noteId` for the open account (SDK noteDialog): the
+   * same on every device of the account. VaultLockedError while no account is
+   * open; usable only within the session it was made in, SessionFencedError
+   * after it: a later session makes its own.
+   * @returns {import('@buckitup/pq-client/noteDialog').NoteDialogContext}
+   */
+  noteDialog(noteId) {
+    const ctx = noteDialogContext(this.#sessionNotes('noteDialog'), noteId);
+    markNoteDialog(ctx.dialogHash, [ctx.authorHash, ctx.peerHash]);
+    return ctx;
+  }
+
+  /**
+   * The dialog with a note peer known only by its hash, from a `dialog_keys`
+   * row of the notes identity: reading and deletion only, no note id. Bound
+   * to the session as noteDialog is.
+   * @returns {import('@buckitup/pq-client/noteDialog').NoteDialogContext}
+   */
+  recoveredNoteDialog(peerHash) {
+    const ctx = recoveredNoteDialogContext(this.#sessionNotes('recoveredNoteDialog'), peerHash);
+    markNoteDialog(ctx.dialogHash, [ctx.authorHash, ctx.peerHash]);
+    return ctx;
+  }
+
+  /**
+   * The notes of the open account (SDK noteDialogDirectory): the list's
+   * `listed` notes with their dialogs, then the dialogs the notes identity
+   * keeps that have no entry — recovered, unnamed — from `keyRows`, the
+   * notes identity's `dialog_keys` rows as read. Each row is verified there
+   * against the notes identity's key; one that is not is `ignored`. Bound to
+   * the session as noteDialog is. Every dialog it names is marked a note's.
+   * @returns {import('@buckitup/pq-client/noteDialog').NoteDialogDirectory}
+   */
+  noteDirectory(listed, keyRows) {
+    const notes = this.#sessionNotes('noteDirectory');
+    const directory = noteDialogDirectory(notes, listed, keyRows);
+    for (const entry of directory.entries) markNoteDialog(entry.dialogHash, [notes.identity.userHash, entry.peerHash]);
+    return directory;
   }
 
   /** The card of a derived identity of the open account (sessionIdentities.ts): its signer, its user_hash, and the row signed for a timestamp. */
@@ -868,6 +951,10 @@ export class EncryptionManagerPQ extends EventTarget {
     const signSkey = this.#signingKeyOf(userHash);
 
     this.#stopOutboxDrain();
+    // The notes identity's access on a gated server, asked for when it is refused.
+    notesAccess().then(({ startNotesAccess }) => {
+      if (this.#currentUserHash === userHash) startNotesAccess();
+    }).catch((e) => console.warn('[EncryptionManagerPQ] notes access not started:', e));
     startLeaderElection(userHash, () => drainPendingWrites(userHash, signSkey));
 
     this.#recoverIntents(userHash);
@@ -901,6 +988,7 @@ export class EncryptionManagerPQ extends EventTarget {
 
   #stopOutboxDrain() {
     stopDrainLoop();
+    notesAccess().then(({ stopNotesAccess }) => stopNotesAccess()).catch(() => {});
     stopLeaderElection();
     if (this.#outboxOnlineListener && typeof window !== 'undefined') {
       window.removeEventListener('online', this.#outboxOnlineListener);
@@ -1969,6 +2057,134 @@ export class EncryptionManagerPQ extends EventTarget {
     const value = await this.#readJsonAt(slotUuid, `The ${name} slot`, { strict: true });
     const status = ['awaiting-approval', 'awaiting-recovery', 'queued'].find((s) => statuses.includes(s)) ?? 'synced';
     return { value, status, prior };
+  }
+
+  /**
+   * A slot's row as this device can prove it: the server's latest verified
+   * revision, or this device's own newer copy of the slot. `absent` only when
+   * the server's live shape holds none, or a tombstone, and nothing newer of
+   * ours names one; `unavailable` when the shape is not live (waited for a
+   * bounded time) or its row does not verify, and nothing is known here.
+   */
+  // `serverOnly`: the server's latest verified revision alone, never a copy of this device's.
+  async #provenSlotRow(userHash, uuid, assertCurrent, { serverOnly = false } = {}) {
+    const known = serverOnly ? null : await getKnownStorageRow(userHash, uuid);
+    assertCurrent();
+    const live = await getLiveServerStateWithin(userHash, uuid, NOTES_LIVE_WAIT_MS);
+    assertCurrent();
+    if (live.state === 'found') {
+      const verified = (await verifyReplicatedRow('user_storage', live.row, getVerifiedSignPkey)).status === 'verified';
+      assertCurrent();
+      if (verified) {
+        const latest = !known || Number(live.row.owner_timestamp) >= Number(known.owner_timestamp) ? live.row : known;
+        return wireBool(latest.deleted_flag) || !latest.value_b64 ? { state: 'absent' } : { state: 'found', row: latest };
+      }
+      return known ? { state: 'found', row: known } : { state: 'unavailable', reason: 'its revision on the server cannot be verified' };
+    }
+    if (live.state === 'absent') return known ? { state: 'found', row: known } : { state: 'absent' };
+    return known ? { state: 'found', row: known } : { state: 'unavailable', reason: 'the server cannot be read now and this device holds no copy' };
+  }
+
+  /**
+   * Where the account record says the notes slot is: `named` with its uuid,
+   * `none` when the record is proven to name none (or there is no record),
+   * `unavailable` when the record is not proven, `undecryptable` when it does
+   * not decrypt, `invalid` when it is not a record, its slot map is not a map,
+   * or the address it gives the notes slot is not a slot address. Only `none`
+   * is an absence.
+   */
+  async #notesSlotAddress(userHash, assertCurrent, opts = {}) {
+    const root = await this.#provenSlotRow(userHash, this.#rootSlotUuid(), assertCurrent, opts);
+    if (root.state === 'unavailable') return { kind: 'unavailable', reason: `the account record: ${root.reason}` };
+    if (root.state === 'absent') return { kind: 'none' };
+    let record;
+    try {
+      record = await this.#decryptJson(root.row.value_b64);
+    } catch (error) {
+      return { kind: 'undecryptable', error };
+    }
+    assertCurrent();
+    const isMap = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
+    if (!isMap(record)) return { kind: 'invalid', reason: 'the account record is not a record' };
+    const slots = record.slots;
+    if (slots === undefined) return { kind: 'none' };
+    if (!isMap(slots)) return { kind: 'invalid', reason: 'the account record\'s slot map is not a map' };
+    if (!Object.hasOwn(slots, NOTES_SLOT)) return { kind: 'none' };
+    const uuid = slots[NOTES_SLOT];
+    if (typeof uuid !== 'string' || !SLOT_UUID.test(uuid)) return { kind: 'invalid', reason: 'the account record gives the notes slot an address that is not a slot address' };
+    return { kind: 'named', uuid };
+  }
+
+  /**
+   * The `notes` slot as this device can prove it, for the notes list (SDK
+   * notesList): `absent` only when its absence is proven — no account record,
+   * none naming the slot, or a tombstone — and `unavailable` when it is not
+   * (the server cannot be read or verified, and this device holds no copy).
+   * `found` with whatever it decrypts to, `undecryptable` when it does not.
+   * Bound to the account it was asked for. `serverOnly`: as the server holds it,
+   * live and verified, without this device's own copies — evidence for a
+   * deletion, never what this device has not yet sent.
+   */
+  async readNotesSlot({ serverOnly = false } = {}) {
+    if (!this.#cryptSkey) return { kind: 'undecryptable', error: new Error('Crypt key not loaded') };
+    const assertCurrent = this.#sessionFence('notes slot');
+    const userHash = this.#currentUserHash;
+    const address = await this.#notesSlotAddress(userHash, assertCurrent, { serverOnly });
+    if (address.kind === 'unavailable' || address.kind === 'undecryptable' || address.kind === 'invalid') return address;
+    if (address.kind === 'none') return { kind: 'absent' };
+    const slot = await this.#provenSlotRow(userHash, address.uuid, assertCurrent, { serverOnly });
+    if (slot.state === 'unavailable') return { kind: 'unavailable', reason: `the notes slot: ${slot.reason}` };
+    if (slot.state === 'absent') return { kind: 'absent' };
+    try {
+      const value = await this.#decryptJson(slot.row.value_b64);
+      assertCurrent();
+      return { kind: 'found', value };
+    } catch (error) {
+      if (error instanceof SessionFencedError) throw error;
+      return { kind: 'undecryptable', error };
+    }
+  }
+
+  /**
+   * Saves changes to the notes list (lib/notes/notesOps.ts) to the `notes`
+   * slot, as saveSlotJson saves a patch: kept durably as the changes
+   * themselves, and planned against the latest verified slot each time they
+   * are written, never as a patch planned here. A slot the account record
+   * names takes them with or without a connection; the slot itself is made
+   * with the first note, which needs the account record proven. Resolves
+   * with where the write stands.
+   */
+  async saveNotesOps(ops) {
+    const userHash = this.#currentUserHash;
+    const signSkey = this.#signSkey;
+    if (!userHash || !signSkey || !this.#cryptSkey) throw new Error('No user is currently logged in');
+    const assertCurrent = this.#sessionFence('notes slot write');
+    const sameAccount = () => {
+      if (this.#currentUserHash !== userHash) throw new Error('The account changed before this write ran; nothing was written');
+    };
+    const address = await this.#notesSlotAddress(userHash, assertCurrent);
+    if (address.kind === 'undecryptable') throw new Error('The account record cannot be read; nothing was changed', { cause: address.error });
+    if (address.kind === 'invalid') throw new Error(`The account record cannot be used (${address.reason}); nothing was changed`);
+    if (address.kind === 'unavailable') throw new Error(`The notes list cannot be reached on this device now (${address.reason}); nothing was changed`);
+    if (address.kind === 'named') {
+      const status = await saveStorageNotesOps({ userHash, uuid: address.uuid, notesOps: ops, signSkey });
+      sameAccount();
+      return status;
+    }
+    const statuses = [];
+    await this.#ensureSlot(NOTES_SLOT, async (uuid) => {
+      sameAccount();
+      const knownEmpty = (await getKnownStorageRow(userHash, uuid)) === null;
+      sameAccount();
+      statuses.push(await saveStorageNotesOps({ userHash, uuid, notesOps: ops, signSkey, knownEmpty }));
+    }, {
+      writeMap: async (mapPatch) => {
+        sameAccount();
+        statuses.push(await saveStorageJsonPatch({ userHash, uuid: this.#rootSlotUuid(), jsonPatch: mapPatch, signSkey }));
+      },
+    });
+    if (this.#currentUserHash !== userHash) throw new Error('The account changed while this write was out');
+    return ['awaiting-approval', 'awaiting-recovery', 'queued'].find((s) => statuses.includes(s)) ?? 'synced';
   }
 
   async patchSlotJson(name, patch) {

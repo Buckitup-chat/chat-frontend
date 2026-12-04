@@ -16,14 +16,18 @@ your other devices.").
 | Step | State |
 |---|---|
 | PR 1: session identities and per-signer outbox | Merged, #89 |
-| Review follow-ups of PR 1 | Issue #107. Items 2, 4, 5 merged in #130: fresh owner/server-card checks before replay, quarantined-card queue checks, and distinct device-read failure outcomes. Items 1 and 3 remain open, below |
-| PR 2: notes dialogs in `dialogs.store` | To do |
-| PR 3: the note list | To do |
-| PR 4: UI | To do |
-| PR 5: guarded mode | To do |
+| Review follow-ups of PR 1 | Items 2, 4, 5 merged in #130; item 1 merged in #151; item 3 left as decided below |
+| PR 2: notes dialogs in `dialogs.store` | Implemented: text messages, edits, retractions and identity restrictions |
+| PR 3: the note list | Implemented: synchronization, create, rename, delete and recovered notes |
+| PR 4: UI | Implemented; manual visual and performance acceptance pending |
+| PR 5: guarded mode | Implemented: guarded/trust access; live-server acceptance pending |
 
-`ensureDerivedCard` has no production call sites yet. Notes dialogs, the
-note list and the UI remain to be wired in PRs 2–4.
+The frontend now uses SDK 1.4.0. Notes attachments and voice notes remain
+blocked on SDK support. Reactions are also disabled in notes because the
+server rejects reactions to the author's own messages. Final acceptance must
+cover actual delivery and loading latency, multi-device synchronization,
+backup restoration and the server access modes. Concurrent slot writes
+are subject to the backend's lack of atomic stale-base rejection.
 
 ## #107 items 1 and 3
 
@@ -42,7 +46,7 @@ note list and the UI remain to be wired in PRs 2–4.
    this link, as with the connection-level link the notes spec accepts; the
    outbox format does not change for it.
 
-Item 1 must be closed before PR 4 ships.
+Item 1 was merged in #151; the notes UI notice is implemented.
 
 ## PR 2: notes dialogs in `dialogs.store`
 

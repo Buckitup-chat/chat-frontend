@@ -5,10 +5,13 @@ import { getDialogCollections, withDialogCollections } from '@/lib/data/collecti
 import { IngestError, DurabilityError } from '@/lib/data/ingest';
 import { enqueueIntent, updateIntent, getIntent, intentsOf, resolveIntent, onIntentChange, markIntentAwaitingUnlock } from '@/lib/data/intents';
 import { saveProjection, updateProjection, removeProjection, projectionsOf } from '@/lib/data/messageProjections';
-import { signAndDispatchIntent, isUnsignedDialogIntent, IntentChangedError, withIntentSigningLock, withIntentEntityLock, handOverEarlierOfEntity } from '@/lib/data/intentRecovery';
+import {
+    signAndDispatchIntent, isUnsignedDialogIntent, IntentChangedError, withIntentSigningLock, withIntentEntityLock, handOverEarlierOfEntity,
+    materializeOrSettle, isRefusedNoteIntent, refusalSettled,
+} from '@/lib/data/intentRecovery';
 import { signAndDispatchDurably } from '@/lib/data/storageIntent';
 import {
-    materializeMessageIntent, ensureOwnDialogKeyPublished, ownSenderMsgKey, trustedRowBase,
+    materializeMessageIntent, ensureOwnDialogKeyPublished, ownSenderMsgKey, trustedRowBase, noteMessageBase,
     pinActiveSession, assertSessionUnchanged, SessionFencedError,
 } from '@/lib/data/messageIntent';
 import { VaultLockedError } from '@/lib/data/keyCustody';
@@ -25,7 +28,7 @@ import { serialized } from '@/lib/data/serialized';
 import { loadPointer, savePointer, viewMoved, pointerDialogs, rememberPointerDialog } from '@/lib/data/checkpointAlerts';
 import { createDialogGate } from '@/lib/data/dialogGate';
 import { verifyReplicatedRow } from '@/lib/data/rowVerification';
-import { projectionReplacement } from '@/lib/data/operationLifecycle';
+import { projectionReplacement, readAcceptedEvidence } from '@/lib/data/operationLifecycle';
 import { decodeContent, contentToText, previewText, isWireMessageId, ContentDecodeError, fileRefsOf, withEditedText } from '@buckitup/pq-client/content';
 import {
     CHECKPOINT_VERSION, REDUCER_VERSION, TREE_VERSION,
@@ -50,6 +53,9 @@ import {
     decryptContent,
 } from '@buckitup/pq-client/dialogs';
 import { EncryptionManagerPQ } from '@/libs/EncryptionManagerPQ';
+import { contactDialogIdentity, noteDialogIdentity } from '@/lib/data/dialogIdentity';
+import { isNoteIdentity } from '@/lib/data/noteDialogs';
+import { noteTakesParts } from '@/lib/data/dialogCapabilities';
 import { decodeHexOrBase64 } from '@/libs/enigma';
 
 const safeBase64Decode = (str, fieldName) => {
@@ -85,12 +91,39 @@ export const useDialogsStore = defineStore('dialogs', () => {
     // (message_id, sign_hash). An edit produces a new sign_hash → new entry.
     const decryptedRefsCache = new Map();
 
+    // --- session fencing of reads ---
+    // A key, and content decrypted with one, belongs to the session it was
+    // read in (the outbox session token, sessionGuard.ts). An async read pins
+    // the token when it starts and gives nothing out, nor caches anything, if
+    // the session changed meanwhile. The caches of keys and decrypted content
+    // belong to one session and are emptied the moment another reads them,
+    // without waiting for the account watcher below. Signed out, the token is
+    // null: reads then share that one null session.
+    const sameReadSession = (a, b) => (a === null && b === null) || sameSessionToken(a, b);
+    const readSessionEnded = (pinned) => !sameReadSession(pinned, currentSessionToken());
+    let cachesSession = null;
+    /** The key cache of `session`, emptied with every session-scoped cache when it is not the one they hold. */
+    const sessionCaches = (session) => {
+        if (!sameReadSession(cachesSession, session)) {
+            senderMsgKeys.value = {};
+            for (const key of Object.keys(peerKeyRowSigns)) delete peerKeyRowSigns[key];
+            decryptedRefsCache.clear();
+            firstRevisions.clear();
+            noteIdentities.clear();
+            for (const key of Object.keys(pendingKeys)) delete pendingKeys[key];
+            cachesSession = session;
+        }
+        return senderMsgKeys.value;
+    };
+
     // Returns null for "unknown" (key not here yet / undecryptable blob) —
     // never cached, so the refs are retried once the key arrives. Caching a
     // failure as {} used to be permanent: the cache key is the immutable
     // revision, while messages DO recover on key arrival, so the two states
     // diverged forever and every later send shipped inflated tails.
     const decryptRefsOf = async (row, colls = null) => {
+        const session = currentSessionToken();
+        sessionCaches(session);
         const cacheKey = `${row.message_id}|${row.sign_hash}`;
         if (decryptedRefsCache.has(cacheKey)) return decryptedRefsCache.get(cacheKey);
 
@@ -105,6 +138,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
 
         try {
             const json = await decryptContent(key, row.refs_map_b64);
+            if (readSessionEnded(session)) return null;
             const refs = json ? JSON.parse(json) : {};
             decryptedRefsCache.set(cacheKey, refs);
             return refs;
@@ -126,10 +160,14 @@ export const useDialogsStore = defineStore('dialogs', () => {
     // The gate distinguishes "no key yet" (normal right after joining) from
     // "key present but the blob will not decrypt" (only reachable through a
     // sender bug, since the signature covers the ciphertext).
+    // A read whose session ended meanwhile is no verdict on the blob: it is
+    // `no_key`, asked again, never the `error` that refuses the row for good.
     const decryptRefsVerdict = async (row, colls = null) => {
+        const session = currentSessionToken();
         const key = await getSenderMsgKey(row.dialog_hash, row.sender_hash, colls);
         if (!key) return 'no_key';
         const refs = await decryptRefsOf(row, colls);
+        if (readSessionEnded(session)) return 'no_key';
         return refs === null ? 'error' : refs;
     };
 
@@ -224,9 +262,10 @@ export const useDialogsStore = defineStore('dialogs', () => {
     };
 
 
-    const verifiedRefsOf = async (row, ownerHash) => {
+    // `selfHash`: the author of this side's rows, whose recorded tails are its own.
+    const verifiedRefsOf = async (row, selfHash) => {
         if (!row.refs_map_b64) return {};
-        if (row.sender_hash === ownerHash) {
+        if (row.sender_hash === selfHash) {
             const own = await getOwnObservedTails(row.message_id);
             if (own) return own;
         }
@@ -234,19 +273,42 @@ export const useDialogsStore = defineStore('dialogs', () => {
         return decryptedRefsCache.has(cacheKey) ? decryptedRefsCache.get(cacheKey) : null;
     };
 
-    const captureObservedTails = async (dialogHash, ownerHash) => {
+    // `selfHash` is the author of this side's rows: the account, or the notes identity in a note.
+    const captureObservedTails = async (dialogHash, ownerHash, selfHash = ownerHash) => {
         const colls = getDialogCollections(dialogHash);
         const resident = colls.messages.toArray.filter((r) => r.sign_hash);
-        const loaded = resident.filter((r) => isMessageAdmitted(dialogHash, r.message_id, r.sign_hash));
+        // A note cites the very rows the gate admitted (isRowAdmitted), not any
+        // presentation sharing an admitted revision's reference.
+        const inNote = selfHash !== ownerHash;
+        const admittedHere = (r) => (inNote ? isRowAdmitted(dialogHash, r) : isMessageAdmitted(dialogHash, r.message_id, r.sign_hash));
+        const loaded = resident.filter(admittedHere);
 
         const knownIds = new Set(loaded.map((r) => r.message_id));
         const accepted = await getAllAcceptedForRelation('dialog_messages');
         const extra = accepted.filter((r) =>
-            r.dialog_hash === dialogHash && r.sender_hash === ownerHash &&
+            r.dialog_hash === dialogHash && r.sender_hash === selfHash &&
             r.sign_hash && !knownIds.has(r.message_id) &&
             !isRevisionTerminal(dialogHash, r.message_id, r.sign_hash)
         );
         for (const r of extra) knownIds.add(r.message_id);
+
+        // A note's rows written on another device of the account, already here
+        // but not yet through the receive gate (its chat not open): cited once
+        // the gate admits them, as every cited revision must be — a signature
+        // alone does not settle a row whose parents are missing. Only what is
+        // here now: a send never waits for the shape, as a contact's does not.
+        const extraOwn = [];
+        if (inNote) {
+            for (const r of colls.messages.toArray) {
+                if (r.sender_hash !== selfHash || !r.sign_hash || knownIds.has(r.message_id)) continue;
+                if (isRevisionTerminal(dialogHash, r.message_id, r.sign_hash)) continue;
+                if ((await admitMessageRow(r, colls)).status !== 'verified') continue;
+                if (!admittedHere(r)) continue;
+                knownIds.add(r.message_id);
+                extraOwn.push(r);
+            }
+        }
+
 
         const pending = await pendingEntries(ownerHash);
         const extraPending = [];
@@ -254,7 +316,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
             if (entry.relation !== 'dialog_messages') continue;
             for (const mutation of entry.mutations) {
                 const row = mutation?.modified ?? mutation?.changes ?? null;
-                if (!row || row.dialog_hash !== dialogHash || row.sender_hash !== ownerHash) continue;
+                if (!row || row.dialog_hash !== dialogHash || row.sender_hash !== selfHash) continue;
                 if (!row.sign_hash || knownIds.has(row.message_id)) continue;
                 if (isRevisionTerminal(dialogHash, row.message_id, row.sign_hash)) continue;
                 knownIds.add(row.message_id);
@@ -263,10 +325,10 @@ export const useDialogsStore = defineStore('dialogs', () => {
         }
 
         const withRefs = await Promise.all(
-            [...loaded, ...extra, ...extraPending].map(async (r) => ({
+            [...loaded, ...extra, ...extraOwn, ...extraPending].map(async (r) => ({
                 message_id: r.message_id,
                 sign_hash: r.sign_hash,
-                refs: await verifiedRefsOf(r, ownerHash),
+                refs: await verifiedRefsOf(r, selfHash),
             }))
         );
         return computeTails(withRefs);
@@ -343,7 +405,27 @@ export const useDialogsStore = defineStore('dialogs', () => {
 
     const messageIdOfRow = (m) => (m?.modified ?? m?.changes)?.message_id;
 
-    const lifecycleOfProjections = async (owner, ids) => {
+    // A note's message keeps no accepted snapshot: its author is the notes
+    // identity, not the account. Its row on the shape is the evidence it was
+    // delivered: that message, in the projection's dialog, by the notes
+    // identity of the account signed in now, verified under its key. A note
+    // identity merely known on this device (another account's) never is.
+    const deliveredNoteRevision = async (row, { messageId, dialogHash }) => {
+        let notesHash = null;
+        try {
+            notesHash = EncryptionManagerPQ.getInstance().notesUserHash;
+        } catch {
+            return null;
+        }
+        if (!row || !notesHash || row.sender_hash !== notesHash || row.message_id !== messageId || row.dialog_hash !== dialogHash) return null;
+        const verdict = await verifyReplicatedRow('dialog_messages', row, getVerifiedSignPkey).catch(() => null);
+        return verdict?.status === 'verified' ? row : null;
+    };
+
+    // `projections`: { id, dialogHash } of each, the dialog it was written in.
+    const lifecycleOfProjections = async (owner, projections) => {
+        const ids = projections.map((p) => p.id);
+        const dialogOf = new Map(projections.map((p) => [p.id, p.dialogHash]));
         const want = new Set(ids);
         const out = new Map();
         const [pending, quarantined, intents] = await Promise.all([
@@ -377,7 +459,14 @@ export const useDialogsStore = defineStore('dialogs', () => {
         for (const id of want) {
             if (out.has(id)) continue;
             const accepted = await getAccepted('dialog_messages', id, owner);
-            if (accepted?.sign_hash) out.set(id, { status: 'synced', signHash: accepted.sign_hash });
+            if (accepted?.sign_hash) {
+                out.set(id, { status: 'synced', signHash: accepted.sign_hash });
+                continue;
+            }
+            const noteRow = owner === $userPQ.currentUserHash && dialogOf.get(id)
+                ? await deliveredNoteRevision(await readDialogRow('dialog_messages', id).catch(() => null), { messageId: id, dialogHash: dialogOf.get(id) })
+                : null;
+            if (noteRow) out.set(id, { status: 'synced', signHash: noteRow.sign_hash ?? null });
         }
         return out;
     };
@@ -385,7 +474,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
     const refreshProjectionStatuses = async (owner) => {
         const hydrated = [...optimisticItems.value.values()].filter((i) => i.type === 'message' && i.hydrated);
         if (!hydrated.length) return;
-        const lifecycle = await lifecycleOfProjections(owner, hydrated.map((i) => i.id));
+        const lifecycle = await lifecycleOfProjections(owner, hydrated.map((i) => ({ id: i.id, dialogHash: i.dialogHash })));
         if ($userPQ.currentUserHash !== owner) return;
         for (const item of hydrated) {
             const state = lifecycle.get(item.id);
@@ -422,7 +511,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
                 const { projections } = await projectionsOf(owner);
                 if ($userPQ.currentUserHash !== owner) return;
                 const pending = projections.filter((p) => !optimisticItems.value.has(p.messageId));
-                const lifecycle = pending.length ? await lifecycleOfProjections(owner, pending.map((p) => p.messageId)) : new Map();
+                const lifecycle = pending.length ? await lifecycleOfProjections(owner, pending.map((p) => ({ id: p.messageId, dialogHash: p.dialogHash }))) : new Map();
                 if ($userPQ.currentUserHash !== owner) return;
                 for (const p of pending) {
                     const state = lifecycle.get(p.messageId);
@@ -465,8 +554,8 @@ export const useDialogsStore = defineStore('dialogs', () => {
             if (p.dialogHash !== dialogHash) continue;
             const row = canonicalRows.get(id);
             if (!row) continue;
-            const decision = await projectionReplacement('dialog_messages', id, owner, row, getVerifiedSignPkey)
-                .catch((e) => {
+            const decision = owner === $userPQ.currentUserHash && await deliveredNoteRevision(row, { messageId: id, dialogHash }) ? { replace: true }
+                : await projectionReplacement('dialog_messages', id, owner, row, getVerifiedSignPkey).catch((e) => {
                     console.warn('[dialogs] projection kept — its lifecycle could not be read:', id, e?.message ?? e);
                     return { replace: false };
                 });
@@ -564,9 +653,57 @@ export const useDialogsStore = defineStore('dialogs', () => {
         cleanup?.catch((e) => console.warn('[dialogs] could not discard quarantined entry for', id, e));
     };
 
-    const getDialogHash = (peerHash) => {
+    // The note dialogs of this session, by dialog hash (dialogIdentity.ts). A
+    // dialog not here is a contact dialog of the signed-in account, as every
+    // dialog was before notes. One of the session-scoped caches (sessionCaches),
+    // so a note's identity never outlives the session its context was made in.
+    const noteIdentities = new Map();
+
+    /**
+     * Who "me" is in a dialog: `peerHash` names a contact dialog, `{ noteId }`
+     * a note of the signed-in account. Null while signed out. A note's identity
+     * is remembered for the session: rows of its dialog decrypt and count as
+     * own under the notes identity from then on.
+     */
+    const getDialogIdentity = (target) => {
+        const owner = $userPQ.currentUserHash;
+        if (!owner) return null;
+        if (typeof target === 'string') return contactDialogIdentity(owner, target);
+        const em = EncryptionManagerPQ.getInstance();
+        // `{ notePeer }`: a recovered note, known by its peer alone (noteDialogDirectory).
+        const ctx = target.notePeer !== undefined ? em.recoveredNoteDialog(target.notePeer) : em.noteDialog(target.noteId);
+        const identity = noteDialogIdentity(owner, ctx);
+        sessionCaches(currentSessionToken());
+        noteIdentities.set(identity.dialogHash, identity);
+        return identity;
+    };
+
+    /** What an intent records of the note it is for: its id, or a recovered note's peer. */
+    const noteRefOf = (note) => (!note ? {} : note.noteId !== null ? { noteId: note.noteId } : { notePeer: note.peerHash });
+
+    /** The author of this side's rows in `dialogHash`: the notes identity in a note known to this session, the account otherwise. */
+    const selfHashOf = (dialogHash) => {
+        sessionCaches(currentSessionToken());
+        return noteIdentities.get(dialogHash)?.selfHash ?? $userPQ.currentUserHash;
+    };
+
+    // A contact of the account: neither a note (`{ noteId }`) nor an identity
+    // of the account's notes (noteDialogs.ts). What only a contact's dialog
+    // takes — reactions, receipts, checkpoints, the account's dialog key,
+    // gallery grants and reads — is refused or skipped for anything else,
+    // whoever asks; a note's message and its revisions take `{ noteId }`.
+    const isContact = (target) => typeof target === 'string' && !isNoteIdentity(target);
+    const contactPeer = (target, what) => {
+        if (isContact(target)) return target;
+        throw Object.assign(new Error(typeof target === 'string'
+            ? `This is an identity of the account's notes, not a contact: it takes no ${what}`
+            : `A note takes no ${what}`), { permanent: true });
+    };
+
+    const getDialogHash = (target) => {
         if (!$userPQ.currentUserHash) return null;
-        return computeDialogHash($userPQ.currentUserHash, peerHash);
+        if (typeof target !== 'string') return getDialogIdentity(target).dialogHash;
+        return computeDialogHash($userPQ.currentUserHash, target);
     };
 
     // In-flight guard for dialog-key creation. Keyed by the PK of the row
@@ -580,7 +717,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
     const pendingDialogInit = new Map();
 
     const initDialogKeys = async (peerHash) => {
-        const dialogHash = getDialogHash(peerHash);
+        const dialogHash = getDialogHash(contactPeer(peerHash, 'dialog key of the account'));
         if (!dialogHash) throw new Error("Not logged in");
 
         // Capture once: reading the store repeatedly could straddle an account
@@ -609,11 +746,13 @@ export const useDialogsStore = defineStore('dialogs', () => {
     const initDialogKeysUnguarded = async (peerHash, dialogHash, myHash) => {
         const cacheKey = `${dialogHash}_${myHash}`;
 
-        if (senderMsgKeys.value[cacheKey]) return dialogHash;
+        if (sessionCaches(currentSessionToken())[cacheKey]) return dialogHash;
 
         const token = pinActiveSession(myHash, 'initDialogKeys:start');
         await ensureOwnDialogKeyPublished(peerHash, dialogHash, myHash, token);
-        senderMsgKeys.value[cacheKey] = await ownSenderMsgKey(peerHash);
+        const key = await ownSenderMsgKey(peerHash);
+        assertSessionUnchanged(token, 'initDialogKeys:beforeCache');
+        sessionCaches(token)[cacheKey] = key;
         return dialogHash;
     };
 
@@ -634,18 +773,44 @@ export const useDialogsStore = defineStore('dialogs', () => {
         }
     };
 
+    // A key read in one session is kept and given out only while that session
+    // is current: a read still running when it ends returns null and caches
+    // nothing, and a later session never joins it (pendingKeys by session).
     const getSenderMsgKey = async (dialogHash, authorHash, colls = null) => {
+        const session = currentSessionToken();
+        const cache = sessionCaches(session);
         const cacheKey = `${dialogHash}_${authorHash}`;
-        if (senderMsgKeys.value[cacheKey] && peerKeyRowChanged(dialogHash, authorHash, colls, cacheKey)) {
-            delete senderMsgKeys.value[cacheKey];
+        if (cache[cacheKey] && peerKeyRowChanged(dialogHash, authorHash, colls, cacheKey)) {
+            delete cache[cacheKey];
             delete peerKeyRowSigns[cacheKey];
         }
-        if (senderMsgKeys.value[cacheKey]) return senderMsgKeys.value[cacheKey];
-        if (pendingKeys[cacheKey]) return pendingKeys[cacheKey];
+        if (cache[cacheKey]) return cache[cacheKey];
+        const pending = pendingKeys[cacheKey];
+        if (pending && sameReadSession(pending.session, session)) return pending.promise;
+
+        // Read once, at the start: the account and the note this read is for.
+        const me = $userPQ.currentUserHash;
+        const note = noteIdentities.get(dialogHash);
+        const keep = (key, keyRowSign = null) => {
+            if (readSessionEnded(session)) return null;
+            sessionCaches(session)[cacheKey] = key;
+            if (keyRowSign) peerKeyRowSigns[cacheKey] = keyRowSign;
+            return key;
+        };
 
         const promise = (async () => {
             const dialogColls = colls ?? getDialogCollections(dialogHash);
             const rowKey = `${dialogHash}|${authorHash}`;
+            // A note's key is derived here; its row only says the key stands.
+            // While the note's shape is not live, the row this device saw
+            // accepted says so without waiting for it (messageIntent.ts does
+            // the same before a send).
+            if (note && authorHash === note.selfHash && !(await liveNow(dialogColls.keys))) {
+                const accepted = await readAcceptedEvidence('dialog_keys', rowKey, me, note.selfHash).catch(() => null);
+                if (accepted?.kind === 'present' && !accepted.row.deleted_flag && accepted.row.peer_hash === note.peerHash) {
+                    return keep(await note.ownSenderMsgKey());
+                }
+            }
             let liveRow;
             let preloadFailed = false;
             try {
@@ -665,20 +830,25 @@ export const useDialogsStore = defineStore('dialogs', () => {
             if ((await verifyReplicatedRow('dialog_keys', keyRow, getVerifiedSignPkey)).status !== 'verified') return null;
             if (keyRow.deleted_flag) return null;
 
+            // A note's rows are all the notes identity's, under the key its
+            // session's context derives; the note peer writes nothing.
+            if (note) {
+                if (authorHash !== note.selfHash || keyRow.peer_hash !== note.peerHash) return null;
+                return keep(await note.ownSenderMsgKey());
+            }
+
             // Is it our own key?
-            if (authorHash === $userPQ.currentUserHash) {
+            if (authorHash === me) {
                 const em = EncryptionManagerPQ.getInstance();
                 const keys = await em.exportVaultKeys();
                 const signSkey = safeBase64Decode(keys.sign_skey, 'sign_skey');
                 const kemSkey = safeBase64Decode(keys.crypt_skey, 'crypt_skey');
 
-                const senderMsgKey = deriveSenderMsgKey(signSkey, kemSkey, keyRow.peer_hash);
-                senderMsgKeys.value[cacheKey] = senderMsgKey;
-                return senderMsgKey;
+                return keep(deriveSenderMsgKey(signSkey, kemSkey, keyRow.peer_hash));
             }
 
             // It's a peer's key, we need to decap and unwrap — only one wrapped for us
-            if (keyRow.peer_hash !== $userPQ.currentUserHash) return null;
+            if (keyRow.peer_hash !== me) return null;
             const em = EncryptionManagerPQ.getInstance();
             const keys = await em.exportVaultKeys();
             const cryptSkey = safeBase64Decode(keys.crypt_skey, 'crypt_skey');
@@ -689,33 +859,43 @@ export const useDialogsStore = defineStore('dialogs', () => {
                 keyRow.peer_wrapped_msg_key_b64
             );
 
-            senderMsgKeys.value[cacheKey] = unwrapped;
-            peerKeyRowSigns[cacheKey] = keyRow.sign_b64;
-            return unwrapped;
+            return keep(unwrapped, keyRow.sign_b64);
         })();
 
-        pendingKeys[cacheKey] = promise;
-        promise.finally(() => { delete pendingKeys[cacheKey]; });
-        return promise;
+        const entry = { session, promise };
+        pendingKeys[cacheKey] = entry;
+        promise.finally(() => { if (pendingKeys[cacheKey] === entry) delete pendingKeys[cacheKey]; }).catch(() => {});
+        const key = await promise;
+        return readSessionEnded(session) ? null : key;
     };
 
-     const captureMessageIntent = async (peerHash, content, messageId = null, ownerTimestamp = null, kind = 'message') => {
+    // `target` is a contact's peerHash, or `{ noteId }` for a note of the
+    // account: its message is the notes identity's, text and quotes of its own
+    // messages (dialogCapabilities.ts: no attachments in a note yet).
+     const captureMessageIntent = async (target, content, messageId = null, ownerTimestamp = null, kind = 'message') => {
+        const parts = typeof content === 'string' ? [{ kind: 'text', text: content }] : content;
+        const ownerHash = $userPQ.currentUserHash;
+        const note = typeof target === 'string' || !ownerHash ? null : getDialogIdentity(target);
+        if (!note) contactPeer(target, 'message from the account');
+        if (note && note.noteId === null) throw Object.assign(new Error('A recovered note takes no new message: it can only be read or deleted'), { permanent: true });
+        if (note && kind !== 'message') throw new Error(`A note takes messages only, not ${kind}`);
+        if (note && !noteTakesParts(parts)) throw new Error('A note takes text and replies only for now');
+        const peerHash = note ? note.peerHash : target;
+        const dialogHash = note ? note.dialogHash : getDialogHash(target);
+        if (!dialogHash) throw new Error('Not logged in');
+
         const projectionCreatedAt = kind === 'message'
             ? (lastProjectionCreatedAt = Math.max(Date.now(), lastProjectionCreatedAt + 1))
             : null;
-        const parts = typeof content === 'string' ? [{ kind: 'text', text: content }] : content;
         if (!messageId) {
             const { v7 } = await import('uuid');
             messageId = "dmsg_" + v7();
         }
 
-        const ownerHash = $userPQ.currentUserHash;
-        const dialogHash = getDialogHash(peerHash);
-        if (!dialogHash) throw new Error('Not logged in');
         const token = pinActiveSession(ownerHash, 'captureMessageIntent:start');
         const nowSec = ownerTimestamp || nextOwnerTimestamp();
 
-        const observedTails = await captureObservedTails(dialogHash, ownerHash);
+        const observedTails = await captureObservedTails(dialogHash, ownerHash, note?.selfHash);
         assertSessionUnchanged(token, 'captureMessageIntent:beforeCommit');
 
         await recordOwnObservedTails(messageId, observedTails, ownerHash);
@@ -735,7 +915,10 @@ export const useDialogsStore = defineStore('dialogs', () => {
             sessionProjections.set(messageId, { dialogHash, signHash: null });
         }
 
-        const payload = { kind, relation: 'dialog_messages', peerHash, dialogHash, messageId, ownerHash, ownerTimestamp: nowSec, parts, observedTails };
+        const payload = {
+            kind, relation: 'dialog_messages', peerHash, dialogHash, messageId, ownerHash, ownerTimestamp: nowSec, parts, observedTails,
+            ...noteRefOf(note),
+        };
         const intentId = await enqueueIntent(payload, ownerHash, 'dialog_messages');
         if (intentId === null) {
             await discardOwnObservedTails(messageId, ownerHash);
@@ -747,7 +930,8 @@ export const useDialogsStore = defineStore('dialogs', () => {
         }
         trackOwnSentMessage(dialogHash, messageId);
         try {
-            ownSendHook?.(peerHash, parts, ownerHash);
+            // The hook serves contact dialogs (gallery grants); a note has no contact.
+            if (!note) ownSendHook?.(peerHash, parts, ownerHash);
         } catch (e) {
             console.warn('[dialogs] own-send hook failed:', e);
         }
@@ -761,6 +945,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
     const onOwnSend = (hook) => { ownSendHook = hook; };
 
     const followPeerMessages = (peerHash, onChange) => {
+        if (!isContact(peerHash)) return () => { };
         const dialogHash = getDialogHash(peerHash);
         if (!dialogHash || peerHash === $userPQ.currentUserHash) return () => { };
         const sub = getDialogCollections(dialogHash).messages.subscribeChanges((changes) => { if (changes.length) onChange(); });
@@ -787,7 +972,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
             assertSessionUnchanged(token, 'dispatchMessageIntent:start');
             onStatus?.('syncing');
             const { dispatchPromise } = await withIntentEntityLock(payload, async () => {
-                const readyRow = await materializeMessageIntent(payload, token);
+                const readyRow = await materializeOrSettle(intentId, payload, token, materializeMessageIntent);
                 assertSessionUnchanged(token, 'dispatchMessageIntent:beforeSigning');
                 const signSkey = await getSignSkeyBytes().catch((e) => {
                     throw new VaultLockedError(String(e?.message ?? e));
@@ -835,7 +1020,10 @@ export const useDialogsStore = defineStore('dialogs', () => {
                 return;
             }
             const permanent = e?.permanent === true || e instanceof DurabilityError;
-            if (!durableOutboxId && !permanent && await intentAwaitsRecovery(intentId, payload.ownerHash)) {
+            // A note's message refused for good is an error once it is settled;
+            // until then it stays stored, and the next recovery settles it.
+            const refusedUnsettled = isRefusedNoteIntent(payload, e) && !refusalSettled(e);
+            if (!durableOutboxId && (!permanent || refusedUnsettled) && await intentAwaitsRecovery(intentId, payload.ownerHash)) {
                 console.warn('[dialogs] dispatchMessageIntent left for recovery:', e);
                 onStatus?.('awaiting_recovery', e);
                 return;
@@ -845,8 +1033,9 @@ export const useDialogsStore = defineStore('dialogs', () => {
         }
     };
 
-    const sendMessage = async (peerHash, content, onStatus, messageId = null, ownerTimestamp = null, kind = 'message') => {
-        const { intentId, payload, token } = await captureMessageIntent(peerHash, content, messageId, ownerTimestamp, kind);
+    // `target`: a contact's peerHash, or `{ noteId }` (captureMessageIntent).
+    const sendMessage = async (target, content, onStatus, messageId = null, ownerTimestamp = null, kind = 'message') => {
+        const { intentId, payload, token } = await captureMessageIntent(target, content, messageId, ownerTimestamp, kind);
         dispatchMessageIntent(intentId, payload, token, onStatus);
         return payload.messageId;
     };
@@ -883,7 +1072,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
                 const dispatching = await withIntentEntityLock(stored, async () => {
                     const signSkey = await getSignSkeyBytes().catch((e) => { throw new VaultLockedError(String(e?.message ?? e)); });
                     await handOverEarlierOfEntity(intentId, stored, token, signSkey, materializeMessageIntent);
-                    const readyRow = unsigned ? await materializeMessageIntent(stored, token) : stored;
+                    const readyRow = unsigned ? await materializeOrSettle(intentId, stored, token, materializeMessageIntent) : stored;
                     if (readyRow === null) {
                         await resolveIntent(intentId, { outcome: 'noop' });
                         return null;
@@ -909,7 +1098,8 @@ export const useDialogsStore = defineStore('dialogs', () => {
     // `onHeld(handle)`: the write is stored and held for the device owner's
     // approval. The chain still waits for its acceptance — the next write of
     // this chain builds on it — but the caller can say so now.
-    const runOnChain = (chainKey, intentId, token, onSigned, onHeld) => {
+    // `onQueued(handle)`: the write is in the outbox, not yet accepted.
+    const runOnChain = (chainKey, intentId, token, onSigned, onHeld, onQueued) => {
         const running = chainRuns.get(intentId);
         if (running) return running;
         const run = serialized(writeChains, chainKey, async () => {
@@ -919,6 +1109,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
                 onSigned?.(row);
             });
             if (handle?.held?.reason === 'awaiting_approval') onHeld?.(handle);
+            if (handle && handle.phase !== 'accepted') onQueued?.(handle);
             if (handle) await handle.acceptance;
             return handle;
         });
@@ -935,22 +1126,66 @@ export const useDialogsStore = defineStore('dialogs', () => {
         throw e;
     });
 
-    const revisionOutcome = (chainKey, intentId, token) => new Promise((resolve, reject) => {
-        const run = runOnChain(chainKey, intentId, token, undefined, () => resolve('awaiting_approval'));
-        awaitsUnlock(run).then((locked) => resolve(locked ? 'awaiting_unlock' : 'dispatched'), reject);
+    // Whether a stored revision is still on its way after `error`: its intent
+    // awaits recovery, or its outbox entry waits for the next attempt.
+    const durablyQueued = async (intentId, owner, error) => {
+        if (error?.permanent === true || error instanceof SessionFencedError || error instanceof DurabilityError) return false;
+        if (error instanceof IngestError && error.permanent) return false;
+        const entry = await getIntent(intentId).catch(() => null);
+        if (!entry || entry.userHash !== owner) return false;
+        if (entry.intent?.resolved !== true) return true;
+        if (entry.intent.outcome !== 'durably-dispatched' || !entry.intent.ref) return false;
+        return (await pendingEntries(owner).catch(() => [])).some((e) => e.id === entry.intent.ref);
+    };
+
+    // `queuedOutcome` (a note's revision): 'queued' once the revision is stored
+    // and waits to go — behind an earlier write of its message, offline, or
+    // after a failed attempt it is retried from — rather than settling with
+    // its delivery; a failure that leaves nothing to send rejects.
+    const revisionOutcome = (chainKey, intentId, token, { queuedOutcome = false } = {}) => new Promise((resolve, reject) => {
+        if (queuedOutcome && writeChains.has(chainKey)) resolve('queued');
+        const run = runOnChain(chainKey, intentId, token, undefined, () => resolve('awaiting_approval'),
+            queuedOutcome ? () => resolve('queued') : undefined);
+        awaitsUnlock(run).then((locked) => resolve(locked ? 'awaiting_unlock' : 'dispatched'), async (e) => {
+            if (queuedOutcome && await durablyQueued(intentId, token.userHash, e)) resolve('queued');
+            // refused, but still stored: reported refused once recovery settles it
+            else if (queuedOutcome && e?.permanent === true && !refusalSettled(e) && await intentAwaitsRecovery(intentId, token.userHash)) resolve('awaiting_recovery');
+            else reject(e);
+        });
     });
 
     const messageChainOf = (messageId) => (intent) =>
         ((intent?.kind === 'edit' || intent?.kind === 'delete') && intent.messageId === messageId)
         || (intent?.kind === 'ready-row' && intent.relation === 'dialog_messages' && intent.row?.message_id === messageId);
 
-    /** This account's own message, as far as it is known here without any key. */
-    const ownMessageBase = async (dialogHash, messageId, myHash, token, step) => {
-        const current = await trustedRowBase('dialog_messages', messageId, myHash, dialogHash);
+    /**
+     * This side's own message, as far as it is known here without any key:
+     * the account's, or in a note (`note`) the notes identity's, of that note
+     * exactly, from what is known here without waiting for the note's shape.
+     */
+    const ownMessageBase = async (dialogHash, messageId, myHash, token, step, note = null) => {
+        const current = note
+            ? await noteMessageBase({ dialogHash, authorHash: note.selfHash }, messageId, myHash)
+            : await trustedRowBase('dialog_messages', messageId, myHash, dialogHash);
         assertSessionUnchanged(token, `${step}:afterBase`);
         if (!current) throw new Error('Message not found');
-        if (current.sender_hash !== myHash) throw new Error(`Cannot ${step === 'editMessage' ? 'edit' : 'delete'}: not owner`);
+        if (current.sender_hash !== (note ? note.selfHash : myHash)) throw new Error(`Cannot ${step === 'editMessage' ? 'edit' : 'delete'}: not owner`);
         return current;
+    };
+
+    // The dialog a revision is for: a contact's peerHash, or `{ noteId }` for a
+    // note of the account, whose messages are the notes identity's.
+    const revisionTarget = (target) => {
+        const myHash = $userPQ.currentUserHash;
+        const note = typeof target === 'string' || !myHash ? null : getDialogIdentity(target);
+        if (!note) contactPeer(target, 'revision from the account');
+        return {
+            myHash,
+            note,
+            peerHash: note ? note.peerHash : target,
+            dialogHash: note ? note.dialogHash : getDialogHash(target),
+            selfHash: note ? note.selfHash : myHash,
+        };
     };
 
     const currentPartsOf = async (row, token) => {
@@ -964,19 +1199,31 @@ export const useDialogsStore = defineStore('dialogs', () => {
      * Edit a message (owner only). Stored first — the new content and the
      * refs observed now; an edit not yet signed takes a newer one's content.
      */
-    const editMessage = async (peerHash, messageId, newText) => {
-        const myHash = $userPQ.currentUserHash;
+    // `target`: a contact's peerHash, or `{ noteId }` (revisionTarget). A
+    // note's edit resolves `queued` once stored when it cannot go now, and
+    // rejects only when nothing is left to send.
+    const editMessage = async (target, messageId, newText) => {
+        const { myHash, note, peerHash, dialogHash, selfHash } = revisionTarget(target);
         const token = pinActiveSession(myHash, 'editMessage:start');
-        const dialogHash = getDialogHash(peerHash);
         carriesMemo.delete(`${myHash}|${dialogHash}`);
-        const current = await ownMessageBase(dialogHash, messageId, myHash, token, 'editMessage');
-        const parts = typeof newText === 'string' ? withEditedText(await currentPartsOf(current, token), newText) : newText;
+        const current = await ownMessageBase(dialogHash, messageId, myHash, token, 'editMessage', note);
+        if (note && note.noteId === null) throw Object.assign(new Error('A recovered note takes no edit: it can only be read or deleted'), { permanent: true });
+        if (note && current.deleted_flag) throw new Error('This message was deleted: it takes no edit');
+        // The new text in the message's current content, its quote kept. A
+        // note's content not readable here yet (its key still queued) cannot
+        // be kept: the edit is the new text alone.
+        const parts = typeof newText !== 'string' ? newText
+            : note ? await currentPartsOf(current, token).then((current) => withEditedText(current, newText), () => [{ kind: 'text', text: newText }])
+            : withEditedText(await currentPartsOf(current, token), newText);
+        if (note && !noteTakesParts(parts)) throw new Error('A note takes text and replies only for now');
         const chainKey = `msg:${messageId}`;
 
         const intentId = await serialized(captureLocks, chainKey, async () => {
-            const observedTails = await captureObservedTails(dialogHash, myHash);
+            const observedTails = await captureObservedTails(dialogHash, myHash, selfHash);
             assertSessionUnchanged(token, 'editMessage:beforeCommit');
             const last = await lastIntentOf(myHash, messageChainOf(messageId));
+            // A retraction stored and not yet built is not in any row yet.
+            if (note && last?.intent?.kind === 'delete') throw new Error('This message was deleted: it takes no edit');
             if (last?.intent?.kind === 'edit' && isUnsignedDialogIntent(last.intent)) {
                 // The pending edit keeps its own refs; only its content is the newer one.
                 const outcome = await updateUnsignedIntent(last.id, (intent) => ({ ...intent, parts }));
@@ -984,7 +1231,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
                 if (outcome === 'failed') throw new Error('This edit could not be stored for sending. Nothing was sent — try again.');
             }
             const id = await enqueueIntent(
-                { kind: 'edit', relation: 'dialog_messages', peerHash, dialogHash, messageId, ownerHash: myHash, parts, observedTails },
+                { kind: 'edit', relation: 'dialog_messages', peerHash, dialogHash, messageId, ownerHash: myHash, parts, observedTails, ...noteRefOf(note) },
                 myHash,
                 'dialog_messages'
             );
@@ -992,7 +1239,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
             return id;
         });
 
-        const outcome = await revisionOutcome(chainKey, intentId, token);
+        const outcome = await revisionOutcome(chainKey, intentId, token, { queuedOutcome: !!note });
         if (outcome === 'awaiting_unlock') {
             return { messageId, status: 'awaiting_unlock', signHash: null, ownerTimestamp: null };
         }
@@ -1089,25 +1336,26 @@ export const useDialogsStore = defineStore('dialogs', () => {
      * message's chain, so after an edit still on its way it is that edit's
      * successor, never a sibling of the same parent.
      */
-    const deleteMessage = async (peerHash, messageId) => {
-        const myHash = $userPQ.currentUserHash;
+    // `target`: a contact's peerHash, or `{ noteId }`: a note's message is
+    // retracted as the notes identity, with the statuses of a note's edit.
+    const deleteMessage = async (target, messageId) => {
+        const { myHash, note, peerHash, dialogHash, selfHash } = revisionTarget(target);
         const token = pinActiveSession(myHash, 'deleteMessage:start');
-        const dialogHash = getDialogHash(peerHash);
         carriesMemo.delete(`${myHash}|${dialogHash}`);
-        await ownMessageBase(dialogHash, messageId, myHash, token, 'deleteMessage');
+        await ownMessageBase(dialogHash, messageId, myHash, token, 'deleteMessage', note);
         const chainKey = `msg:${messageId}`;
         const intentId = await serialized(captureLocks, chainKey, async () => {
-            const observedTails = await captureObservedTails(dialogHash, myHash);
+            const observedTails = await captureObservedTails(dialogHash, myHash, selfHash);
             assertSessionUnchanged(token, 'deleteMessage:beforeCommit');
             const id = await enqueueIntent(
-                { kind: 'delete', relation: 'dialog_messages', peerHash, dialogHash, messageId, ownerHash: myHash, observedTails },
+                { kind: 'delete', relation: 'dialog_messages', peerHash, dialogHash, messageId, ownerHash: myHash, observedTails, ...noteRefOf(note) },
                 myHash,
                 'dialog_messages'
             );
             if (id === null) throw new Error('This action could not be stored for sending. Nothing was sent — try again.');
             return id;
         });
-        return { messageId, status: await revisionOutcome(chainKey, intentId, token) };
+        return { messageId, status: await revisionOutcome(chainKey, intentId, token, { queuedOutcome: !!note }) };
     };
 
     // ---------- this account's side of a dialog (pq_avatars delivery) ----------
@@ -1115,6 +1363,16 @@ export const useDialogsStore = defineStore('dialogs', () => {
     // A cold shape's first sync can stall; a background read gives up on it
     // and is asked again later rather than holding its caller.
     const BACKGROUND_READ_MS = 10_000;
+    /** Whether `coll` is live now, without waiting for it. */
+    const liveNow = async (coll) => {
+        let timer;
+        const state = await Promise.race([
+            settled(coll),
+            new Promise((resolve) => { timer = setTimeout(() => resolve({ state: 'failed' }), 0); }),
+        ]).finally(() => clearTimeout(timer));
+        return state.state === 'live';
+    };
+
     const liveWithinBudget = async (coll) => {
         let timer;
         const state = await Promise.race([
@@ -1152,6 +1410,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
      * read only when the key is there.
      */
     const ownDialogCarriesGrant = (peerHash, grant, { requireOwnKey = false } = {}) => {
+        if (!isContact(peerHash)) return Promise.resolve(null);
         // A dialog's carrying a grant implies this account has sent there.
         const known = `${$userPQ.currentUserHash}|${getDialogHash(peerHash)}`;
         if (carriesMemo.get(known)?.has(grant.galleryUuid)) {
@@ -1161,7 +1420,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
             const memoKey = `${me}|${dialogHash}`;
             let ownKey;
             if (requireOwnKey) {
-                ownKey = senderMsgKeys.value[`${dialogHash}_${me}`]
+                ownKey = sessionCaches(currentSessionToken())[`${dialogHash}_${me}`]
                     ? true
                     : (await liveWithinBudget(colls.keys)) ? !!colls.keys.get(`${dialogHash}|${me}`) : null;
                 if (ownKey !== true) return { ownKey, carries: null, confirmed: false };
@@ -1212,12 +1471,17 @@ export const useDialogsStore = defineStore('dialogs', () => {
      * Decrypt a message row
      */
     const decryptMessageRow = async (row, colls = null) => {
+        // Content decrypted for a session that has ended is not given out:
+        // the row reads as waiting for its key, as it would in the next one.
+        const session = currentSessionToken();
+        const waiting = () => ({ ...row, decrypted: false, awaitingKey: true, text: "Waiting for keys..." });
         try {
             const key = await getSenderMsgKey(row.dialog_hash, row.sender_hash, colls);
             // Not a verdict: the key may still arrive.
-            if (!key) return { ...row, decrypted: false, awaitingKey: true, text: "Waiting for keys..." };
+            if (!key) return waiting();
 
             const jsonStr = await decryptContent(key, row.content_b64);
+            if (readSessionEnded(session)) return waiting();
             // Deletion tombstones carry empty content by design (07: an empty
             // content_b64 is only valid alongside deleted_flag) — not a format error.
             // A file is its sender's: its manifest and chunks must be signed by
@@ -1231,9 +1495,10 @@ export const useDialogsStore = defineStore('dialogs', () => {
                 decrypted: true,
                 parts,
                 text: contentToText(parts),
-                isMine: row.sender_hash === $userPQ.currentUserHash
+                isMine: row.sender_hash === selfHashOf(row.dialog_hash)
             };
         } catch (e) {
+            if (e instanceof SessionFencedError || readSessionEnded(session)) return waiting();
             const unsupported = e instanceof ContentDecodeError;
             if (!unsupported) console.error("Decrypt error", e);
             return {
@@ -1257,6 +1522,8 @@ export const useDialogsStore = defineStore('dialogs', () => {
      */
     const firstRevisions = new Map();
     const firstRevisionsOf = async (dialogHash, messageIds) => {
+        const session = currentSessionToken();
+        sessionCaches(session);
         const out = new Map();
         const wanted = new Set();
         for (const id of messageIds) {
@@ -1285,6 +1552,8 @@ export const useDialogsStore = defineStore('dialogs', () => {
                 const json = key && row.content_b64 ? await decryptContent(key, row.content_b64).catch(() => null) : null;
                 if (json) parts = decodeContent(json);
             }
+            // Read for a session that has ended: nothing of it is kept or given out.
+            if (readSessionEnded(session)) return new Map([...messageIds].map((messageId) => [messageId, null]));
             if (parts) {
                 firstRevisions.set(`${dialogHash}|${id}`, parts);
                 out.set(id, parts);
@@ -1305,6 +1574,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
      * a gap in history is itself information.
      */
     const getMessageHistory = async (dialogHash, messageId) => {
+        const session = currentSessionToken();
         const colls = getDialogCollections(dialogHash);
         let rows;
         try {
@@ -1341,6 +1611,8 @@ export const useDialogsStore = defineStore('dialogs', () => {
                 text: verified ? (decrypted ? text : 'Waiting for keys…') : 'Unverifiable revision',
             });
         }
+        // Read for a session that has ended: no history is given out.
+        if (readSessionEnded(session)) return [];
         // Newest first; the current tip is already on screen and is not repeated here.
         out.sort((a, b) => b.ownerTimestamp - a.ownerTimestamp);
         return out;
@@ -1369,6 +1641,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
     watch(() => $userPQ.currentUserHash, () => {
         checkpointAlerts.value = new Map();
         senderMsgKeys.value = {};
+        noteIdentities.clear();
         for (const key of Object.keys(peerKeyRowSigns)) delete peerKeyRowSigns[key];
         decryptedRefsCache.clear();
         firstRevisions.clear();
@@ -1445,6 +1718,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
      * checkpoint of this user's — nothing was confirmed, so nothing can differ.
      */
     const refreshCheckpointAlert = async (peerHash) => {
+        if (!isContact(peerHash)) return null;
         const dialogHash = getDialogHash(peerHash);
         if (!dialogHash) return null;
 
@@ -1549,7 +1823,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
         const indexed = await pointerDialogs(me);
         if (indexed === null || $userPQ.currentUserHash !== me) return null;
         return peerHashes.filter((peerHash) => {
-            if (!peerHash || peerHash === me) return false;
+            if (!peerHash || peerHash === me || !isContact(peerHash)) return false;
             const dialogHash = getDialogHash(peerHash);
             return !!dialogHash && indexed.has(dialogHash);
         });
@@ -1595,6 +1869,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
     const PEER_READ_BUDGET_MS = 15_000;
     const readPeerParts = async (peerHash, kinds, { deliveredOf = [], newestMatch = null, after = null, requireComplete = false } = {}) => {
         const me = $userPQ.currentUserHash;
+        if (!isContact(peerHash)) return null;
         const dialogHash = getDialogHash(peerHash);
         if (!dialogHash || !peerHash || peerHash === me) return null;
         const wanted = (p) => kinds.includes(p.kind) && (!newestMatch || newestMatch(p));
@@ -1706,7 +1981,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
      */
     const createDialogCheckpoint = async (peerHash) => {
         const ownerHash = $userPQ.currentUserHash;
-        const dialogHash = getDialogHash(peerHash);
+        const dialogHash = getDialogHash(contactPeer(peerHash, 'checkpoints'));
         if (!dialogHash) throw new Error('Not logged in');
         const token = pinActiveSession(ownerHash, 'createDialogCheckpoint:start');
         const { state, rows, unadmitted } = await computeDialogViewState(dialogHash);
@@ -2005,6 +2280,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
     // flip it in place — one record, its final state, across a reload too.
     // Once signed, the next toggle is a revision of its own, built on it.
     const toggleReaction = async (peerHash, { messageId, messageSignHash, emoji, active }) => {
+        contactPeer(peerHash, 'reactions');
         if (!messageSignHash) {
             throw new Error('Cannot react: message revision is not synced yet');
         }
@@ -2103,6 +2379,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
     };
 
     const sendReceipt = async (peerHash, { messageId, messageSignHash }, type) => {
+        contactPeer(peerHash, 'receipts');
         if (!messageSignHash) {
             throw new Error('Cannot acknowledge: message revision is not synced yet');
         }
@@ -2190,6 +2467,8 @@ export const useDialogsStore = defineStore('dialogs', () => {
 
     return {
         getDialogHash,
+        getDialogIdentity,
+        selfHashOf,
         initDialogKeys,
         getSenderMsgKey,
         sendMessage,

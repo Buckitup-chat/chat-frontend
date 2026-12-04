@@ -138,21 +138,26 @@ export interface AcceptedRowIdentity {
 }
 
 function classifyAcceptedRow(
-	identity: AcceptedRowIdentity, entityKey: string, ownerHash: string, row: Record<string, unknown>
+	identity: AcceptedRowIdentity, entityKey: string, author: string, row: Record<string, unknown>
 ): StoredRead<Record<string, unknown>> {
 	const owner = identity.ownerOf(row);
 	if (!owner) return { kind: 'corrupt', failure: 'invalid' };
-	if (owner !== ownerHash) return { kind: 'corrupt', failure: 'foreign_owner' };
+	if (owner !== author) return { kind: 'corrupt', failure: 'foreign_owner' };
 	if (identity.entityKeyOf(row) !== entityKey) return { kind: 'corrupt', failure: 'invalid' };
 	return { kind: 'present', row };
 }
 
+/**
+ * `author`: who wrote the row, when not the account whose store holds it —
+ * an identity derived from the account (a note's rows), recorded in the
+ * account's own store (coordinator.ts reconcileAccepted).
+ */
 export async function readAcceptedRecord(
-	relation: string, entityKey: string, ownerHash: string, identity: AcceptedRowIdentity
+	relation: string, entityKey: string, ownerHash: string, identity: AcceptedRowIdentity, author: string = ownerHash
 ): Promise<StoredRead<Record<string, unknown>>> {
 	if (isBaseRelation(relation)) return readAcceptedBase(relation, entityKey, ownerHash) as Promise<StoredRead<Record<string, unknown>>>;
 	const stored = await readStoredText(cacheKey(relation, entityKey), ownerHash);
-	return storedReadOf(stored, (row) => classifyAcceptedRow(identity, entityKey, ownerHash, row));
+	return storedReadOf(stored, (row) => classifyAcceptedRow(identity, entityKey, author, row));
 }
 
 const isBaseRelation = (relation: string): relation is BaseRelation => relation === 'user_cards' || relation === 'user_storage';

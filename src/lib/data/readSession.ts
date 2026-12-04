@@ -17,8 +17,11 @@ import {
 	type ReadSessionResult,
 	type ReadSessions,
 } from '@buckitup/pq-client/transport';
+import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
 import { markShapeBlocked, markShapeUnblocked, isShapeBlocked } from './accessGate';
 import { transport } from './transport';
+import { derivedSigner, sessionAccount } from './sessionIdentities';
+import type { SessionToken } from './outbox';
 
 let current: ReadSessions | null = null;
 let generation = 0;
@@ -73,7 +76,184 @@ export async function whenSignedIn(): Promise<void> {
 	});
 }
 
+// ---------- read sessions as the notes identity ----------
+//
+// A note's dialog is read as the notes identity, never with a session of the
+// account: the account's token on a note's shape would tie the two
+// (chat: pq_notes_to_self.proposed.md § Access modes). Only `trust` asks for
+// one; the notes identity's read scope comes from the account's vouch
+// (notesAccess.ts).
+//
+// The sessions belong to the account session they were opened in
+// (sessionGuard.ts): pinned to its token, they give out nothing, open
+// nothing and keep nothing once it changes — another account, or the same
+// one signed in again. And a token is given only to a read of that notes
+// identity's own shapes (`owns`): a collection of another account's note,
+// left over from before a switch, never carries this one's.
+
+/** Whether a read belongs to the notes identity `notesHash`. */
+export type NotesReadOwner = (notesHash: string) => boolean;
+
+let notes: { sessions: ReadSessions; pinned: SessionToken } | null = null;
+
+// The session fencing (sessionGuard.ts, over the outbox's session token), loaded
+// with the first notes session: this module is on every shape read's path,
+// which must not pull in the outbox.
+type Fencing = typeof import('./sessionGuard') & Pick<typeof import('./outbox'), 'currentSessionToken' | 'sameSessionToken'>;
+let fencing: Fencing | null = null;
+const loadFencing = async (): Promise<Fencing> => {
+	if (!fencing) {
+		const [guard, { currentSessionToken, sameSessionToken }] = await Promise.all([import('./sessionGuard'), import('./outbox')]);
+		fencing = { ...guard, currentSessionToken, sameSessionToken };
+	}
+	return fencing;
+};
+const stillPinned = (pinned: SessionToken) => !!fencing && (fencing.sameSessionToken(pinned, fencing.currentSessionToken()));
+let notesRefusedListener: ((account: string) => void) | null = null;
+let notesOpenedListener: ((account: string) => void) | null = null;
+let notesCardAwaitedListener: ((account: string) => void) | null = null;
+let notesReadWaiters: Array<() => void> = [];
+
+/** Called with the account whose notes identity the trust chain refused a read session. */
+export function onNotesReadRefused(listener: ((account: string) => void) | null): void {
+	notesRefusedListener = listener;
+}
+
+/** Called with the account a read of whose notes identity parked waiting for its card on the server. */
+export function onNotesCardAwaited(listener: ((account: string) => void) | null): void {
+	notesCardAwaitedListener = listener;
+}
+
+/** Called with the account whose notes identity opened a read session. */
+export function onNotesReadOpened(listener: ((account: string) => void) | null): void {
+	notesOpenedListener = listener;
+}
+
+/**
+ * A read of the notes identity's that was parked (refused, or waiting for its
+ * card) got its rows: whatever opened it — a session, or a server no longer
+ * gating reads — the wait it reported is over (notesAccess.ts).
+ */
+export function notesReadSucceeded(owns: NotesReadOwner): void {
+	let account: string;
+	try {
+		account = sessionAccount();
+		if (!owns(derivedSigner(account, { kind: 'notes' }).userHash)) return;
+	} catch {
+		return;
+	}
+	notesOpenedListener?.(account);
+}
+
+let notesCardAwaited = false;
+
+/**
+ * Resolves when the notes identity's read access may have changed, or its
+ * session ended: the parked read tries again. `card`: the read waits for the
+ * notes identity's card to reach the server (notesCardAwaited).
+ */
+export function waitForNotesReadAccess(reason: 'access' | 'card' = 'access'): Promise<void> {
+	const parked = new Promise<void>((resolve) => { notesReadWaiters.push(resolve); });
+	if (reason === 'card') {
+		notesCardAwaited = true;
+		try {
+			notesCardAwaitedListener?.(sessionAccount());
+		} catch {
+			/* no account open: nothing retries it */
+		}
+	}
+	return parked;
+}
+
+/** Whether a parked read waits for the notes identity's card (notesAccess.ts watches the outbox for it). */
+export function isNotesCardAwaited(): boolean {
+	return notesCardAwaited;
+}
+
+/** Wakes the reads parked on waitForNotesReadAccess, to open their sessions again. */
+export function notesReadAccessChanged(): void {
+	notesCardAwaited = false;
+	for (const resolve of notesReadWaiters.splice(0)) resolve();
+}
+
+const notesCurrent = (): ReadSessions | null => (notes && stillPinned(notes.pinned) ? notes.sessions : null);
+
+/** The notes identity's token for a shape, for a read it `owns`; '' otherwise. */
+export function notesBearerFor(shapeOrTable: string, owns: NotesReadOwner): string {
+	const sessions = notesCurrent();
+	return sessions && owns(sessions.userHash) ? sessions.bearer(shapeOrTable) ?? '' : '';
+}
+
+/**
+ * Opens (again) the notes identity's session for a shape a read it `owns`
+ * asked one for: `opened`; `refused` by the trust chain; `no_card`, the
+ * server holds no card of the notes identity yet (it goes out with the first
+ * note write, and the read waits for it); or `unavailable` (no account open,
+ * a read of another notes identity, the session changed under it, no answer).
+ */
+export async function openNotesSession(shape: string, table: string | undefined, owns: NotesReadOwner): Promise<'opened' | 'refused' | 'no_card' | 'unavailable'> {
+	const opened = notesSessions(await loadFencing());
+	if (!opened || !owns(opened.sessions.userHash)) return 'unavailable';
+	try {
+		const result = await opened.sessions.reopen(shape, table);
+		if (!stillPinned(opened.pinned)) return 'unavailable';
+		if (result.kind === 'opened') return 'opened';
+		if (result.kind === 'unknown_user') return 'no_card';
+		return result.kind === 'not_in_trust_chain' ? 'refused' : 'unavailable';
+	} catch {
+		return 'unavailable';
+	}
+}
+
+function dropNotesSessions(): void {
+	notes?.sessions.dispose();
+	notes = null;
+	notesReadAccessChanged();
+}
+
+function notesSessions({ pinActiveSession, assertSessionUnchanged, sameSessionToken }: Fencing): { sessions: ReadSessions; pinned: SessionToken } | null {
+	let account: string;
+	let identity: ReturnType<typeof derivedSigner>;
+	let pinned: SessionToken;
+	try {
+		account = sessionAccount();
+		identity = derivedSigner(account, { kind: 'notes' });
+		pinned = pinActiveSession(account, 'notes read session');
+	} catch {
+		if (notes) dropNotesSessions();
+		return null;
+	}
+	if (notes && (!sameSessionToken(notes.pinned, pinned) || notes.sessions.userHash !== identity.userHash)) dropNotesSessions();
+	if (notes) return notes;
+	const sessions = createReadSessions({
+		transport,
+		identity: {
+			userHash: identity.userHash,
+			sign: async (message) => {
+				// never signs for a session that has ended
+				assertSessionUnchanged(pinned, 'notes read session');
+				const key = await identity.signingKey();
+				try {
+					return ml_dsa87.sign(message, key);
+				} finally {
+					key.fill(0);
+				}
+			},
+		},
+		timeoutMs: FETCH_TIMEOUT_MS,
+		// No card is written to read: the notes identity's card goes out with its first write.
+		onOutcome: (_shape, outcome) => {
+			if (!stillPinned(pinned)) return;
+			if (outcome.kind === 'opened') notesOpenedListener?.(account);
+			if (outcome.kind === 'not_in_trust_chain') notesRefusedListener?.(account);
+		},
+	});
+	notes = { sessions, pinned };
+	return notes;
+}
+
 export function clearSessions(): void {
+	dropNotesSessions();
 	current?.dispose();
 	current = null;
 	cardRecoveries.clear();
