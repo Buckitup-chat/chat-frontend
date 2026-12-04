@@ -397,6 +397,7 @@ export async function materializeSignEnqueueStorageIntent(
 					await kvDelete(localSlotKey(userHash, uuid)).catch(() => {});
 					return { kind: 'settled' };
 				}
+				noteIntentWaiting(userHash);
 				return { kind: 'base-unavailable', message: `${e.message}; its settlement could not be stored, so recovery plans it again` };
 			}
 			throw e;
