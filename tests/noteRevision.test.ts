@@ -190,10 +190,10 @@ describe('editing a note\'s message', () => {
 		await expectRevision(A, messageId, signHash, { decrypted: true, text: 'still mine', isMine: true });
 	}, 60_000);
 
-	it('takes text only', async () => {
+	it('takes text and replies, no attachment', async () => {
 		await register(A);
 		const { messageId } = await delivered(A, 'plain');
-		await expect(A.app.$dialogs.editMessage(NOTE, messageId, [{ kind: 'image', fileId: 'f' }])).rejects.toThrow(/text only/);
+		await expect(A.app.$dialogs.editMessage(NOTE, messageId, [{ kind: 'image', fileId: 'f' }])).rejects.toThrow(/text and replies only/);
 	}, 60_000);
 });
 
@@ -304,8 +304,8 @@ describe('two notes of one account', () => {
 		await waitFor(async () => expect((await pendingMessages(A)).length).toBe(1));
 		const posts = server.posts.length;
 
-		// found on the other note's shape: not this note's message
-		await expect(edit(A, delivered2, 'hijack')).rejects.toThrow(/not found/);
+		// found by its id among the account's accepted rows: the other note's
+		await expect(edit(A, delivered2, 'hijack')).rejects.toThrow(/not a message of this note/);
 		// found by its id among the account's queued rows: the other note's
 		await expect(edit(A, queued2, 'hijack')).rejects.toThrow(/not a message of this note/);
 		await expect(retract(A, queued2)).rejects.toThrow(/not a message of this note/);

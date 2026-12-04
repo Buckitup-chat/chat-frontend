@@ -264,6 +264,10 @@ describe('a text message in a note', () => {
 		expect(verifyRow('dialog_messages', orphan, ctx.authorSignPkey())).toEqual({ status: 'ok' });
 		server.apply('dialog_messages', 'insert', whole as never);
 		server.apply('dialog_messages', 'insert', orphan as never);
+		// both here before the send (it does not wait for the note's shape)
+		const { getDialogCollections } = await import('@/lib/data/collections');
+		const colls = getDialogCollections(ctx.dialogHash);
+		await vi.waitFor(() => expect(colls.messages.toArray.map((r: { message_id: string }) => r.message_id).sort()).toEqual([whole.message_id, orphan.message_id].sort()), { timeout: 20_000, interval: 100 });
 
 		const messageId = await send(A, 'after both');
 		await vi.waitFor(() => expect(server.table('dialog_messages').has(messageId)).toBe(true), { timeout: 20_000, interval: 100 });
@@ -298,12 +302,12 @@ describe('a text message in a note', () => {
 		expect(Object.keys(refs)).not.toContain(theirs.message_id);
 	}, 60_000);
 
-	it('takes text only, and no checkpoint', async () => {
+	it('takes text and replies, no attachment, and no checkpoint', async () => {
 		await register(A);
 		const { $dialogs } = A.app;
 		const postsBefore = server.posts.length;
 		await expect($dialogs.sendMessage(NOTE, [{ kind: 'text', text: 'a' }, { kind: 'image', fileId: 'f' }], () => {}))
-			.rejects.toThrow(/text only/);
+			.rejects.toThrow(/text and replies only/);
 		await expect($dialogs.sendMessage(NOTE, 'cp', () => {}, null, null, 'checkpoint')).rejects.toThrow(/messages only/);
 		expect(server.posts.length).toBe(postsBefore);
 		expect((await A.app.outbox.pendingEntries(A.hash)).length).toBe(0);
@@ -350,4 +354,82 @@ describe('a note\'s dialog key met on the server', () => {
 		server.table('dialog_keys').set(`${ctx.dialogHash}|${ctx.authorHash}`, sign(buildNoteDialogKeyDeletion(ctx, theirs, 1_700_000_002)) as never);
 		await expect(applied('insert', ours)).resolves.toBe(false);
 	}, 30_000);
+});
+
+describe('a note\'s accepted rows, kept as the account\'s own are', () => {
+	it('are recorded in the account\'s store under their author, the notes identity, and read as no one else\'s', async () => {
+		await register(A);
+		const messageId = await send(A, 'kept');
+		await expectDelivered(A, messageId, 'kept');
+		const ctx = await noteOf();
+		const { getAccepted } = await import('@/lib/data/acceptedSnapshot');
+		const { readAcceptedEvidence } = await import('@/lib/data/operationLifecycle');
+		await vi.waitFor(async () => expect(await getAccepted('dialog_messages', messageId, A.hash)).toMatchObject({ message_id: messageId, sender_hash: ctx.authorHash }));
+		expect(await readAcceptedEvidence('dialog_messages', messageId, A.hash, ctx.authorHash)).toMatchObject({ kind: 'present' });
+		// the account is not its author: read as the account's own, it is no evidence
+		expect(await readAcceptedEvidence('dialog_messages', messageId, A.hash)).toMatchObject({ kind: 'corrupt', failure: 'foreign_owner' });
+		const keyId = `${ctx.dialogHash}|${ctx.authorHash}`;
+		expect(await readAcceptedEvidence('dialog_keys', keyId, A.hash, ctx.authorHash)).toMatchObject({ kind: 'present' });
+		// no card of the note's identities in the account's store: a card's snapshot is its owner's
+		expect(await getAccepted('user_cards', ctx.authorHash, A.hash)).toBeNull();
+	}, 60_000);
+
+	it('let the next message and an edit go without waiting for the note\'s shape', async () => {
+		await register(A);
+		const first = await send(A, 'first');
+		await expectDelivered(A, first, 'first');
+		const ctx = await noteOf();
+		await vi.waitFor(async () => expect(await (await import('@/lib/data/acceptedSnapshot')).getAccepted('dialog_messages', first, A.hash)).toBeTruthy());
+		// a reload whose note shapes never catch up (a slow or gated server)
+		server.freeze('dialog_keys', () => false);
+		server.freeze('dialog_messages', () => false);
+		await harness.startApp(A);
+		await A.app.store.login(A.hash);
+
+		const started = Date.now();
+		// delivery is awaited on the server here, not its echo in the frozen shape
+		const { $dialogs } = A.app;
+		const { intentId, payload, token } = await $dialogs.captureMessageIntent(NOTE, 'second', null, null, 'message');
+		void $dialogs.dispatchMessageIntent(intentId, payload, token, () => {});
+		const second = String((payload as { messageId: unknown }).messageId);
+		await vi.waitFor(() => expect(server.table('dialog_messages').has(second)).toBe(true), { timeout: 8_000, interval: 50 });
+		// the dialog key from the accepted store, the refs from it too: no shape waited for
+		expect(Date.now() - started).toBeLessThan(5_000);
+		const refs = await decryptRefs(ctx.senderMsgKey(), server.table('dialog_messages').get(second)!.refs_map_b64 as string);
+		expect(Object.keys(refs)).toContain(first);
+		expect(server.posts.filter((p) => p.relation === 'dialog_keys')).toHaveLength(1);
+
+		const firstSign = server.table('dialog_messages').get(first)!.sign_hash;
+		void A.app.$dialogs.editMessage(NOTE, first, 'first, edited').catch(() => {});
+		// built on the accepted row, with no shape to read it from
+		await vi.waitFor(() => expect(server.table('dialog_messages').get(first)!.sign_hash).not.toBe(firstSign), { timeout: 15_000, interval: 100 });
+		A.app.$dialogs.getDialogIdentity(NOTE);
+		expect(await A.app.$dialogs.decryptMessageRow(server.table('dialog_messages').get(first)!)).toMatchObject({ decrypted: true, text: 'first, edited' });
+	}, 60_000);
+});
+
+describe('a reply in a note', () => {
+	it('quotes the note\'s own message with the chat\'s quote mechanism, and an edit keeps the quote', async () => {
+		await register(A);
+		const original = await send(A, 'the plan');
+		await expectDelivered(A, original, 'the plan');
+		const { $dialogs } = A.app;
+		$dialogs.getDialogIdentity(NOTE);
+		const ctx = await noteOf();
+		const originalRow = server.table('dialog_messages').get(original)!;
+		const quote = { kind: 'quote', authorHash: ctx.authorHash, messageId: original, signHash: originalRow.sign_hash, snapshot: [{ kind: 'text', text: 'the plan' }] };
+		const reply = (await $dialogs.sendMessage(NOTE, [quote, { kind: 'text', text: 'agreed' }], () => {})) as unknown as string;
+		await vi.waitFor(() => expect(server.table('dialog_messages').has(reply)).toBe(true), { timeout: 20_000, interval: 100 });
+		const quoted = await $dialogs.decryptMessageRow(server.table('dialog_messages').get(reply)!);
+		expect(quoted).toMatchObject({ decrypted: true, isMine: true });
+		expect(quoted.parts.map((p: { kind: string }) => p.kind)).toEqual(['quote', 'text']);
+		expect(quoted.parts[0]).toMatchObject({ messageId: original, signHash: originalRow.sign_hash });
+
+		const before = server.table('dialog_messages').get(reply)!.sign_hash;
+		await $dialogs.editMessage(NOTE, reply, 'agreed, with changes');
+		await vi.waitFor(() => expect(server.table('dialog_messages').get(reply)!.sign_hash).not.toBe(before), { timeout: 20_000, interval: 100 });
+		const edited = await $dialogs.decryptMessageRow(server.table('dialog_messages').get(reply)!);
+		expect(edited.parts.map((p: { kind: string }) => p.kind)).toEqual(['quote', 'text']);
+		expect(edited.parts[1]).toMatchObject({ text: 'agreed, with changes' });
+	}, 60_000);
 });

@@ -439,6 +439,18 @@ async function ensureNoteDialogKey(ctx: NoteDialogContext, owner: string, token:
 	const keyId = `${ctx.dialogHash}|${ctx.authorHash}`;
 	if (await ownPendingRowOf('dialog_keys', keyId, owner)) return;
 	const colls = getDialogCollections(ctx.dialogHash);
+	// The note's shape when it is live already: the key as the server holds it
+	// now, a deletion on another device included. Otherwise the key this device
+	// saw accepted, without waiting for the shape; only with neither is the
+	// shape waited for.
+	if (!(await liveWithin(colls.keys as unknown as Parameters<typeof settled>[0], 0))) {
+		const accepted = await readAcceptedEvidence('dialog_keys', keyId, owner, ctx.authorHash);
+		if (accepted.kind === 'locked') throw new VaultLockedError('the note\'s accepted dialog key cannot be read while the account is locked');
+		if (accepted.kind === 'present') {
+			if (!accepted.row.deleted_flag) return;
+			throw Object.assign(new Error('This note has been deleted: nothing was sent'), { permanent: true });
+		}
+	}
 	const keysState = await settled(colls.keys as unknown as Parameters<typeof settled>[0]);
 	const stored = (colls.keys.get(keyId) ?? (keysState.state === 'failed' ? await readDialogRow('dialog_keys', keyId) : null)) as Row | null | undefined;
 	assertSessionUnchanged(token, 'materializeNoteMessage:afterKeyRead');

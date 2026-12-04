@@ -244,17 +244,50 @@ describe('a note opened', () => {
 		await waitFor(() => expect(bubbles(chat).length).toBe(2));
 		await waitFor(() => expect(bubbles(chat).map((b) => b.classes().includes('justify-content-end'))).toEqual([true, true]));
 
-		// its message takes neither a reaction nor a quote
+		// its message takes a reply, as any message does, but no reaction (the server refuses a reaction to one's own message)
 		await chat.find('.message-bubble').trigger('contextmenu');
 		await flushPromises();
 		expect(chat.find('.context-menu').exists()).toBe(true);
 		expect(chat.findAll('.context-menu-emoji').length).toBe(0);
-		expect(chat.find('.context-menu').text()).not.toContain('Reply');
+		expect(chat.find('.context-menu').text()).toContain('Reply');
+		expect(chat.find('.context-menu').text()).toContain('Copy text');
 		expect(chat.find('.context-menu').text()).not.toContain('Confirm read');
 
 		await new Promise((resolve) => setTimeout(resolve, 1_000));
 		expect(server.posts.filter((p) => p.relation === 'dialog_message_receipts' || p.relation === 'dialog_message_reactions')).toEqual([]);
 		expect([receipts.mock.calls.length, reads.mock.calls.length]).toEqual([0, 0]);
+	}, 60_000);
+
+	it('takes a reply through the chat\'s quote: the reply quotes the note\'s own message', async () => {
+		await register(A);
+		const store = await notesStore();
+		const { note } = await store.create('Plans');
+		openNote(note.id);
+		const chat = await chatScreen();
+		await waitFor(() => expect(chat.find('.chat-header').text()).toContain('Plans'));
+		await send(chat, 'the plan');
+		const { notes } = await notesOf();
+		const ctx = noteDialogContext(notes, note.id);
+		await waitFor(() => expect([...server.table('dialog_messages').values()].filter((r) => r.sender_hash === ctx.authorHash)).toHaveLength(1));
+		const original = [...server.table('dialog_messages').values()][0] as { message_id: string };
+		await waitFor(() => expect(bubbles(chat).length).toBe(1));
+
+		// Reply is offered once the message's signed revision is known, as in any chat
+		const replyAction = async () => {
+			await chat.find('.message-bubble').trigger('contextmenu');
+			await flushPromises();
+			return chat.findAll('.context-menu-action').find((b) => b.text().includes('Reply'));
+		};
+		await waitFor(async () => expect(await replyAction()).toBeTruthy());
+		await (await replyAction())!.trigger('click');
+		expect(chat.find('.reply-preview').exists()).toBe(true);
+		await send(chat, 'agreed');
+
+		await waitFor(() => expect([...server.table('dialog_messages').values()].filter((r) => r.sender_hash === ctx.authorHash)).toHaveLength(2));
+		const row = [...server.table('dialog_messages').values()].find((r) => r.message_id !== original.message_id)!;
+		const decrypted = await A.app.$dialogs.decryptMessageRow(row as never);
+		expect(decrypted.parts.map((p: { kind: string }) => p.kind)).toEqual(['quote', 'text']);
+		expect(decrypted.parts[0]).toMatchObject({ messageId: original.message_id, authorHash: ctx.authorHash });
 	}, 60_000);
 
 	it('is renamed and deleted from its header', async () => {

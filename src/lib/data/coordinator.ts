@@ -187,8 +187,9 @@ export async function confirmScope(scope: string): Promise<void> {
 export async function reconcileAccepted(
 	mutations: unknown[],
 	result: unknown = null,
-	// `derived`: the rows are signed by an identity derived from the account (their outbox entry's signer).
-	opts: { recordAcceptedSnapshot?: boolean; derived?: boolean } = {}
+	// `derived`: the rows are signed by an identity derived from the account (their outbox entry's signer);
+	// `account`: that account, whose store keeps their accepted snapshot.
+	opts: { recordAcceptedSnapshot?: boolean; derived?: boolean; account?: string } = {}
 ): Promise<void> {
 	// Such rows are a note's: its dialog is read as a note's, a reload's replay included (noteDialogs.ts).
 	markSignedRows(mutations, opts.derived);
@@ -200,7 +201,11 @@ export async function reconcileAccepted(
 
 	const entityKey = entityKeyOf(relation, row);
 	if (opts.recordAcceptedSnapshot !== false && row && entityKey) {
-		const owner = ownerOf(relation, row);
+		// A derived identity's dialog rows (a note's key and messages) are kept
+		// in the account's store, as the account's own are: a later revision,
+		// the next message's refs and the sync status read them there, not
+		// from the server. Its cards are not: a card's snapshot is its owner's.
+		const owner = opts.derived ? (relation !== 'user_cards' && relation !== 'user_storage' ? opts.account : undefined) : ownerOf(relation, row);
 		if (owner) {
 			await recordAccepted(relation, entityKey, row, owner);
 		}

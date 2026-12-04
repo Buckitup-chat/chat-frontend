@@ -511,11 +511,11 @@ export async function serverHoldsCard(userHash: string): Promise<boolean> {
 	}
 }
 
-// A derived identity's rows are not the account's own base rows: no accepted
-// snapshot is kept for them (they are never edited on top of one).
+// A derived identity's rows (a note's) keep their accepted snapshot in the
+// account's store, the entry's own (coordinator.ts reconcileAccepted).
 const senderHooks = {
 	reconcile: async (mutations: unknown[], result?: unknown, entry?: OutboxEntry) => {
-		await reconcileAccepted(mutations, result, entry?.signer ? { recordAcceptedSnapshot: false, derived: true } : {});
+		await reconcileAccepted(mutations, result, entry?.signer ? { derived: true, account: entry.userHash } : {});
 		// The notes identity's card is on the server: reads parked for it can open their sessions now.
 		if (entry?.signer?.kind === 'notes' && entry.relation === 'user_cards') notesReadAccessChanged();
 	},

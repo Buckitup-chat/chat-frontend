@@ -28,7 +28,7 @@ import { serialized } from '@/lib/data/serialized';
 import { loadPointer, savePointer, viewMoved, pointerDialogs, rememberPointerDialog } from '@/lib/data/checkpointAlerts';
 import { createDialogGate } from '@/lib/data/dialogGate';
 import { verifyReplicatedRow } from '@/lib/data/rowVerification';
-import { projectionReplacement } from '@/lib/data/operationLifecycle';
+import { projectionReplacement, readAcceptedEvidence } from '@/lib/data/operationLifecycle';
 import { decodeContent, contentToText, previewText, isWireMessageId, ContentDecodeError, fileRefsOf, withEditedText } from '@buckitup/pq-client/content';
 import {
     CHECKPOINT_VERSION, REDUCER_VERSION, TREE_VERSION,
@@ -55,6 +55,7 @@ import {
 import { EncryptionManagerPQ } from '@/libs/EncryptionManagerPQ';
 import { contactDialogIdentity, noteDialogIdentity } from '@/lib/data/dialogIdentity';
 import { isNoteIdentity } from '@/lib/data/noteDialogs';
+import { noteTakesParts } from '@/lib/data/dialogCapabilities';
 import { decodeHexOrBase64 } from '@/libs/enigma';
 
 const safeBase64Decode = (str, fieldName) => {
@@ -291,12 +292,13 @@ export const useDialogsStore = defineStore('dialogs', () => {
         );
         for (const r of extra) knownIds.add(r.message_id);
 
-        // A note's own rows keep no accepted snapshot (a derived signer's never
-        // do, ingest.ts): its rows in the shape stand in for them once the
-        // receive gate admits them, as every cited revision must be — a
-        // signature alone does not settle a row whose parents are missing.
+        // A note's rows written on another device of the account, already here
+        // but not yet through the receive gate (its chat not open): cited once
+        // the gate admits them, as every cited revision must be — a signature
+        // alone does not settle a row whose parents are missing. Only what is
+        // here now: a send never waits for the shape, as a contact's does not.
         const extraOwn = [];
-        if (inNote && await liveWithinBudget(colls.messages)) {
+        if (inNote) {
             for (const r of colls.messages.toArray) {
                 if (r.sender_hash !== selfHash || !r.sign_hash || knownIds.has(r.message_id)) continue;
                 if (isRevisionTerminal(dialogHash, r.message_id, r.sign_hash)) continue;
@@ -306,6 +308,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
                 extraOwn.push(r);
             }
         }
+
 
         const pending = await pendingEntries(ownerHash);
         const extraPending = [];
@@ -798,6 +801,16 @@ export const useDialogsStore = defineStore('dialogs', () => {
         const promise = (async () => {
             const dialogColls = colls ?? getDialogCollections(dialogHash);
             const rowKey = `${dialogHash}|${authorHash}`;
+            // A note's key is derived here; its row only says the key stands.
+            // While the note's shape is not live, the row this device saw
+            // accepted says so without waiting for it (messageIntent.ts does
+            // the same before a send).
+            if (note && authorHash === note.selfHash && !(await liveNow(dialogColls.keys))) {
+                const accepted = await readAcceptedEvidence('dialog_keys', rowKey, me, note.selfHash).catch(() => null);
+                if (accepted?.kind === 'present' && !accepted.row.deleted_flag && accepted.row.peer_hash === note.peerHash) {
+                    return keep(await note.ownSenderMsgKey());
+                }
+            }
             let liveRow;
             let preloadFailed = false;
             try {
@@ -857,7 +870,8 @@ export const useDialogsStore = defineStore('dialogs', () => {
     };
 
     // `target` is a contact's peerHash, or `{ noteId }` for a note of the
-    // account: its message is the notes identity's, text only for now.
+    // account: its message is the notes identity's, text and quotes of its own
+    // messages (dialogCapabilities.ts: no attachments in a note yet).
      const captureMessageIntent = async (target, content, messageId = null, ownerTimestamp = null, kind = 'message') => {
         const parts = typeof content === 'string' ? [{ kind: 'text', text: content }] : content;
         const ownerHash = $userPQ.currentUserHash;
@@ -865,7 +879,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
         if (!note) contactPeer(target, 'message from the account');
         if (note && note.noteId === null) throw Object.assign(new Error('A recovered note takes no new message: it can only be read or deleted'), { permanent: true });
         if (note && kind !== 'message') throw new Error(`A note takes messages only, not ${kind}`);
-        if (note && parts.some((p) => p.kind !== 'text')) throw new Error('A note takes text only for now');
+        if (note && !noteTakesParts(parts)) throw new Error('A note takes text and replies only for now');
         const peerHash = note ? note.peerHash : target;
         const dialogHash = note ? note.dialogHash : getDialogHash(target);
         if (!dialogHash) throw new Error('Not logged in');
@@ -1195,12 +1209,13 @@ export const useDialogsStore = defineStore('dialogs', () => {
         const current = await ownMessageBase(dialogHash, messageId, myHash, token, 'editMessage', note);
         if (note && note.noteId === null) throw Object.assign(new Error('A recovered note takes no edit: it can only be read or deleted'), { permanent: true });
         if (note && current.deleted_flag) throw new Error('This message was deleted: it takes no edit');
-        // A note is text only: its edit is the new text, with nothing of the
-        // current content to keep — readable or not yet (its key still queued).
+        // The new text in the message's current content, its quote kept. A
+        // note's content not readable here yet (its key still queued) cannot
+        // be kept: the edit is the new text alone.
         const parts = typeof newText !== 'string' ? newText
-            : note ? [{ kind: 'text', text: newText }]
+            : note ? await currentPartsOf(current, token).then((current) => withEditedText(current, newText), () => [{ kind: 'text', text: newText }])
             : withEditedText(await currentPartsOf(current, token), newText);
-        if (note && parts.some((p) => p.kind !== 'text')) throw new Error('A note takes text only for now');
+        if (note && !noteTakesParts(parts)) throw new Error('A note takes text and replies only for now');
         const chainKey = `msg:${messageId}`;
 
         const intentId = await serialized(captureLocks, chainKey, async () => {
@@ -1348,6 +1363,16 @@ export const useDialogsStore = defineStore('dialogs', () => {
     // A cold shape's first sync can stall; a background read gives up on it
     // and is asked again later rather than holding its caller.
     const BACKGROUND_READ_MS = 10_000;
+    /** Whether `coll` is live now, without waiting for it. */
+    const liveNow = async (coll) => {
+        let timer;
+        const state = await Promise.race([
+            settled(coll),
+            new Promise((resolve) => { timer = setTimeout(() => resolve({ state: 'failed' }), 0); }),
+        ]).finally(() => clearTimeout(timer));
+        return state.state === 'live';
+    };
+
     const liveWithinBudget = async (coll) => {
         let timer;
         const state = await Promise.race([
