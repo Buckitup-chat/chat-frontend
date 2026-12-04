@@ -1,58 +1,70 @@
 <template>
-	<div class="_notes">
-		<!-- Notes sit inside Chats: back to the chats list. -->
-		<button type="button" class="_back" @click="backToChats"><i class="_icon_back"></i>Chats</button>
+	<!-- Laid out as the chats and contacts lists: status, search, rows, then the create button. -->
+	<div class="_notes_list">
+		<div class="d-flex align-items-center justify-content-between mb-1 w-100">
+			<!-- Notes sit inside Chats: back to the chats list. -->
+			<button type="button" class="_back btn btn-link btn-sm p-0 text-decoration-none d-inline-flex align-items-center" @click="backToChats">
+				<i class="_icon_back icon-inline me-1"></i>Chats
+			</button>
+			<SyncStatus :state="sync" />
+		</div>
 		<!-- #107 item 1: a server with no owner yet keeps the notes on this device. -->
-		<div class="_owner_wait" v-if="sync === 'awaiting_owner' || access === 'no_owner'" role="status">
-			<i class="_icon_timer"></i>Notes are kept on this device until this server has an owner.
+		<div class="_owner_wait small text-muted text-wrap px-2 mb-1" v-if="sync === 'awaiting_owner' || access === 'no_owner'" role="status">
+			Notes are kept on this device until this server has an owner.
 		</div>
 		<!-- A gated server: the account allows its notes there itself (notesAccess.ts). -->
-		<div class="_owner_wait _access" v-else-if="accessNotice" role="status" :data-access="access">
-			<i class="_icon_timer"></i><span>{{ accessNotice }}</span>
-			<button v-if="access !== 'authorizing'" type="button" class="_retry" @click="retryAccess">Check again</button>
-		</div>
-		<div class="_tools">
-			<div class="_search">
-				<div class="_input_search">
-					<div class="_icon_search"></div>
-					<input type="text" v-model="search" autocomplete="off" placeholder="Search..." aria-label="Search notes" />
-					<div class="_icon_times" v-if="search" role="button" aria-label="Clear search" @click="search = ''"></div>
-				</div>
-			</div>
-			<button type="button" class="_new btn btn-primary rounded-pill" :disabled="!canCreate" @click="createNote">
-				<i class="_icon_plus"></i>New note
-			</button>
+		<div class="_access small text-muted text-wrap px-2 mb-1" v-else-if="accessNotice" role="status" :data-access="access">
+			{{ accessNotice }}
+			<button v-if="access !== 'authorizing'" type="button" class="_retry btn btn-link btn-sm p-0 align-baseline" @click="retryAccess">Check again</button>
 		</div>
 
-		<div class="text-center mt-4" v-if="state.kind === 'loading'">
-			<div class="spinner-border text-primary" role="status" style="width: 1.5rem; height: 1.5rem;">
-				<span class="visually-hidden">Loading...</span>
+		<div class="_search mb-1">
+			<div class="_input_search">
+				<div class="_icon_search"></div>
+				<input type="text" v-model="search" autocomplete="off" placeholder="Search..." aria-label="Search notes" />
+				<div class="_icon_times" v-if="search" role="button" aria-label="Clear search" @click="search = ''"></div>
 			</div>
 		</div>
-		<div class="_state" v-else-if="state.kind !== 'listed'">{{ stateText }}</div>
-		<template v-else>
-			<div class="_state" v-if="!notes.length && !recovered.length">
-				{{ search ? 'No notes match your search' : 'No notes yet. Each note is a separate chat with yourself; it syncs to your other devices.' }}
-			</div>
-			<div class="_rows">
-				<UiRow v-for="note in notes" :key="note.id" class="_note" :data-note-id="note.id" icon="notes" button
-					:title="note.name" :sub="subOf(note.id, shortDayTime(note.createdAt))"
-					:tone="toneOf(note.id)" :selected="selectedNote === note.id" @select="open({ name: 'note', params: { noteId: note.id } })" />
-			</div>
-			<template v-if="!term && recoveredState.kind === 'unavailable'">
-				<h2 class="_heading">Unnamed notes</h2>
-				<div class="_state _unnamed_unavailable">Notes that are not in your list cannot be checked right now.</div>
-			</template>
-			<template v-else-if="recovered.length">
-				<h2 class="_heading">Unnamed notes</h2>
-				<div class="_rows">
-					<UiRow v-for="note in recovered" :key="note.peerHash" class="_unnamed" :data-peer-hash="note.peerHash" icon="notes" button
-						title="Unnamed note" :sub="subOf(`peer:${note.peerHash}`, 'Found on the server, not in your list')"
-						:tone="toneOf(`peer:${note.peerHash}`)" :selected="selectedPeer === note.peerHash"
-						@select="open({ name: 'note_unnamed', params: { peerHash: note.peerHash } })" />
+
+		<div class="_list">
+			<div class="text-center mt-4" v-if="state.kind === 'loading'">
+				<div class="spinner-border text-primary" role="status" style="width: 1.5rem; height: 1.5rem;">
+					<span class="visually-hidden">Loading...</span>
 				</div>
+			</div>
+			<div class="_state fs-6 text-center text-wrap mb-2 mt-4 px-3 text-muted" v-else-if="state.kind !== 'listed'">{{ stateText }}</div>
+			<template v-else>
+				<div class="_state fs-6 text-center text-wrap mb-2 mt-4 px-3 text-muted" v-if="!notes.length && !recovered.length">
+					{{ search ? 'No notes match your search' : 'No notes yet. Each note is a separate chat with yourself; it syncs to your other devices.' }}
+				</div>
+				<div v-for="note in notes" :key="note.id" class="_row _note" :class="{ _selected: selectedNote === note.id }"
+					:data-note-id="note.id" role="button" tabindex="0"
+					@click="open({ name: 'note', params: { noteId: note.id } })" @keydown.enter="open({ name: 'note', params: { noteId: note.id } })">
+					<Account_Item_PQ class="w-100" icon="notes" :account="{ name: note.name, notes: subOf(note.id, shortDayTime(note.createdAt)) }" />
+				</div>
+				<template v-if="!term && recoveredState.kind === 'unavailable'">
+					<h2 class="_heading small fw-semibold text-muted px-2 mt-3 mb-1">Unnamed notes</h2>
+					<div class="_state _unnamed_unavailable small text-muted text-wrap px-2">Notes that are not in your list cannot be checked right now.</div>
+				</template>
+				<template v-else-if="recovered.length">
+					<h2 class="_heading small fw-semibold text-muted px-2 mt-3 mb-1">Unnamed notes</h2>
+					<div v-for="note in recovered" :key="note.peerHash" class="_row _unnamed" :class="{ _selected: selectedPeer === note.peerHash }"
+						:data-peer-hash="note.peerHash" role="button" tabindex="0"
+						@click="open({ name: 'note_unnamed', params: { peerHash: note.peerHash } })"
+						@keydown.enter="open({ name: 'note_unnamed', params: { peerHash: note.peerHash } })">
+						<Account_Item_PQ class="w-100" icon="notes"
+							:account="{ name: 'Unnamed note', notes: subOf(`peer:${note.peerHash}`, 'Found on the server, not in your list') }" />
+					</div>
+				</template>
 			</template>
-		</template>
+			<div class="px-2 mt-2">
+				<button type="button" class="_new btn btn-dark rounded-pill d-flex align-items-center justify-content-center p-2 w-100"
+					:disabled="!canCreate" @click="createNote">
+					<i class="_icon_plus bg-white"></i>
+					<span class="ms-2">New note</span>
+				</button>
+			</div>
+		</div>
 	</div>
 </template>
 
@@ -62,7 +74,8 @@
 // list does not name but the server still holds are listed apart, unnamed.
 import { computed, inject, ref } from 'vue';
 import { useRoute, useRouter, type RouteLocationRaw } from 'vue-router';
-import UiRow from '@/components/ui/UiRow.vue';
+import Account_Item_PQ from '@/components/Account_Item_PQ.vue';
+import SyncStatus from '@/components/SyncStatus.vue';
 import { useMenu } from '@/composables/useMenu';
 import { useNotesStore } from '@/store/notes.store';
 import { shortDayTime } from '@/lib/shortDate';
@@ -119,11 +132,6 @@ const subOf = (key: string, fallback: string) => {
 	if (deletion.kind === 'failed') return `Not deleted: ${deletion.reason}`;
 	return 'Deleting…';
 };
-const toneOf = (key: string) => {
-	const deletion = $notes.deletions[key];
-	if (!deletion) return '';
-	return deletion.kind === 'failed' ? 'danger' : 'warning';
-};
 
 const backToChats = () => {
 	void $router.push({ name: 'chats' });
@@ -147,96 +155,36 @@ const createNote = async () => {
 </script>
 
 <style lang="scss" scoped>
-._notes {
+@import '@/scss/variables.scss';
+
+/* The chats and contacts lists' own layout (UserList.vue, Contacts_List.vue). */
+._notes_list {
 	display: flex;
 	flex-direction: column;
-	gap: var(--space-2);
-}
+	overflow: hidden;
+	flex-grow: 1;
+	height: calc(100dvh - 3rem);
 
-._back {
-	align-self: flex-start;
-	display: inline-flex;
-	align-items: center;
-	gap: var(--space-1);
-	padding: var(--space-1) var(--space-2) var(--space-1) 0;
-	border: 0;
-	background: transparent;
-	color: var(--color-accent);
-	font-size: var(--text-sm);
-	line-height: var(--leading-sm);
-	cursor: pointer;
+	._list {
+		flex-grow: 1;
+		overflow-y: auto;
+	}
 
-	i { width: 16px; height: 16px; background-color: currentColor; }
-	&:focus-visible { outline: 2px solid var(--color-accent); }
-}
+	._row {
+		display: flex;
+		align-items: center;
+		padding: 0.5rem;
+		width: 100%;
+		cursor: pointer;
+		border-radius: $blockRadiusSm;
 
-._owner_wait {
-	display: flex;
-	align-items: center;
-	gap: var(--space-2);
-	padding: var(--space-2) var(--space-3);
-	border-radius: var(--radius-card);
-	background: var(--color-warning-bg);
-	color: var(--color-warning);
-	font-size: var(--text-sm);
-	line-height: var(--leading-sm);
+		&:hover {
+			background-color: lighten($black, 90%);
+		}
 
-	i { flex-shrink: 0; width: 16px; height: 16px; background-color: currentColor; }
-}
-
-._access {
-	flex-wrap: wrap;
-
-	span { flex: 1 1 12rem; }
-}
-
-._retry {
-	padding: 0;
-	border: 0;
-	background: transparent;
-	color: inherit;
-	font-size: inherit;
-	text-decoration: underline;
-	cursor: pointer;
-
-	&:focus-visible { outline: 2px solid currentColor; }
-}
-
-._tools {
-	display: flex;
-	align-items: center;
-	gap: var(--space-2);
-}
-
-._search {
-	flex: 1;
-	min-width: 0;
-}
-
-._new {
-	display: inline-flex;
-	align-items: center;
-	gap: var(--space-1);
-	flex-shrink: 0;
-	white-space: nowrap;
-
-	i { width: 16px; height: 16px; background-color: currentColor; }
-}
-
-._state {
-	padding: var(--space-4) var(--space-1);
-	font-size: var(--text-sm);
-	line-height: var(--leading-sm);
-	color: var(--color-text-secondary);
-	text-align: center;
-}
-
-._heading {
-	margin: var(--space-4) 0 var(--space-1);
-	padding: 0 var(--space-1);
-	font-size: var(--text-sm);
-	line-height: var(--leading-sm);
-	font-weight: var(--weight-semibold);
-	color: var(--color-text-secondary);
+		&._selected {
+			background-color: lighten($black, 85%);
+		}
+	}
 }
 </style>

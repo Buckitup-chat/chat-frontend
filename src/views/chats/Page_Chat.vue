@@ -22,9 +22,10 @@
             <template #above-input><TransferPanel v-if="!isNote" :current-peer="peerHash" /></template>
             <template #header-actions>
                 <template v-if="isNote">
-                    <button v-if="!isRecovered" type="button" class="note-action" title="Rename" aria-label="Rename note"
-                        :disabled="!!deletion" @click="handleRenameNote"><i class="_icon_edit_pen"></i></button>
-                    <button type="button" class="note-action _danger" title="Delete note" aria-label="Delete note"
+                    <!-- The header's own pill buttons (ChatWindow's guardian invitation). -->
+                    <button v-if="!isRecovered" type="button" class="note-action btn btn-light btn-sm rounded-pill me-2" title="Rename"
+                        aria-label="Rename note" :disabled="!!deletion" @click="handleRenameNote"><i class="_icon_edit_pen"></i></button>
+                    <button type="button" class="note-action btn btn-light btn-sm rounded-pill me-2" title="Delete note" aria-label="Delete note"
                         :disabled="!!deletion && deletion.kind !== 'failed'" @click="handleDeleteNote"><i class="_icon_delete"></i></button>
                 </template>
             </template>
@@ -55,29 +56,6 @@
             :index="viewer.index.value" count-join="of" @update:index="viewer.show" @close="viewer.close" />
     </div>
 </template>
-
-<style lang="scss" scoped>
-@import '@/scss/variables.scss';
-
-.note-action {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 40px;
-    height: 40px;
-    margin-left: var(--space-1);
-    border: 0;
-    border-radius: var(--radius-pill);
-    background: transparent;
-    cursor: pointer;
-
-    i { width: 20px; height: 20px; background-color: var(--color-text-secondary); }
-    &:hover:not(:disabled) { background: var(--color-surface); }
-    &:focus-visible { outline: 2px solid var(--color-accent); }
-    &:disabled { opacity: 0.4; cursor: default; }
-    &._danger i { background-color: var(--color-danger); }
-}
-</style>
 
 <script setup>
 import { ref, computed, watch, inject, nextTick, onBeforeUnmount } from 'vue';

@@ -6,12 +6,13 @@
     <div v-if="dropActive" class="drop-overlay">Drop to send to {{ title }}</div>
     <!-- Header -->
     <div class="chat-header d-flex align-items-center justify-content-between px-3 py-2 border-bottom">
-      <div class="d-flex align-items-center text-dark">
+      <div class="d-flex align-items-center text-dark overflow-hidden">
         <UiBackToList />
         <!-- Avatar -->
         <!-- Tapping the peer's picture opens their photo gallery. -->
         <!-- A note is a chat with yourself: its tile is the notes icon, not a peer's picture. -->
-        <div v-if="noteMode" class="note-tile me-2"><i class="_icon_notes"></i></div>
+        <div v-if="noteMode" class="note-tile bg-secondary rounded-circle me-2 d-flex align-items-center justify-content-center"
+          style="width: 40px; height: 40px; flex-shrink: 0;"><i class="_icon_notes bg-white"></i></div>
         <div v-else
           class="avatar bg-secondary rounded-circle me-2 d-flex align-items-center justify-content-center overflow-hidden"
           :class="{ _pointer: peerHash }" :role="peerHash ? 'button' : undefined"
@@ -21,9 +22,9 @@
             style="width: 100%; height: 100%; object-fit: cover;" />
           <Avatar v-else-if="avatarHash" :name="avatarHash" variant="bauhaus" style="width: 100%; height: 100%;" />
         </div>
-        <div class="fw-bold fs-5">{{ title }}</div>
+        <div class="fw-bold fs-5 text-truncate">{{ title }}</div>
       </div>
-      <div class="d-flex align-items-center">
+      <div class="d-flex align-items-center flex-shrink-0 ms-2">
         <slot name="header-actions"></slot>
         <!-- Rooms mount this component too and bind no checkpoint handler;
              without a peer there is no dialog to attest. -->
@@ -1251,18 +1252,7 @@ watch(() => props.messages, () => {
   pointer-events: none;
 }
 .drop-notice { margin: 0 4px 6px; font-size: 12px; color: #a15c00; }
-.note-tile {
-  width: 40px;
-  height: 40px;
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: var(--radius-input);
-  background: var(--color-accent-tint);
-
-  i { width: 22px; height: 22px; background-color: var(--color-accent); }
-}
+.note-tile i { width: 22px; height: 22px; }
 .attach-btn ._icon_attach { width: 1.5rem; height: 1.5rem; background-color: #5a5a5a; }
 
 .chat-header {

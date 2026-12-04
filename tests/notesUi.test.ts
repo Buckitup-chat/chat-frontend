@@ -45,7 +45,7 @@ const mountScreen = async (component: unknown) => {
 	const wrapper = mount(component as never, {
 		global: {
 			provide: { $swal: swal, $route: nav.route, $router: { push: async (to: unknown) => { nav.pushed.push(to); } } },
-			stubs: { Avatar: true, TransferPanel: true, FileStateModal: true, EditHistoryModal: true, CheckpointDiffModal: true, Chats_List: true },
+			stubs: { Avatar: true, TransferPanel: true, FileStateModal: true, EditHistoryModal: true, CheckpointDiffModal: true },
 		},
 	});
 	mounted.push(wrapper);
@@ -65,7 +65,7 @@ const notesOf = async () => {
 	const keys = await EncryptionManagerPQ.getInstance().exportVaultKeys();
 	return { keys, notes: accountNotes({ signSkey: fromBase64(keys.sign_skey), cryptSkey: fromBase64(keys.crypt_skey) }) };
 };
-const rowTitles = (w: VueWrapper, selector: string) => w.findAll(selector).map((r) => r.find('._title').text());
+const rowTitles = (w: VueWrapper, selector: string) => w.findAll(selector).map((r) => r.find('._name').text());
 const bubbles = (w: VueWrapper) => w.findAll('.message-wrapper');
 
 const draftInput = (w: VueWrapper) => w.find('.chat-footer input[type="text"]').element as HTMLInputElement;
@@ -147,8 +147,20 @@ describe('the notes entry', () => {
 		const chats = await mountScreen((await import('@/views/menu/views/Menu_Chats.vue')).default);
 		const entry = chats.find('._notes_entry');
 		expect(entry.text()).toContain('Notes');
+		// a row of the chats list, before its people: here there are none yet, and it shows all the same
+		expect(chats.find('._list ._user._pinned ._notes_entry').exists()).toBe(true);
 		await entry.trigger('click');
 		await waitFor(() => expect(nav.pushed.at(-1)).toEqual({ name: 'notes' }));
+	}, 60_000);
+
+	it('a note\'s row opens the note', async () => {
+		await register(A);
+		const store = await notesStore();
+		const { note } = await store.create('Groceries');
+		const list = await notesList();
+		await waitFor(() => expect(rowTitles(list, '._note')).toEqual(['Groceries']));
+		await list.find('._note').trigger('click');
+		await waitFor(() => expect(nav.pushed.at(-1)).toEqual({ name: 'note', params: { noteId: note.id } }));
 	}, 60_000);
 
 	it('the notes list leads back to the chats', async () => {

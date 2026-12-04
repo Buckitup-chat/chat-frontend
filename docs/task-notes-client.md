@@ -412,18 +412,22 @@ alike, rather than fail the whole read.
 
 ## PR 4: UI
 
-Built from the app's own components and style (the menu shell, `UiRow`,
-`ChatWindow`), in the visual language of the Personas design: no separate
-design system.
+Built from the app's own components, with the Chats and Contacts screens as
+the reference for spacing, rows, icons, search, buttons and headers: no
+separate design system.
 
-- **Navigation.** Notes live inside Chats: a "Notes" row at the top of the
-  chats list (`Menu_Chats.vue`) opens the notes list, which leads back to
+- **Navigation.** Notes live inside Chats: a "Notes" row pinned at the top
+  of the chats list, a row like the people's (`UserList.vue` slot `pinned`,
+  shown while nothing is searched), opens the notes list, which leads back to
   Chats; the rail keeps Chats marked while the notes are open (`Menu_.vue`).
   The menu shell follows the notes list from sign-in, so a note's identities
   are known and a deletion goes on wherever the person is. When the account
   changes while a note is open, the page goes to the new account's notes.
-- **The list** (`src/views/menu/views/Menu_Notes.vue`): rows like the chats
-  list, searched by name; "New note" asks for a name (`notePrompts.ts`,
+- **The list** (`src/views/menu/views/Menu_Notes.vue`): laid out as the
+  chats and contacts lists — sync status, search, rows of `Account_Item_PQ`
+  with the notes icon in the picture's place (its `icon` prop), and a
+  full-width "New note" button below them, as "Add new contact"; searched by
+  name. "New note" asks for a name (`notePrompts.ts`,
   checked by `normalizeNoteName`) and opens the note. A note being deleted says
   so, or why it is not. Notes the list does not name are listed apart as
   "Unnamed notes"; while they cannot be checked, the section says so. A list
@@ -436,7 +440,8 @@ design system.
   (`selfHashOf`): its messages are the person's own. `ChatWindow` `noteMode`
   offers text only — no reactions, quotes, read or delivered receipts, files,
   checkpoints, guardian invitations or peer photos — and the page sends no
-  receipt. The header renames and deletes the note. An unnamed note is
+  receipt. The header shows the note's icon where a contact's picture would
+  be, and renames and deletes the note with the header's own pill buttons. An unnamed note is
   `readOnly`: read and deleted, never written to. Unsent text is kept per
   note: `ChatWindow` `draftKey` (`note:<note id>`, `note:peer:<peer hash>`)
   names the draft, under the notes identity, in the app's draft store.

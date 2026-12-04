@@ -11,8 +11,10 @@ import type { UserCardRow } from '@buckitup/pq-client/types'
 
 const emit = defineEmits<{ select: [address: string, opts?: { checkpoint?: boolean | string }] }>()
 
-const { selected } = defineProps({
+const { selected, pinnedSelected } = defineProps({
   selected: { type: Array, default: () => [] },
+  /** The pinned row (slot `pinned`) is the open screen. */
+  pinnedSelected: { type: Boolean, default: false },
 })
 
 const $userPQ = userPQStore()
@@ -112,6 +114,10 @@ watch(() => $route?.params?.address, (now, before) => { if (before && !now) scan
     </div>
 
     <div class="_list">
+      <!-- A row pinned above the people (Notes), while nothing is searched. -->
+      <div v-if="$slots.pinned && !search" class="_user _pinned" :class="{ _selected: pinnedSelected }">
+        <slot name="pinned"></slot>
+      </div>
       <div class="_user" @click="select(user.user_hash)" v-for="user in filtered" :class="{ _selected: isSelected(user.user_hash) }">
         <Account_Item_PQ :account="user" class="w-100" />
         <!-- Screen 11: the dialog a transfer is going to is marked. -->
