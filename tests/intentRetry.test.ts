@@ -2,7 +2,7 @@
 // leaves intents waiting brings the next one itself, a server answer brings
 // it at once, and nothing runs after sign-out.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { asRecoveryPass, createRecoveryScheduler, noteIntentWaiting, onIntentWaiting, type RecoveryPassResult } from '@/lib/data/intentRetry';
+import { createRecoveryScheduler, noteIntentWaiting, onIntentWaiting, type RecoveryPassResult } from '@/lib/data/intentRetry';
 
 // No jitter: the pauses are then exact.
 beforeEach(() => {
@@ -169,12 +169,31 @@ describe('intent recovery pacing', () => {
 		const otherTab = new BroadcastChannel('buckitup-intent-waiting');
 		const posted: string[] = [];
 		otherTab.addEventListener('message', (ev) => posted.push(ev.data.userHash));
-		await asRecoveryPass('u_pass', async () => noteIntentWaiting('u_pass'));
+		noteIntentWaiting('u_pass', { duringPass: true });
 		noteIntentWaiting('u_send');
 		await vi.waitFor(() => expect(posted).toEqual(['u_send']));
 		expect(heard).toEqual([['u_pass', true], ['u_send', false]]);
 		otherTab.close();
 		off();
+	});
+
+	it('a send that fails while a pass runs is still hurried by the next server answer', async () => {
+		let release!: () => void;
+		const gate = new Promise<void>((r) => { release = r; });
+		let n = 0;
+		const s = createRecoveryScheduler(async () => {
+			n++;
+			if (n === 1) await gate;
+			return { waiting: 0 };
+		}, { baseMs: 10_000 });
+		s.trigger();
+		await vi.advanceTimersByTimeAsync(0);
+		s.intentWaiting(); // the send path, not the pass
+		release();
+		await vi.advanceTimersByTimeAsync(0);
+		s.serverAnswered();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(n).toBe(2);
 	});
 
 	it('runs nothing after stop', async () => {

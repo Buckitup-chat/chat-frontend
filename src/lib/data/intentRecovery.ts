@@ -1,4 +1,4 @@
-import { asRecoveryPass, noteIntentWaiting, type RecoveryPassResult } from './intentRetry';
+import { noteIntentWaiting, type RecoveryPassResult } from './intentRetry';
 import { rowMutation, signRow } from '@buckitup/pq-client/rows';
 import { sendMutationsAndAwaitShape, DurabilityError, type DeliveryHandle } from './ingest';
 import { intentsOf, resolveIntent, getIntent, updateIntent, enqueueIntent, markIntentAwaitingUnlock, resumeIntentAfterUnlock, type IntentEntry } from './intents';
@@ -116,6 +116,8 @@ interface SignAndDispatchOptions {
 	bootstrap?: boolean;
 	onLinked?: () => void;
 	builtFrom?: unknown;
+	/** Called by a recovery pass, which counts what it leaves waiting itself. */
+	duringRecovery?: boolean;
 }
 export async function withIntentSigningLock<T>(intentId: string, fn: () => Promise<T>): Promise<T> {
 	return withIntentLock(intentId, () => fn());
@@ -337,7 +339,7 @@ async function signAndDispatchIntentUnguarded(
 				await resolveIntent(intentId, { outcome: 'durably-dispatched', ref: (currentStored.outboxId as string | null) ?? null });
 			} else {
 				console.warn('[intents] leaving intent for the next recovery attempt — no durable dispatch-confirmed proof yet:', intentId, e);
-				noteIntentWaiting(userHash);
+				noteIntentWaiting(userHash, { duringPass: opts.duringRecovery });
 			}
 		}
 		throw e;
@@ -364,7 +366,8 @@ export async function materializeSignEnqueueStorageIntent(
 	signSkey: Uint8Array,
 	token: SessionToken,
 	materialize: StorageMaterializer,
-	excludeFromDependencies: string[] = []
+	excludeFromDependencies: string[] = [],
+	duringRecovery = false,
 ): Promise<StorageDispatchResult> {
 	const lockResult = await withStorageSlotLock(userHash, uuid, async (): Promise<
 		| { kind: 'already-claimed' }
@@ -384,7 +387,7 @@ export async function materializeSignEnqueueStorageIntent(
 			readyRow = await materialize(payload, token, excludeFromDependencies);
 		} catch (e) {
 			if (e instanceof BaseUnavailableError) {
-				noteIntentWaiting(userHash);
+				noteIntentWaiting(userHash, { duringPass: duringRecovery });
 				return { kind: 'base-unavailable', message: e.message };
 			}
 			if (e instanceof VaultLockedError) return { kind: 'awaiting-unlock', message: e.message };
@@ -397,14 +400,14 @@ export async function materializeSignEnqueueStorageIntent(
 					await kvDelete(localSlotKey(userHash, uuid)).catch(() => {});
 					return { kind: 'settled' };
 				}
-				noteIntentWaiting(userHash);
+				noteIntentWaiting(userHash, { duringPass: duringRecovery });
 				return { kind: 'base-unavailable', message: `${e.message}; its settlement could not be stored, so recovery plans it again` };
 			}
 			throw e;
 		}
 
 		const { durable, dispatchPromise } = signAndDispatchDurably((onLinked) =>
-			signAndDispatchIntent(intentId, readyRow, signSkey, { token, onLinked, excludeFromDependencies })
+			signAndDispatchIntent(intentId, readyRow, signSkey, { token, onLinked, excludeFromDependencies, duringRecovery })
 		);
 		await durable;
 		return { kind: 'dispatching', payload, dispatchPromise };
@@ -426,7 +429,7 @@ export async function materializeSignEnqueueStorageIntent(
 		const superseded = await findEntryBySourceIntentId(userHash, intentId);
 		const nextExclude = superseded ? [...excludeFromDependencies, superseded.outboxId] : excludeFromDependencies;
 
-		const retryResult = await materializeSignEnqueueStorageIntent(userHash, uuid, nextIntentId, signSkey, token, materialize, nextExclude);
+		const retryResult = await materializeSignEnqueueStorageIntent(userHash, uuid, nextIntentId, signSkey, token, materialize, nextExclude, duringRecovery);
 		if (retryResult.kind === 'dispatched') return retryResult.dispatchPromise;
 		// The conflicting revision already holds the change: done, with nothing more to send.
 		if (retryResult.kind === 'settled') return { outboxId: null, phase: 'accepted', acceptance: Promise.resolve({ kind: 'accepted' }) } satisfies DeliveryHandle;
@@ -513,9 +516,11 @@ export async function replanNotesWrites(userHash: string, uuid: string): Promise
 const warnUndelivered = (intentId: string, e: unknown) =>
 	console.warn('[intents] recovered intent is stored; its delivery is the outbox\'s now:', intentId, e);
 
-async function handOverDurably(intentId: string, readyRow: ReadyRowIntent, signSkey: Uint8Array, token: SessionToken, builtFrom?: unknown): Promise<void> {
+async function handOverDurably(
+	intentId: string, readyRow: ReadyRowIntent, signSkey: Uint8Array, token: SessionToken, builtFrom?: unknown, duringRecovery = false,
+): Promise<void> {
 	const { durable, dispatchPromise } = signAndDispatchDurably((onLinked) =>
-		signAndDispatchIntent(intentId, readyRow, signSkey, { token, onLinked, builtFrom })
+		signAndDispatchIntent(intentId, readyRow, signSkey, { token, onLinked, builtFrom, duringRecovery })
 	);
 	void dispatchPromise.catch((e) => warnUndelivered(intentId, e));
 	await durable;
@@ -607,17 +612,15 @@ export async function handOverEarlierOfEntity(
 	}
 }
 
-interface RecoveryOptions {
-	materializeMessage?: (payload: DialogIntentPayload, token: SessionToken) => Promise<ReadyRowIntent | null>;
-	materializeStorage?: (payload: StorageIntentPayload, token: SessionToken) => Promise<ReadyRowIntent>;
-	applyContactAccess?: (entry: IntentEntry) => Promise<unknown>;
-}
-
-export function recoverIntents(userHash: string, signingKey: SigningKeySource, opts: RecoveryOptions = {}): Promise<RecoveryPassResult> {
-	return asRecoveryPass(userHash, () => recoverIntentsOnce(userHash, signingKey, opts));
-}
-
-async function recoverIntentsOnce(userHash: string, signingKey: SigningKeySource, opts: RecoveryOptions): Promise<RecoveryPassResult> {
+export async function recoverIntents(
+	userHash: string,
+	signingKey: SigningKeySource,
+	opts: {
+		materializeMessage?: (payload: DialogIntentPayload, token: SessionToken) => Promise<ReadyRowIntent | null>;
+		materializeStorage?: (payload: StorageIntentPayload, token: SessionToken) => Promise<ReadyRowIntent>;
+		applyContactAccess?: (entry: IntentEntry) => Promise<unknown>;
+	} = {}
+): Promise<RecoveryPassResult> {
 	const token = currentSessionToken();
 	if (!token || token.userHash !== userHash) {
 		console.warn('[intents] recovery refused — no active session bound to', userHash);
@@ -714,7 +717,7 @@ async function recoverIntentsOnce(userHash: string, signingKey: SigningKeySource
 						await resolveIntent(entry.id, { outcome: 'noop' });
 						return 'next';
 					}
-					await handOverDurably(entry.id, readyRow, signSkey, token, isUnsignedDialogIntent(current) ? current : undefined);
+					await handOverDurably(entry.id, readyRow, signSkey, token, isUnsignedDialogIntent(current) ? current : undefined, true);
 					return 'next';
 				});
 				if (step === 'abort') return { waiting: 0 };
@@ -725,7 +728,7 @@ async function recoverIntentsOnce(userHash: string, signingKey: SigningKeySource
 					continue;
 				}
 				const result = await materializeSignEnqueueStorageIntent(
-					stored.userHash, stored.uuid, entry.id, signSkey, token, opts.materializeStorage
+					stored.userHash, stored.uuid, entry.id, signSkey, token, opts.materializeStorage, [], true
 				);
 				if (result.kind === 'dispatched') void result.dispatchPromise.catch((e) => warnUndelivered(entry.id, e));
 				else if (result.kind === 'awaiting-unlock') await awaitUnlock(entry, result.message);
@@ -738,7 +741,7 @@ async function recoverIntentsOnce(userHash: string, signingKey: SigningKeySource
 					const fresh = await getIntent<Record<string, unknown>>(entry.id);
 					if (!fresh || fresh.intent?.resolved === true) return;
 					await handOverEarlierOfEntity(entry.id, fresh.intent, token, signSkey, opts.materializeMessage);
-					await handOverDurably(entry.id, fresh.intent as unknown as ReadyRowIntent, signSkey, token);
+					await handOverDurably(entry.id, fresh.intent as unknown as ReadyRowIntent, signSkey, token, undefined, true);
 				});
 			}
 		} catch (e) {

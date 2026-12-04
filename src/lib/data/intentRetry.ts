@@ -54,26 +54,14 @@ waitingChannel?.addEventListener('message', (ev: MessageEvent<{ userHash?: strin
 	if (typeof ev.data?.userHash === 'string') deliverWaiting(ev.data.userHash);
 });
 
-// Recovery passes running in this tab, per account. The helpers that report a
-// waiting intent serve both the send path and the pass; what a pass leaves it
-// counts itself, so a report from inside one neither reaches the other tabs
-// nor waits for a server answer.
-const passesRunning = new Map<string, number>();
-
-export async function asRecoveryPass<T>(userHash: string, run: () => Promise<T>): Promise<T> {
-	passesRunning.set(userHash, (passesRunning.get(userHash) ?? 0) + 1);
-	try {
-		return await run();
-	} finally {
-		const left = (passesRunning.get(userHash) ?? 1) - 1;
-		if (left > 0) passesRunning.set(userHash, left);
-		else passesRunning.delete(userHash);
-	}
-}
-
-/** Report that an intent of this account was left stored for recovery. */
-export function noteIntentWaiting(userHash: string): void {
-	if (passesRunning.has(userHash)) {
+/**
+ * Report that an intent of this account was left stored for recovery. The
+ * helpers that report it serve both the send path and the recovery pass; what
+ * a pass leaves it counts itself, so its report (duringPass) neither reaches
+ * the other tabs nor waits for a server answer.
+ */
+export function noteIntentWaiting(userHash: string, { duringPass = false }: { duringPass?: boolean } = {}): void {
+	if (duringPass) {
 		deliverWaiting(userHash, true);
 		return;
 	}
