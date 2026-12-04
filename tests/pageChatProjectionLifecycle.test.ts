@@ -482,6 +482,28 @@ describe('message projection lifecycle: local → SERVER_ACCEPTED → verified c
 			wrapper.unmount();
 		}
 	});
+	// A version can also land before the key that decrypts it: the open
+	// history shows it as waiting and must reload once the key arrives.
+	it("an open edit history reloads when a dialog key arrives", async () => {
+		const row = await signedRow(nextMessageId(), "key comes later", {});
+		deliverShape(row);
+		const history = vi.spyOn(store, "getMessageHistory");
+		history.mockResolvedValueOnce([{ signHash: "dms_old", ownerTimestamp: 1_700_000_400, deletedFlag: false, verified: true, text: "Waiting for keys…" }]);
+		const wrapper = mountChat();
+		try {
+			await waitUntil(() => wrapper.text().includes("key comes later"));
+			wrapper.findComponent({ name: "ChatWindow" }).vm.$emit("showHistory", row.message_id);
+			await waitUntil(() => wrapper.findComponent({ name: "EditHistoryModal" }).exists());
+
+			history.mockResolvedValueOnce([{ signHash: "dms_old", ownerTimestamp: 1_700_000_400, deletedFlag: false, verified: true, text: "before the edit" }]);
+			collections.dialog.keys.rows.set(`${dialogHash}|peer_late`, { dialog_hash: dialogHash, sender_hash: "peer_late" });
+			collections.dialog.keys.notify();
+
+			await waitUntil(() => (wrapper.findComponent({ name: "EditHistoryModal" }).props("history") || [])[0]?.text === "before the edit");
+		} finally {
+			wrapper.unmount();
+		}
+	});
 	it("a version that lands while the history is first loading is shown, not lost", async () => {
 		const row = await signedRow(nextMessageId(), "edited meanwhile", {});
 		deliverShape(row);

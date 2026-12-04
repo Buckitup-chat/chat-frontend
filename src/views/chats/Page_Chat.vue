@@ -38,8 +38,8 @@
             :current-sign-hash="editHistory.msg._raw?.sign_hash || ''"
             :current-time="editHistory.msg.timestamp"
             :history="editHistory.history"
-            :reactions-by-version="editHistory.reactionsByVersion"
-            @close="editHistory = null" />
+            :reactions-by-version="historyReactions"
+            @close="historyFor = null" />
         <FileStateModal v-if="fileState" :part="fileState.part"
             :availability="availabilityByKey[fileKey(fileState.part)] || null"
             :refused="!!refusedFiles[fileKey(fileState.part)]"
@@ -474,50 +474,51 @@ watch(() => rawVersions.value, async (rows) => {
 
 // Screen 06: the edit history opens as its own view, differences highlighted
 // inside the text, reactions pinned to the exact version they were made on.
-const editHistory = ref(null); // { msg, history, reactionsByVersion }
+const historyFor = ref(null); // the message whose history is open
+const editHistory = ref(null); // { msg, history }
 
 const fmtClock = (unixSec) => {
     const d = new Date(unixSec * 1000);
     return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 };
 
-// A peer's edit reaches the message shape and the versions shape
-// separately, so a history can open before the version it should show has
-// arrived. Each load remembers how many archived versions it saw: one that
-// arrives meanwhile, or while the history stays open, loads it again, and
-// only the latest load is shown.
-const versionCountOf = (messageId) => (rawVersions.value || []).filter((v) => v.message_id === messageId).length;
-let historyLoad = 0;
-const handleShowHistory = async (messageId, { reload = false } = {}) => {
-    const msg = decryptedMessages.value.find((m) => m.id === messageId);
-    if (!msg) return;
-    const load = ++historyLoad;
-    const seen = versionCountOf(messageId);
-    const history = (await $dialogs.getMessageHistory(dialogHash.value, messageId))
-        .map((v) => ({ ...v, time: v.ownerTimestamp ? fmtClock(v.ownerTimestamp) : '' }));
+// A peer's edit reaches the message, versions and keys shapes separately, so
+// a history can open before what it should show has arrived. It loads again
+// whenever the message's archived versions or the dialog's keys change while
+// it is open, and only the latest load is shown.
+const versionsOf = (messageId) => (rawVersions.value || [])
+    .filter((v) => v.message_id === messageId).map((v) => v.sign_hash).join(',');
+watch(
+    [historyFor, () => historyFor.value && versionsOf(historyFor.value), rawKeys],
+    async ([messageId], _, onCleanup) => {
+        if (!messageId) { editHistory.value = null; return; }
+        const msg = decryptedMessages.value.find((m) => m.id === messageId);
+        if (!msg) return;
+        let stale = false;
+        onCleanup(() => { stale = true; });
+        const history = (await $dialogs.getMessageHistory(dialogHash.value, messageId))
+            .map((v) => ({ ...v, time: v.ownerTimestamp ? fmtClock(v.ownerTimestamp) : '' }));
+        if (!stale) editHistory.value = { msg, history };
+    },
+);
+const handleShowHistory = (messageId) => { historyFor.value = messageId; };
+watch(dialogHash, () => { historyFor.value = null; });
 
-    // Reactions belong to the exact version: group verified ones by the
-    // message_sign_hash they were made against, historical revisions included.
-    const reactionsByVersion = {};
+// Reactions belong to the exact version: group verified ones by the
+// message_sign_hash they were made against, historical revisions included.
+const historyReactions = computed(() => {
+    const byVersion = {};
+    const messageId = historyFor.value;
+    if (!messageId) return byVersion;
     for (const r of rawAllReactions.value || []) {
         if (r.message_id !== messageId || r.deleted_flag) continue;
         if (!verifiedReactionKeys.value.has(`${r.reaction_hash}|${r.owner_timestamp}`)) continue;
         // the emoji itself is encrypted; the aggregated view already decrypts
         // current-revision ones — for history the count is what matters
-        (reactionsByVersion[r.message_sign_hash] ??= []).push('•');
+        (byVersion[r.message_sign_hash] ??= []).push('•');
     }
-    if (load !== historyLoad) return;
-    if (reload && editHistory.value?.msg.id !== messageId) return;
-    editHistory.value = { msg, history, reactionsByVersion, seen };
-    if (versionCountOf(messageId) > seen) handleShowHistory(messageId, { reload: true });
-};
-watch(dialogHash, () => { editHistory.value = null; });
-watch(
-    () => (editHistory.value ? versionCountOf(editHistory.value.msg.id) : null),
-    (now) => {
-        if (now !== null && now > editHistory.value.seen) handleShowHistory(editHistory.value.msg.id, { reload: true });
-    },
-);
+    return byVersion;
+});
 
 // Reactions (deleted rows filtered below — the shape carries the full table slice)
 const { rows: rawAllReactions } = useCollectionRows(
