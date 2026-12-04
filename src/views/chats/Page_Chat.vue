@@ -33,11 +33,11 @@
         <CheckpointDiffModal v-if="checkpointDiff" :created-at="checkpointDiff.createdAt"
             :changes="checkpointDiff.changes" :future-added="checkpointDiff.futureAdded"
             @close="checkpointDiff = null" @jump="handleCheckpointJump" />
-        <EditHistoryModal v-if="editHistory"
-            :current-text="editHistory.msg.text"
-            :current-sign-hash="editHistory.msg._raw?.sign_hash || ''"
-            :current-time="editHistory.msg.timestamp"
-            :history="editHistory.history"
+        <EditHistoryModal v-if="historyMsg && history"
+            :current-text="historyMsg.text"
+            :current-sign-hash="historyMsg._raw?.sign_hash || ''"
+            :current-time="historyMsg.timestamp"
+            :history="history"
             :reactions-by-version="historyReactions"
             @close="historyFor = null" />
         <FileStateModal v-if="fileState" :part="fileState.part"
@@ -475,7 +475,8 @@ watch(() => rawVersions.value, async (rows) => {
 // Screen 06: the edit history opens as its own view, differences highlighted
 // inside the text, reactions pinned to the exact version they were made on.
 const historyFor = ref(null); // the message whose history is open
-const editHistory = ref(null); // { msg, history }
+const historyMsg = computed(() => historyFor.value && decryptedMessages.value.find((m) => m.id === historyFor.value));
+const history = ref(null);
 
 const fmtClock = (unixSec) => {
     const d = new Date(unixSec * 1000);
@@ -484,21 +485,20 @@ const fmtClock = (unixSec) => {
 
 // A peer's edit reaches the message, versions and keys shapes separately, so
 // a history can open before what it should show has arrived. It loads again
-// whenever the message's archived versions or the dialog's keys change while
-// it is open, and only the latest load is shown.
+// whenever the message's current revision, its archived versions or the
+// dialog's keys change while it is open, and only the latest load is shown.
 const versionsOf = (messageId) => (rawVersions.value || [])
     .filter((v) => v.message_id === messageId).map((v) => v.sign_hash).join(',');
 watch(
-    [historyFor, () => historyFor.value && versionsOf(historyFor.value), rawKeys],
-    async ([messageId], _, onCleanup) => {
-        if (!messageId) { editHistory.value = null; return; }
-        const msg = decryptedMessages.value.find((m) => m.id === messageId);
-        if (!msg) return;
+    [historyFor, () => historyMsg.value?._raw?.sign_hash, () => historyFor.value && versionsOf(historyFor.value), rawKeys],
+    async ([messageId], [openBefore], onCleanup) => {
+        if (messageId !== openBefore) history.value = null;
+        if (!messageId) return;
         let stale = false;
         onCleanup(() => { stale = true; });
-        const history = (await $dialogs.getMessageHistory(dialogHash.value, messageId))
+        const loaded = (await $dialogs.getMessageHistory(dialogHash.value, messageId))
             .map((v) => ({ ...v, time: v.ownerTimestamp ? fmtClock(v.ownerTimestamp) : '' }));
-        if (!stale) editHistory.value = { msg, history };
+        if (!stale) history.value = loaded;
     },
 );
 const handleShowHistory = (messageId) => { historyFor.value = messageId; };

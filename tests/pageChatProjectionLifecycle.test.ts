@@ -504,6 +504,27 @@ describe('message projection lifecycle: local → SERVER_ACCEPTED → verified c
 			wrapper.unmount();
 		}
 	});
+	// The edited message itself can land last: the open history then shows
+	// the new revision as current, and loads its versions again.
+	it("an open edit history follows its message's new revision", async () => {
+		const row = await signedRow(nextMessageId(), "before the edit", {});
+		deliverShape(row);
+		const history = vi.spyOn(store, "getMessageHistory");
+		history.mockResolvedValue([]);
+		const wrapper = mountChat();
+		try {
+			await waitUntil(() => wrapper.text().includes("before the edit"));
+			wrapper.findComponent({ name: "ChatWindow" }).vm.$emit("showHistory", row.message_id);
+			await waitUntil(() => wrapper.findComponent({ name: "EditHistoryModal" }).exists());
+			expect(wrapper.findComponent({ name: "EditHistoryModal" }).props("currentText")).toBe("before the edit");
+
+			deliverShape(await signedRow(row.message_id, "after the edit", {}));
+			await waitUntil(() => wrapper.findComponent({ name: "EditHistoryModal" }).props("currentText") === "after the edit");
+			await waitUntil(() => history.mock.calls.length === 2);
+		} finally {
+			wrapper.unmount();
+		}
+	});
 	it("a version that lands while the history is first loading is shown, not lost", async () => {
 		const row = await signedRow(nextMessageId(), "edited meanwhile", {});
 		deliverShape(row);
