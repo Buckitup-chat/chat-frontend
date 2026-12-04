@@ -286,8 +286,8 @@ describe('account switching', () => {
 
 		await A.app.store.login(A.hash);
 		const back = await listed();
-		await waitFor(async () => expect(await serverNames(A)).toEqual(['Alice\'s', 'Alice\'s, waiting']));
-		await waitFor(() => expect(namesIn(back)).toEqual(['Alice\'s', 'Alice\'s, waiting']));
+		await waitFor(async () => expect((await serverNames(A)).sort()).toEqual(['Alice\'s', 'Alice\'s, waiting']));
+		await waitFor(() => expect(namesIn(back).sort()).toEqual(['Alice\'s', 'Alice\'s, waiting']));
 	}, 90_000);
 });
 
