@@ -466,7 +466,7 @@ const replaySend = (account: string, signingKey: SigningKeySource) => async (mut
 		return await sendMutationsWithRetry(mutations, key, {
 			retries: 0,
 			networkRetries: 0,
-			...(signer ? { confirmApplied: derivedRowAppliedOnServer } : {}),
+			...(signer && entry?.signer ? { confirmApplied: (mutation: MutationLike) => derivedRowAppliedOnServer(mutation, entry.signer) } : {}),
 		});
 	} finally {
 		// A derived key is a copy made for this request (sessionIdentities.ts).
@@ -515,7 +515,7 @@ export async function serverHoldsCard(userHash: string): Promise<boolean> {
 // account's store, the entry's own (coordinator.ts reconcileAccepted).
 const senderHooks = {
 	reconcile: async (mutations: unknown[], result?: unknown, entry?: OutboxEntry) => {
-		await reconcileAccepted(mutations, result, entry?.signer ? { derived: true, account: entry.userHash } : {});
+		await reconcileAccepted(mutations, result, entry?.signer ? { derived: true, signer: entry.signer, account: entry.userHash } : {});
 		// The notes identity's card is on the server: reads parked for it can open their sessions now.
 		if (entry?.signer?.kind === 'notes' && entry.relation === 'user_cards') notesReadAccessChanged();
 	},

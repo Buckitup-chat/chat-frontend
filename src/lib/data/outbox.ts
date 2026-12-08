@@ -108,7 +108,15 @@ export interface ApprovalHold {
  * is the shape name; a derived identity's is `<signer>:<shape>`.
  */
 export const approvalScopeOf = (signer: DerivedSigner | undefined, shape: string): string =>
-	signer ? `${signer.kind === 'notes' ? 'notes' : `note-peer.${signer.noteId}`}:${shape}` : shape;
+	signer ? `${signerScope(signer)}:${shape}` : shape;
+
+const signerScope = (signer: DerivedSigner): string => {
+	switch (signer.kind) {
+		case 'notes': return 'notes';
+		case 'note-peer': return `note-peer.${signer.noteId}`;
+		case 'persona': return `persona.${signer.index}`;
+	}
+};
 
 /** Whether an approval scope is a derived identity's, not the account's. */
 export const isDerivedApprovalScope = (scope: string): boolean => scope.includes(':');

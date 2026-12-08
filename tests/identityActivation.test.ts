@@ -38,6 +38,12 @@ const contactHashes = (store: Client['app']['store']) => Object.keys(store.conta
 /** The card the app shows as the active identity. */
 const shown = (store: Client['app']['store']) => (store.currentUser as { user_hash?: string; name?: string } | null) ?? {};
 
+// How long a test waits for an operation to reach the step it holds: a full
+// suite run on a loaded machine is far slower than one file alone.
+const HELD = { timeout: 15_000, interval: 50 };
+// Every case starts by registering two accounts: seconds alone, far more in a full parallel run.
+vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
+
 /** A step held until `release`: `reached` once the operation waits on it. */
 type Hold = { release: () => void; reached: () => boolean };
 const holdOf = (): Hold & { wait: () => Promise<void>; arrive: () => void } => {
@@ -189,7 +195,7 @@ describe('activating an identity', () => {
 		await store.saveContact(OWNER, { name: 'Alice\'s contact' });
 
 		await store.activateIdentity(backupS);
-		await vi.waitFor(() => expect(shown(store).name).toBe('Sam'));
+		await vi.waitFor(() => expect(shown(store).name).toBe('Sam'), HELD);
 		expect(contactHashes(store)).toEqual([]);
 		expect(await manager.loadContacts()).toEqual([]);
 		expect(manager.notesUserHash).not.toBe(alicesNotes);
@@ -197,7 +203,7 @@ describe('activating an identity', () => {
 		await store.saveContact('u_' + 'f'.repeat(128), { name: 'Sam\'s contact' });
 
 		await store.returnToMaster();
-		await vi.waitFor(() => expect(contactHashes(store)).toEqual([OWNER]));
+		await vi.waitFor(() => expect(contactHashes(store)).toEqual([OWNER]), HELD);
 		expect((await manager.loadContacts()).map((c: { name: string }) => c.name)).toEqual(['Alice\'s contact']);
 		expect(manager.notesUserHash).toBe(alicesNotes);
 		expect(shown(store).name).toBe('Alice');
@@ -446,7 +452,7 @@ describe('an operation overlapping a switch', () => {
 		// the master's guardian seed is read from its vault: held there
 		const seedRead = holdVaultRead(A, 'meta_seed');
 		const exporting = settledOf(store.exportBackup());
-		await vi.waitFor(() => expect(seedRead.reached()).toBe(true));
+		await vi.waitFor(() => expect(seedRead.reached()).toBe(true), HELD);
 		await store.activateIdentity(backupS);
 		await store.returnToMaster();
 		seedRead.release();
@@ -465,7 +471,7 @@ describe('an operation overlapping a switch', () => {
 		// the identity's card is on its way to the server
 		const card = holdNextIngest();
 		const switching = settledOf(store.activateIdentity(backupS));
-		await vi.waitFor(() => expect(card.reached()).toBe(true));
+		await vi.waitFor(() => expect(card.reached()).toBe(true), HELD);
 		await store.logout();
 		card.release();
 
@@ -485,7 +491,7 @@ describe('an operation overlapping a switch', () => {
 		const alicesPkey = (await (await em()).exportVaultKeys()).sign_pkey;
 		const card = holdNextIngest();
 		const switching = settledOf(store.activateIdentity(backupS));
-		await vi.waitFor(() => expect(card.reached()).toBe(true));
+		await vi.waitFor(() => expect(card.reached()).toBe(true), HELD);
 		await store.login(A.hash);
 		card.release();
 
@@ -503,7 +509,7 @@ describe('an operation overlapping a switch', () => {
 		// the return reads the master's keys from its vault: held there
 		const keysRead = holdVaultRead(A, 'sign_skey');
 		const returning = settledOf(store.returnToMaster());
-		await vi.waitFor(() => expect(keysRead.reached()).toBe(true));
+		await vi.waitFor(() => expect(keysRead.reached()).toBe(true), HELD);
 		await store.login(A.hash);
 		keysRead.release();
 
@@ -517,7 +523,7 @@ describe('an operation overlapping a switch', () => {
 		const alicesPkey = (await manager.exportVaultKeys()).sign_pkey;
 		const count = await holdIntentScans();
 		const switching = settledOf(store.activateIdentity(backupS));
-		await vi.waitFor(() => expect(count.reached()).toBe(true));
+		await vi.waitFor(() => expect(count.reached()).toBe(true), HELD);
 		await new Promise((resolve) => setTimeout(resolve, 50));
 		await store.login(A.hash);
 		count.release();
@@ -537,7 +543,7 @@ describe('an operation overlapping a switch', () => {
 		await store.activateIdentity(backupS);
 		const count = await holdIntentScans();
 		const returning = settledOf(store.returnToMaster());
-		await vi.waitFor(() => expect(count.reached()).toBe(true));
+		await vi.waitFor(() => expect(count.reached()).toBe(true), HELD);
 		await new Promise((resolve) => setTimeout(resolve, 50));
 		await store.login(A.hash);
 		count.release();
@@ -555,7 +561,7 @@ describe('an operation overlapping a switch', () => {
 		await store.activateIdentity(backupS);
 		const keysRead = holdVaultRead(A, 'sign_skey');
 		const returning = settledOf(store.returnToMaster());
-		await vi.waitFor(() => expect(keysRead.reached()).toBe(true));
+		await vi.waitFor(() => expect(keysRead.reached()).toBe(true), HELD);
 		await store.logout();
 		keysRead.release();
 

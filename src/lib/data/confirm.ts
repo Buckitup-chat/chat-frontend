@@ -10,6 +10,7 @@ import { getDialogCollections, getUserCardsCollection, getUserStorageCollection 
 import { toBytes } from '@buckitup/pq-client/signature';
 import { wireBool } from '@buckitup/pq-client/rows';
 import { markSignedRows } from './noteDialogs';
+import type { DerivedSigner } from './sessionIdentities';
 import { verifyUserCard } from '@buckitup/pq-client/verifyCard';
 import type { UserCardRow } from '@buckitup/pq-client/types';
 
@@ -105,12 +106,13 @@ export async function mutationAppliedOnServer(mutation: MutationLike, opts: { at
  * every device wraps the same sender_msg_key, derived from the note, so any
  * verified live row of the same author to the same peer carries what this one
  * would. Any other change of a key — its deletion above all — stands only as
- * the exact row.
+ * the exact row. A persona's card counts the same way; whose it is, the
+ * creation decides from the server's row (EncryptionManagerPQ.createPersona).
  */
-export async function derivedRowAppliedOnServer(mutation: MutationLike): Promise<boolean> {
-	// A derived identity's dialog row is a note's: its dialog is read as a
-	// note's, even on a reload's replay before any note is opened (noteDialogs.ts).
-	markSignedRows([mutation], true);
+export async function derivedRowAppliedOnServer(mutation: MutationLike, signer: DerivedSigner = { kind: 'notes' }): Promise<boolean> {
+	// A note identity's dialog row is a note's: its dialog is read as a note's,
+	// even on a reload's replay before any note is opened (noteDialogs.ts).
+	markSignedRows([mutation], signer);
 	const relation = mutation.syncMetadata?.relation;
 	if (relation === 'user_cards') {
 		return rowStandsOnServer(mutation, (remote) => verifyUserCard(remote as UserCardRow).status === 'verified');

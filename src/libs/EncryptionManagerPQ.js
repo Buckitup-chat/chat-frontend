@@ -8,7 +8,14 @@ import { ml_kem1024 } from '@noble/post-quantum/ml-kem.js';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils';
 import { arrayToBase64, decodeHexOrBase64 } from './enigma';
-import { drainPendingWrites, resumePendingWrites, stopDrainLoop, deliverStoredWrite, IngestError, DurabilityError } from '@/lib/data/ingest';
+import { drainPendingWrites, resumePendingWrites, stopDrainLoop, deliverStoredWrite, IngestError, DurabilityError, sendMutationsAndAwaitShape } from '@/lib/data/ingest';
+import { accountPersonas, derivePersona, wipePersona } from '@buckitup/pq-client/personas';
+import { toBytes } from '@buckitup/pq-client/signature';
+import { rowMutation } from '@buckitup/pq-client/rows';
+import { nextOwnerTimestamp } from '@/lib/data/time';
+import {
+  PERSONAS_SLOT, PersonaReadUnavailableError, entriesOf, lowestFreeIndex, personasPatch, readServerCard, scanPersonaCards,
+} from '@/lib/personas/personas';
 import {
   storeUserCardIntentUnderLock, storeCardIntentUnderLock, withCardLock, decideCardConstruction, acceptedCardTimestamp,
   BootstrapCardRejectedError, CardAuthoringBlockedError, freshestOwnCard,
@@ -28,7 +35,7 @@ import { writeIdentityKeys } from '@buckitup/pq-client/vault';
 import { deriveStorageKey, openJson, sealJson } from '@buckitup/pq-client/storage';
 import {
   startLeaderElection, stopLeaderElection, currentSessionUserHash, onOutboxWake, onOutboxChange, awaitServerAccepted, awaitDeliveryVerdict,
-  currentSessionToken, sameSessionToken, pendingEntries,
+  currentSessionToken, sameSessionToken, pendingEntries, pendingCardWrites, discardEntry,
 } from '@/lib/data/outbox';
 import { recoverIntents, signAndDispatchIntent } from '@/lib/data/intentRecovery';
 import { intentsOf } from '@/lib/data/intents';
@@ -112,6 +119,29 @@ const takeIdentityActive = () => {
 };
 
 const base64Bytes = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
+
+// Shapes carry binary columns without base64 padding: compare the bytes (invariant 5a).
+const sameBinary = (a, b) => {
+  try {
+    const x = toBytes(a);
+    const y = toBytes(b);
+    return x.length === y.length && x.every((byte, i) => byte === y[i]);
+  } catch {
+    return false;
+  }
+};
+
+// Two devices may decide on the same free index; the one whose card the
+// server holds keeps it, and the other moves on. Bounded, so a server that
+// keeps answering with someone else's cards ends the creation.
+const MAX_PERSONA_CLAIMS = 16;
+
+export class PersonaCardPendingError extends Error {
+  constructor() {
+    super('This persona\'s card is not on the server yet, so it cannot be opened. It goes out by itself once the server has an owner.');
+    this.name = 'PersonaCardPendingError';
+  }
+}
 
 /**
  * The session keys of an identity from its card and its keys as a backup
@@ -914,6 +944,12 @@ export class EncryptionManagerPQ extends EventTarget {
 
   // Each key is a fresh copy the sender wipes after the request.
   #derivedSigner(userHash, signer) {
+    if (signer.kind === 'persona') {
+      return {
+        userHash: this.#personaUserHash(userHash, signer.index),
+        signingKey: async () => this.#withPersona(userHash, signer.index, (persona) => persona.signSkey.slice()),
+      };
+    }
     const notes = this.#openNotes(userHash);
     if (signer.kind === 'notes') {
       return { userHash: notes.identity.userHash, signingKey: async () => this.#openNotes(userHash).identity.signSkey.slice() };
@@ -1001,18 +1037,24 @@ export class EncryptionManagerPQ extends EventTarget {
   }
 
   /** The card of a derived identity of the open account (sessionIdentities.ts): its signer, its user_hash, and the row signed for a timestamp. */
-  derivedCard(given) {
+  // `name`: a persona's card carries the name the person gave it.
+  derivedCard(given, { name = '' } = {}) {
     // A malformed signer stored with a queued write would be a corrupt record of the account's outbox.
     if (!isDerivedSigner(given)) throw new TypeError('derivedCard: not a derived signer');
     // A copy: the card stays the identity it was made for, whatever becomes of the caller's object.
     /** @type {import('@/lib/data/sessionIdentities').DerivedSigner} */
-    const signer = given.kind === 'notes' ? { kind: 'notes' } : { kind: 'note-peer', noteId: given.noteId };
+    const signer = given.kind === 'notes' ? { kind: 'notes' }
+      : given.kind === 'persona' ? { kind: 'persona', index: given.index }
+        : { kind: 'note-peer', noteId: given.noteId };
     const account = this.#currentUserHash;
     return {
       signer,
       userHash: this.#derivedSigner(account, signer).userHash,
       // Signed when asked, and only while its account is open.
       row: (ownerTimestamp) => {
+        if (signer.kind === 'persona') {
+          return this.#withPersona(account, signer.index, (persona) => signedUserCard({ ...persona, cardName: name }, ownerTimestamp, name));
+        }
         const open = this.#openNotes(account);
         if (signer.kind === 'notes') return signedUserCard(open.identity, ownerTimestamp);
         const peer = open.peer(signer.noteId);
@@ -1367,6 +1409,336 @@ export class EncryptionManagerPQ extends EventTarget {
   async unsentWriteCount() {
     const owner = this.#currentUserHash;
     return owner ? this.#unsentWriteCount(owner) : 0;
+  }
+
+  // ---------- personas (task-subaccounts-client.md § Personas) ----------
+  //
+  // Derived from the master's keys and an index, and listed in its
+  // `personas` slot. No persona key is kept: each use derives what it needs
+  // and wipes it. The slot is written, and a new persona's card published,
+  // only while the master is the active identity.
+
+  // The personas of `account`, the open session's, derived from its keys.
+  #withPersonaFamily(account, use) {
+    if (!account || this.#currentUserHash !== account || !(this.#signSkey instanceof Uint8Array) || !(this.#cryptSkey instanceof Uint8Array)) {
+      throw new VaultLockedError('a persona needs its account open on this device');
+    }
+    const family = accountPersonas({ signSkey: this.#signSkey, cryptSkey: this.#cryptSkey });
+    try {
+      return use(family);
+    } finally {
+      family.wipe();
+    }
+  }
+
+  #personaUserHash(account, index) {
+    return this.#withPersonaFamily(account, (family) => family.userHash(index));
+  }
+
+  #withPersona(account, index, use) {
+    return this.#withPersonaFamily(account, (family) => {
+      const persona = family.persona(index);
+      try {
+        return use(persona);
+      } finally {
+        wipePersona(persona);
+      }
+    });
+  }
+
+  // The master's open session for a persona operation, and its fence.
+  #masterPersonaSession(step) {
+    const owner = this.#currentUserHash;
+    if (!owner || owner !== this.#masterUserHash || !this.#signSkey || !this.#cryptSkey) {
+      throw new Error('Personas are managed from the account your passkey opens. Return to it first.');
+    }
+    return { owner, assertCurrent: this.#sessionFence(step) };
+  }
+
+  // One persona change at a time for an account: in this tab, and across tabs where the browser has locks.
+  #personaChain = Promise.resolve();
+
+  #personaWork(owner, run) {
+    const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
+    const locked = () => (locks ? locks.request(`personas:${owner}`, run) : run());
+    const next = this.#personaChain.then(locked, locked);
+    this.#personaChain = next.catch(() => {});
+    return next;
+  }
+
+  /** The user_hash of the open master's persona `index`. */
+  personaUserHash(index) {
+    const { owner } = this.#masterPersonaSession('persona');
+    return this.#personaUserHash(owner, index);
+  }
+
+  /**
+   * The master's `personas` slot as this device can prove it: `found` with
+   * its entries, `absent` only when its absence is proven, `unavailable`
+   * when it is not.
+   */
+  async readPersonasSlot() {
+    const { owner, assertCurrent } = this.#masterPersonaSession('personas slot');
+    const address = await this.#provenSlotAddress(PERSONAS_SLOT, owner, assertCurrent);
+    if (address.kind === 'unavailable') return { kind: 'unavailable', reason: address.reason };
+    if (address.kind === 'undecryptable' || address.kind === 'invalid') {
+      throw new Error(`The personas list cannot be read (${address.reason ?? 'it does not decrypt'}); nothing was changed`, { cause: address.error });
+    }
+    if (address.kind === 'none') return { kind: 'absent' };
+    const slot = await this.#provenSlotRow(owner, address.uuid, assertCurrent);
+    if (slot.state === 'unavailable') return { kind: 'unavailable', reason: `the personas slot: ${slot.reason}` };
+    if (slot.state === 'absent') return { kind: 'absent' };
+    const value = await this.#decryptJson(slot.row.value_b64);
+    assertCurrent();
+    return { kind: 'found', entries: entriesOf(value) };
+  }
+
+  /**
+   * Creates a persona named `name`: at the lowest index free in both the
+   * slot and the server's cards, its card published through the owner check
+   * derived cards pass, then its entry saved in the slot. Online only. A
+   * creation stopped part way is finished by the next call, which then
+   * returns that persona (`resumed`) instead of making another. Resolves with
+   * `card`: 'published', or 'awaiting' while it waits in the outbox (for the
+   * server's owner, say).
+   */
+  createPersona(name) {
+    const label = String(name ?? '').trim();
+    if (!label) throw new Error('A persona needs a name.');
+    const { owner, assertCurrent } = this.#masterPersonaSession('persona creation');
+    return this.#personaWork(owner, () => this.#createPersona(owner, label, assertCurrent));
+  }
+
+  #pendingPersonaKey(owner) {
+    return `pending-persona|${owner}`;
+  }
+
+  async #createPersona(owner, name, assertCurrent) {
+    const pending = (await kvGet(this.#pendingPersonaKey(owner))) ?? null;
+    assertCurrent();
+    if (pending) return { ...(await this.#runPersonaCreation(owner, pending, assertCurrent)), resumed: true };
+    const start = { name, created_at: Math.floor(Date.now() / 1000) };
+    return { ...(await this.#runPersonaCreation(owner, start, assertCurrent)), resumed: false };
+  }
+
+  // Runs a creation until the server's verified card shows whose its index
+  // is. Its marker stays until then: a creation that waits in the outbox, for
+  // the server's owner say, or that stops part way, is taken up again by the
+  // next creation or list read. Only a card shown to be this creation's makes
+  // a slot entry; an index another device claimed stays that device's
+  // persona, and this creation goes on, under its own name, at a free index.
+  async #runPersonaCreation(owner, start, assertCurrent) {
+    const pendingKey = this.#pendingPersonaKey(owner);
+    const slot = await this.readPersonasSlot();
+    assertCurrent();
+    if (slot.kind === 'unavailable') throw new PersonaReadUnavailableError('the personas list', slot.reason);
+    const skipped = new Set(slot.kind === 'found' ? slot.entries.keys() : []);
+    const userHashOf = (index) => this.#personaUserHash(owner, index);
+    let pending = start.row ? start : null;
+    for (let attempt = 0; attempt < MAX_PERSONA_CLAIMS; attempt++) {
+      if (!pending) {
+        const index = await lowestFreeIndex(skipped, userHashOf, readServerCard);
+        assertCurrent();
+        const row = this.derivedCard({ kind: 'persona', index }, { name: start.name }).row(nextOwnerTimestamp());
+        pending = { index, name: start.name, created_at: start.created_at, row };
+        // Replaces a marker for an index lost to another device: until here, that one stood.
+        await kvSet(pendingKey, pending, owner);
+        assertCurrent();
+      }
+      const claim = await this.#claimPersonaCard(owner, pending, assertCurrent);
+      const made = { index: pending.index, userHash: pending.row.user_hash, name: pending.name, created_at: pending.created_at };
+      if (claim === 'taken') {
+        skipped.add(pending.index);
+        pending = null;
+        continue;
+      }
+      if (claim === 'awaiting') return { ...made, card: 'awaiting', slot: 'pending' };
+      const saved = await this.saveSlotJson(PERSONAS_SLOT, personasPatch({ [made.index]: { name: made.name, created_at: made.created_at } }));
+      assertCurrent();
+      await kvDelete(pendingKey);
+      return { ...made, card: 'published', slot: saved.status };
+    }
+    throw new Error('No free persona index could be claimed; try again.');
+  }
+
+  // Whether the card the pending creation signed is the server's: 'ours'
+  // once the server holds it, verified; 'taken' when it holds any other row
+  // for the index, and then this creation's queued card is dropped;
+  // 'awaiting' while it holds none and ours waits in the outbox.
+  async #claimPersonaCard(owner, pending, assertCurrent) {
+    const signer = { kind: 'persona', index: pending.index };
+    const userHash = pending.row.user_hash;
+    const dropQueued = async () => {
+      for (const entry of await pendingCardWrites(owner, userHash)) await discardEntry(entry.id);
+    };
+    const onServer = async () => {
+      const card = await readServerCard(userHash);
+      assertCurrent();
+      if (card.kind === 'unavailable') throw new PersonaReadUnavailableError(`the card of persona ${pending.index}`, card.error);
+      if (card.kind === 'absent') return 'absent';
+      if (card.verified && sameBinary(card.row.sign_b64, pending.row.sign_b64)) return 'ours';
+      await dropQueued();
+      return 'taken';
+    };
+    const before = await onServer();
+    if (before !== 'absent') return before;
+    if ((await pendingCardWrites(owner, userHash)).length) return 'awaiting';
+    assertCurrent();
+    const handle = await sendMutationsAndAwaitShape(
+      [rowMutation('user_cards', pending.row, 'insert')],
+      this.#signingKeyOf(owner),
+      { signer },
+    );
+    if (handle.held) {
+      // Held for the server's owner, or for a conflict: the server says whose card it holds, if any.
+      const now = await onServer();
+      return now === 'absent' ? 'awaiting' : now;
+    }
+    const outcome = await handle.acceptance;
+    assertCurrent();
+    if (outcome.kind !== 'accepted') throw new Error(`The persona's card was not accepted: ${outcome.kind === 'rejected' ? outcome.error : outcome.kind}`);
+    const after = await onServer();
+    if (after === 'absent') throw new PersonaReadUnavailableError(`the card of persona ${pending.index}, accepted and not shown yet`);
+    return after;
+  }
+
+  /** Renames persona `index`: its public card and its slot entry, card first. */
+  renamePersona(index, name) {
+    const label = String(name ?? '').trim();
+    if (!label) throw new Error('A persona needs a name.');
+    const { owner, assertCurrent } = this.#masterPersonaSession('persona rename');
+    return this.#personaWork(owner, async () => {
+      const entry = await this.#listedPersona(index, assertCurrent);
+      const signer = { kind: 'persona', index };
+      const handle = await sendMutationsAndAwaitShape(
+        [rowMutation('user_cards', this.derivedCard(signer, { name: label }).row(nextOwnerTimestamp()), 'update')],
+        this.#signingKeyOf(owner),
+        { signer },
+      );
+      if (!handle.held) {
+        const outcome = await handle.acceptance;
+        if (outcome.kind !== 'accepted') throw new Error(`The persona's new name was not accepted: ${outcome.kind === 'rejected' ? outcome.error : outcome.kind}`);
+      }
+      assertCurrent();
+      await this.saveSlotJson(PERSONAS_SLOT, personasPatch({ [index]: { ...entry, name: label } }));
+      assertCurrent();
+      return { index, ...entry, name: label, card: handle.held ? 'awaiting' : 'published' };
+    });
+  }
+
+  /** Hides persona `index` from the switcher, or shows it again; its index stays taken. */
+  setPersonaHidden(index, hidden) {
+    const { owner, assertCurrent } = this.#masterPersonaSession('persona visibility');
+    return this.#personaWork(owner, async () => {
+      const entry = await this.#listedPersona(index, assertCurrent);
+      const next = { name: entry.name, created_at: entry.created_at, ...(hidden ? { hidden: true } : {}) };
+      await this.saveSlotJson(PERSONAS_SLOT, personasPatch({ [index]: next }));
+      assertCurrent();
+      return { index, ...next };
+    });
+  }
+
+  async #listedPersona(index, assertCurrent) {
+    const slot = await this.readPersonasSlot();
+    assertCurrent();
+    if (slot.kind === 'unavailable') throw new PersonaReadUnavailableError('the personas list', slot.reason);
+    const entry = slot.kind === 'found' ? slot.entries.get(index) : undefined;
+    if (!entry) throw new Error(`Persona ${index} is not in the list.`);
+    return entry;
+  }
+
+  /**
+   * The master's personas: its slot's entries, or, when the slot is proven
+   * absent, those its cards give back (scanPersonaCards). A scan that ends
+   * on the absences writes what it found to the slot; one a read cut short
+   * writes nothing and says so (`complete: false`). A creation still pending
+   * is taken up first (#runPersonaCreation); while it waits, it is returned
+   * as `pending`, not listed.
+   */
+  loadPersonas() {
+    const { owner, assertCurrent } = this.#masterPersonaSession('personas');
+    return this.#personaWork(owner, async () => {
+      const pending = await this.#settlePendingPersona(owner, assertCurrent);
+      const slot = await this.readPersonasSlot();
+      assertCurrent();
+      if (slot.kind === 'unavailable') return { state: 'unavailable', reason: slot.reason, personas: [], pending };
+      const userHashOf = (index) => this.#personaUserHash(owner, index);
+      const listed = (entries) => [...entries].map(([index, entry]) => ({ index, userHash: userHashOf(index), ...entry }));
+      if (slot.kind === 'found') return { state: 'listed', personas: listed(slot.entries), pending };
+      const scan = await scanPersonaCards(userHashOf, readServerCard);
+      assertCurrent();
+      const at = Math.floor(Date.now() / 1000);
+      const entries = new Map([...scan.found].map(([index, name]) => [index, { name, created_at: at }]));
+      if (scan.complete && entries.size) {
+        await this.saveSlotJson(PERSONAS_SLOT, personasPatch(Object.fromEntries(entries)));
+        assertCurrent();
+      }
+      return { state: scan.complete ? 'recovered' : 'incomplete', personas: listed(entries), pending };
+    });
+  }
+
+  // The creation still pending, if any, taken up: null once it is done (or
+  // there was none), else what it is waiting with. One the server cannot be
+  // asked about now stays as it is, for the next read.
+  async #settlePendingPersona(owner, assertCurrent) {
+    const pending = (await kvGet(this.#pendingPersonaKey(owner))) ?? null;
+    assertCurrent();
+    if (!pending) return null;
+    try {
+      const made = await this.#runPersonaCreation(owner, pending, assertCurrent);
+      return made.card === 'awaiting' ? made : null;
+    } catch (e) {
+      if (!(e instanceof PersonaReadUnavailableError)) throw e;
+      return { index: pending.index, userHash: pending.row.user_hash, name: pending.name, created_at: pending.created_at, card: 'unconfirmed' };
+    }
+  }
+
+  /**
+   * Makes the master's persona `index` the active identity (activateIdentity),
+   * from whichever identity is active: its keys are derived from the master's
+   * open vault. Its card must be on the server already — activation would
+   * otherwise publish it as the persona itself, past the owner check.
+   */
+  activatePersona(index, name) {
+    return this.#serialized(async () => {
+      const vault = this.#currentVault;
+      const master = this.#masterUserHash;
+      if (!vault || !master || !this.isAuth) throw new Error('Sign in to your account before switching identities.');
+      // Pinned before the first read: a login or logout while the vault or
+      // the server is read leaves this switch nothing to act on.
+      const ours = this.#switchFence(vault);
+      const stillOurs = () => {
+        if (!ours() || this.#masterUserHash !== master) throw new SessionFencedError('The account was closed or signed in again while the persona was opening.');
+      };
+      const masterCard = this.#localUserCards.find((card) => card.user_hash === master);
+      const parent = await this.#readVaultKeys(vault);
+      try {
+        stillOurs();
+        if (!masterCard || !this.#signKeyMatchesIdentity(parent.signSkey, masterCard)) throw new SessionFencedError('The account changed while the persona was opening.');
+        const persona = derivePersona({ signSkey: parent.signSkey, cryptSkey: parent.cryptSkey }, index);
+        try {
+          const identity = { ...cardKeyFields(persona), name: String(name ?? '') };
+          const card = await readServerCard(identity.user_hash);
+          stillOurs();
+          if (card.kind === 'unavailable') throw new PersonaReadUnavailableError(`the card of persona ${index}`, card.error);
+          if (card.kind !== 'found' || !card.verified) throw new PersonaCardPendingError();
+          // No await between this check and the activation, which pins the session again itself.
+          stillOurs();
+          return await this.#activateIdentity(identity, {
+            sign_skey: arrayToBase64(persona.signSkey),
+            crypt_skey: arrayToBase64(persona.cryptSkey),
+            contact_skey: bytesToHex(persona.contactSkey),
+            evm_skey: bytesToHex(persona.evmSkey),
+            meta_seed: bytesToHex(persona.metaSeed),
+          });
+        } finally {
+          wipePersona(persona);
+        }
+      } finally {
+        parent.signSkey?.fill?.(0);
+        parent.cryptSkey?.fill?.(0);
+      }
+    });
   }
 
   async #unsentWriteCount(userHash) {
@@ -2432,14 +2804,18 @@ export class EncryptionManagerPQ extends EventTarget {
   }
 
   /**
-   * Where the account record says the notes slot is: `named` with its uuid,
+   * Where the account record says slot `name` is: `named` with its uuid,
    * `none` when the record is proven to name none (or there is no record),
    * `unavailable` when the record is not proven, `undecryptable` when it does
    * not decrypt, `invalid` when it is not a record, its slot map is not a map,
-   * or the address it gives the notes slot is not a slot address. Only `none`
+   * or the address it gives the slot is not a slot address. Only `none`
    * is an absence.
    */
   async #notesSlotAddress(userHash, assertCurrent, opts = {}) {
+    return this.#provenSlotAddress(NOTES_SLOT, userHash, assertCurrent, opts);
+  }
+
+  async #provenSlotAddress(name, userHash, assertCurrent, opts = {}) {
     const root = await this.#provenSlotRow(userHash, this.#rootSlotUuid(), assertCurrent, opts);
     if (root.state === 'unavailable') return { kind: 'unavailable', reason: `the account record: ${root.reason}` };
     if (root.state === 'absent') return { kind: 'none' };
@@ -2455,9 +2831,9 @@ export class EncryptionManagerPQ extends EventTarget {
     const slots = record.slots;
     if (slots === undefined) return { kind: 'none' };
     if (!isMap(slots)) return { kind: 'invalid', reason: 'the account record\'s slot map is not a map' };
-    if (!Object.hasOwn(slots, NOTES_SLOT)) return { kind: 'none' };
-    const uuid = slots[NOTES_SLOT];
-    if (typeof uuid !== 'string' || !SLOT_UUID.test(uuid)) return { kind: 'invalid', reason: 'the account record gives the notes slot an address that is not a slot address' };
+    if (!Object.hasOwn(slots, name)) return { kind: 'none' };
+    const uuid = slots[name];
+    if (typeof uuid !== 'string' || !SLOT_UUID.test(uuid)) return { kind: 'invalid', reason: `the account record gives the ${name} slot an address that is not a slot address` };
     return { kind: 'named', uuid };
   }
 

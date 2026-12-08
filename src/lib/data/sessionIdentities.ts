@@ -12,16 +12,26 @@
 // that identity's key from the account's keys then.
 import { VaultLockedError } from './keyCustody';
 import { isNoteId } from '@buckitup/pq-client/notes';
+import { isPersonaIndex } from '@buckitup/pq-client/personas';
 
-/** Which identity derived from the account signs a write. */
-export type DerivedSigner = { kind: 'notes' } | { kind: 'note-peer'; noteId: string };
+/**
+ * Which identity derived from the account signs a write: its notes identity,
+ * a note's peer, or one of its personas, whose card the account publishes
+ * when it creates it (task-subaccounts-client.md § Personas).
+ */
+export type DerivedSigner = { kind: 'notes' } | { kind: 'note-peer'; noteId: string } | { kind: 'persona'; index: number };
 
 export const isDerivedSigner = (v: unknown): v is DerivedSigner => {
 	if (!v || typeof v !== 'object') return false;
-	const s = v as { kind?: unknown; noteId?: unknown };
+	const s = v as { kind?: unknown; noteId?: unknown; index?: unknown };
 	if (s.kind === 'notes') return Object.keys(s).length === 1;
+	if (s.kind === 'persona') return isPersonaIndex(s.index) && Object.keys(s).length === 2;
 	return s.kind === 'note-peer' && isNoteId(s.noteId) && Object.keys(s).length === 2;
 };
+
+/** Whether a signer is one of a note's identities, which the Notes rules apply to. */
+export const isNoteSigner = (signer: { kind?: unknown } | null | undefined): boolean =>
+	signer?.kind === 'notes' || signer?.kind === 'note-peer';
 
 export interface ResolvedSigner {
 	userHash: string;

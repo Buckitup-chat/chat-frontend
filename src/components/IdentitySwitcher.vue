@@ -25,20 +25,78 @@
 					data-test="identity-return-master" @click="returnToMaster">Return</button>
 			</li>
 		</ul>
+
+		<section v-if="$userPQ.masterUserHash" class="_personas" data-test="personas">
+			<div class="ui-small ui-secondary _heading">Personas of {{ masterName }}</div>
+			<div v-if="personas.state === 'loading'" class="ui-small ui-secondary" data-test="personas-loading">Reading your personas…</div>
+			<div v-else-if="personas.state === 'incomplete'" class="ui-small _waiting" data-test="personas-incomplete">
+				Some personas could not be checked: the server did not answer. Open this again when you are online.
+			</div>
+			<div v-else-if="personas.state === 'unavailable'" class="ui-small _waiting" data-test="personas-unavailable">
+				Your personas cannot be read now. Open this again when you are online.
+			</div>
+			<div v-else-if="personas.state === 'error'" class="ui-small _waiting" data-test="personas-error">{{ personas.error }}</div>
+			<div v-else-if="personas.state === 'recovered' && personas.visible.length" class="ui-small ui-secondary" data-test="personas-recovered">
+				Your personas were found again from their cards.
+			</div>
+
+			<div v-if="personas.pending" class="ui-small _waiting" data-test="persona-pending">
+				{{ personas.pending.name }} is being created: its card goes out once the server has an owner, and it can be opened after that.
+			</div>
+
+			<ul v-if="personas.visible.length" class="_list">
+				<li v-for="persona in personas.visible" :key="persona.index" class="_row" data-test="persona-row">
+					<div class="_text">
+						<div class="_row-name">{{ persona.name || shortUserId(persona.userHash) }}</div>
+						<div v-if="persona.userHash === $userPQ.currentUserHash" class="ui-small ui-secondary" data-test="persona-active">Acting as this persona</div>
+						<div v-else-if="waitingOf(persona.userHash)" class="ui-small _waiting" data-test="identity-waiting">
+							Waiting to send · {{ waitingOf(persona.userHash) }}
+						</div>
+					</div>
+					<button v-if="persona.userHash !== $userPQ.currentUserHash" type="button" class="btn btn-dark btn-sm" :disabled="busy"
+						data-test="persona-switch" @click="switchTo(persona)">Switch</button>
+					<template v-if="$userPQ.activeIsMaster">
+						<button type="button" class="btn btn-outline-dark btn-sm" :disabled="busy" data-test="persona-rename" @click="rename(persona)">Rename</button>
+						<button type="button" class="btn btn-outline-dark btn-sm" :disabled="busy" data-test="persona-hide" @click="setHidden(persona, true)">Hide</button>
+					</template>
+				</li>
+			</ul>
+
+			<template v-if="$userPQ.activeIsMaster">
+				<button v-if="personas.hidden.length" type="button" class="_link ui-small" data-test="personas-show-hidden" @click="showHidden = !showHidden">
+					{{ showHidden ? 'Hide hidden personas' : `Show hidden (${personas.hidden.length})` }}
+				</button>
+				<ul v-if="showHidden" class="_list">
+					<li v-for="persona in personas.hidden" :key="persona.index" class="_row" data-test="persona-hidden-row">
+						<div class="_text"><div class="_row-name ui-secondary">{{ persona.name || shortUserId(persona.userHash) }}</div></div>
+						<button type="button" class="btn btn-outline-dark btn-sm" :disabled="busy" data-test="persona-unhide" @click="setHidden(persona, false)">Show</button>
+					</li>
+				</ul>
+
+				<form class="_new" data-test="persona-new" @submit.prevent="create">
+					<input v-model="newName" class="form-control form-control-sm" maxlength="64" placeholder="New persona's name" data-test="persona-new-name" />
+					<button type="submit" class="btn btn-dark btn-sm" :disabled="busy || !newName.trim()" data-test="persona-create">New persona</button>
+				</form>
+			</template>
+		</section>
 	</div>
 </template>
 
 <script setup lang="ts">
 import { computed, inject, ref } from 'vue';
 import { userPQStore } from '@/store/userPQ.store';
+import { usePersonasStore, type PersonaView } from '@/store/personas.store';
 import { shortUserId } from '@/lib/shortUserId';
 
-type Swal = { fire: (options: Record<string, unknown>) => Promise<{ isConfirmed?: boolean }> };
+type Swal = { fire: (options: Record<string, unknown>) => Promise<{ isConfirmed?: boolean; value?: unknown }> };
 type LeftIdentity = { userHash: string; name: string; master: boolean; pendingWrites: number | null };
 
 const $userPQ = userPQStore();
+const personas = usePersonasStore();
 const $swal = inject<Swal | null>('$swal', null);
 const busy = ref(false);
+const newName = ref('');
+const showHidden = ref(false);
 const active = computed(() => $userPQ.currentUser as { user_hash: string; name?: string } | null);
 
 const masterName = computed(() => {
@@ -58,11 +116,56 @@ const rows = computed<LeftIdentity[]>(() => {
 	if (master && !$userPQ.activeIsMaster) {
 		list.push(left.find((entry) => entry.userHash === master) ?? { userHash: master, name: masterName.value, master: true, pendingWrites: null });
 	}
+	// A persona's waiting writes show on its own row below.
+	const personaHashes = new Set(personas.personas.map((p) => p.userHash));
 	for (const entry of left) {
-		if (entry.userHash !== master && entry.userHash !== $userPQ.currentUserHash && entry.pendingWrites) list.push(entry);
+		if (entry.userHash !== master && entry.userHash !== $userPQ.currentUserHash && entry.pendingWrites && !personaHashes.has(entry.userHash)) list.push(entry);
 	}
 	return list;
 });
+
+const waitingOf = (userHash: string): number => ($userPQ.leftIdentities as LeftIdentity[]).find((e) => e.userHash === userHash)?.pendingWrites ?? 0;
+
+const failed = (title: string, e: unknown) => $swal?.fire({ icon: 'error', title, text: (e as Error)?.message ?? String(e) });
+
+// One action at a time; a refusal is shown, never swallowed.
+const act = async (title: string, run: () => Promise<unknown>) => {
+	if (busy.value) return;
+	busy.value = true;
+	try {
+		await run();
+	} catch (e) {
+		failed(title, e);
+	} finally {
+		busy.value = false;
+	}
+};
+
+const switchTo = async (persona: PersonaView) => {
+	if (busy.value || !(await confirmLeaving())) return;
+	await act('Could not switch', () => personas.activate(persona));
+};
+
+const create = () => act('Could not create the persona', async () => {
+	const created = await personas.create(newName.value);
+	newName.value = '';
+	if (created.resumed) $swal?.fire({ icon: 'info', title: 'An earlier persona was finished', text: `${created.name} was being created when it stopped; it is ready now. Create the next one again.` });
+	else if (created.card === 'awaiting') $swal?.fire({ icon: 'info', title: 'Persona waiting for the server', text: `${created.name}'s card goes out once the server has an owner. It is listed, and can be opened, after that.` });
+});
+
+const rename = async (persona: PersonaView) => {
+	if (busy.value || !$swal) return;
+	const { isConfirmed, value } = await $swal.fire({
+		title: 'Rename persona', input: 'text', inputValue: persona.name, showCancelButton: true, confirmButtonText: 'Rename',
+		text: 'Contacts see the new name on this persona\'s card.',
+	});
+	const name = typeof value === 'string' ? value.trim() : '';
+	if (!isConfirmed || !name || name === persona.name) return;
+	await act('Could not rename the persona', () => personas.rename(persona.index, name));
+};
+
+const setHidden = (persona: PersonaView, hide: boolean) =>
+	act(hide ? 'Could not hide the persona' : 'Could not show the persona', () => personas.setHidden(persona.index, hide));
 
 const confirmLeaving = async (): Promise<boolean> => {
 	let unsent = 0;
@@ -154,6 +257,22 @@ const returnToMaster = async () => {
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
+}
+
+._personas {
+	display: flex;
+	flex-direction: column;
+	gap: var(--space-2);
+}
+
+._heading {
+	padding: 0 var(--space-3);
+}
+
+._new {
+	display: flex;
+	gap: var(--space-2);
+	padding: 0 var(--space-3);
 }
 
 ._waiting {
