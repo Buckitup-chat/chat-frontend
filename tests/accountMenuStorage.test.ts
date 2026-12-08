@@ -7,7 +7,7 @@ import { createPinia, setActivePinia } from 'pinia';
 import type { StorageEnv } from '@/lib/storageStatus';
 import { fakeStorageEnv as env } from './helpers/storageEnv';
 
-vi.mock('@/store/userPQ.store', () => ({ userPQStore: () => ({ currentUser: { name: 'Alice', user_hash: 'u_alice' } }) }));
+vi.mock('@/store/userPQ.store', () => ({ userPQStore: () => ({ currentUser: { name: 'Alice', user_hash: 'u_alice' }, currentUserHash: 'u_alice', masterUserHash: 'u_alice', activeIsMaster: true, leftIdentities: [], returnedAfterReload: false }) }));
 vi.mock('@/store/dialogs.store', () => ({ useDialogsStore: () => ({ alertingPeers: new Set() }) }));
 vi.mock('@/store/recoveryBackup.store', () => ({ BACKUP_SLOT: 'recovery_backup' }));
 vi.mock('@/libs/EncryptionManagerPQ', () => ({ EncryptionManagerPQ: {} }));

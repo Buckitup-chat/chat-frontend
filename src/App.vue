@@ -7,7 +7,7 @@
 
 	<QuarantinedWritesBanner v-if="$userPQ.currentUser" />
 	<AccessGateBanner v-if="$userPQ.currentUser" />
-	<PasskeyRecoveryReminder v-if="$userPQ.currentUser && !$restore.active" />
+	<PasskeyRecoveryReminder v-if="$userPQ.currentUser && $userPQ.activeIsMaster && !$restore.active" />
 	<RecoveryAlertBanner v-if="$userPQ.currentUser && !$restore.active" />
 	<RecoveryFinaleBanner v-if="$userPQ.currentUser && !$restore.active" />
 

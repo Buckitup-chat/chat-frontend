@@ -1,0 +1,162 @@
+<template>
+	<div v-if="active" class="identity-switcher" data-test="identity-switcher">
+		<div v-if="$userPQ.returnedAfterReload" class="_notice" role="status" data-test="identity-returned-notice">
+			<span>The page was reloaded, so you are back in {{ masterName }}.</span>
+			<button type="button" class="_link" data-test="identity-returned-dismiss" @click="$userPQ.dismissReturnedAfterReload()">OK</button>
+		</div>
+
+		<div class="_active" data-test="identity-active">
+			<div class="ui-small ui-secondary">Acting as</div>
+			<div class="ui-title-sm _name">{{ active.name }}</div>
+			<div class="ui-small ui-secondary" data-test="identity-active-role">
+				{{ $userPQ.activeIsMaster ? 'Your account on this device' : `An identity of ${masterName}` }}
+			</div>
+		</div>
+
+		<ul v-if="rows.length" class="_list">
+			<li v-for="row in rows" :key="row.userHash" class="_row" :data-test="row.master ? 'identity-row-master' : 'identity-row'">
+				<div class="_text">
+					<div class="_row-name">{{ row.name || shortUserId(row.userHash) }}</div>
+					<div v-if="row.pendingWrites" class="ui-small _waiting" data-test="identity-waiting">
+						Waiting to send · {{ row.pendingWrites }}
+					</div>
+				</div>
+				<button v-if="row.master" type="button" class="btn btn-dark btn-sm" :disabled="busy"
+					data-test="identity-return-master" @click="returnToMaster">Return</button>
+			</li>
+		</ul>
+	</div>
+</template>
+
+<script setup lang="ts">
+import { computed, inject, ref } from 'vue';
+import { userPQStore } from '@/store/userPQ.store';
+import { shortUserId } from '@/lib/shortUserId';
+
+type Swal = { fire: (options: Record<string, unknown>) => Promise<{ isConfirmed?: boolean }> };
+type LeftIdentity = { userHash: string; name: string; master: boolean; pendingWrites: number | null };
+
+const $userPQ = userPQStore();
+const $swal = inject<Swal | null>('$swal', null);
+const busy = ref(false);
+const active = computed(() => $userPQ.currentUser as { user_hash: string; name?: string } | null);
+
+const masterName = computed(() => {
+	const master = $userPQ.masterUserHash;
+	if (!master) return 'your account';
+	if (active.value?.user_hash === master) return active.value.name || shortUserId(master);
+	const local = $userPQ.getMyUserByHash(master) as { name?: string } | undefined;
+	return local?.name || shortUserId(master);
+});
+
+// The master, whenever another identity is active, and every identity left
+// this session that still has writes waiting: they go out once it is active again.
+const rows = computed<LeftIdentity[]>(() => {
+	const left = $userPQ.leftIdentities as LeftIdentity[];
+	const master = $userPQ.masterUserHash;
+	const list: LeftIdentity[] = [];
+	if (master && !$userPQ.activeIsMaster) {
+		list.push(left.find((entry) => entry.userHash === master) ?? { userHash: master, name: masterName.value, master: true, pendingWrites: null });
+	}
+	for (const entry of left) {
+		if (entry.userHash !== master && entry.userHash !== $userPQ.currentUserHash && entry.pendingWrites) list.push(entry);
+	}
+	return list;
+});
+
+const confirmLeaving = async (): Promise<boolean> => {
+	let unsent = 0;
+	try {
+		unsent = await $userPQ.unsentWriteCount();
+	} catch {
+		unsent = 0;
+	}
+	if (!unsent || !$swal) return true;
+	const { isConfirmed } = await $swal.fire({
+		icon: 'warning',
+		title: 'Some changes are not sent yet',
+		text: `${unsent} change${unsent === 1 ? '' : 's'} of ${active.value?.name ?? 'this identity'} wait on this device. They are sent when you switch back to it.`,
+		showCancelButton: true,
+		confirmButtonText: 'Switch anyway',
+	});
+	return !!isConfirmed;
+};
+
+const returnToMaster = async () => {
+	if (busy.value || !(await confirmLeaving())) return;
+	busy.value = true;
+	try {
+		await $userPQ.returnToMaster();
+	} catch (e) {
+		$swal?.fire({ icon: 'error', title: 'Could not switch', text: (e as Error)?.message ?? String(e) });
+	} finally {
+		busy.value = false;
+	}
+};
+</script>
+
+<style lang="scss" scoped>
+.identity-switcher {
+	display: flex;
+	flex-direction: column;
+	gap: var(--space-2);
+	margin-bottom: var(--space-3);
+}
+
+._notice {
+	display: flex;
+	align-items: center;
+	gap: var(--space-2);
+	padding: var(--space-2) var(--space-3);
+	border-radius: var(--radius-card);
+	background: #e8f1fb;
+	color: #1f4a7a;
+	font-size: 13px;
+}
+
+._link {
+	border: none;
+	background: none;
+	color: inherit;
+	font-weight: 600;
+	cursor: pointer;
+}
+
+._active {
+	padding: var(--space-2) var(--space-3);
+}
+
+._name {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+._list {
+	list-style: none;
+	margin: 0;
+	padding: 0;
+}
+
+._row {
+	display: flex;
+	align-items: center;
+	gap: var(--space-2);
+	padding: var(--space-2) var(--space-3);
+}
+
+._text {
+	flex: 1;
+	min-width: 0;
+}
+
+._row-name {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+._waiting {
+	color: var(--color-warning, #a15c00);
+}
+</style>

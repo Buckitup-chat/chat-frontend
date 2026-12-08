@@ -35,7 +35,10 @@
 					<CommunityBackupCard />
 				</div>
 
-				<PasskeyRecoveryCard />
+				<PasskeyRecoveryCard v-if="$userPQ.activeIsMaster" />
+				<p v-else class="ui-small ui-secondary" data-test="passkey-recovery-master-only">
+					Passkey recovery is set up in the account your passkey opens. This identity comes back with it.
+				</p>
 
 				<!-- The other side of it: pieces of contacts' backups this account keeps. -->
 				<SharesIKeepCard />

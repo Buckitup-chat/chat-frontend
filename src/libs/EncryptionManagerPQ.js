@@ -28,9 +28,10 @@ import { writeIdentityKeys } from '@buckitup/pq-client/vault';
 import { deriveStorageKey, openJson, sealJson } from '@buckitup/pq-client/storage';
 import {
   startLeaderElection, stopLeaderElection, currentSessionUserHash, onOutboxWake, onOutboxChange, awaitServerAccepted, awaitDeliveryVerdict,
-  currentSessionToken, sameSessionToken,
+  currentSessionToken, sameSessionToken, pendingEntries,
 } from '@/lib/data/outbox';
 import { recoverIntents, signAndDispatchIntent } from '@/lib/data/intentRecovery';
+import { intentsOf } from '@/lib/data/intents';
 import { requestContactAccess, applyContactAccessIntent } from '@/lib/data/contactVouches';
 // Loaded with the session, not with this module: it pulls in the write and read paths.
 const notesAccess = () => import('@/lib/notes/notesAccess');
@@ -90,6 +91,59 @@ const withRestoreLock = (run) => {
 };
 
 class VaultKeyError extends Error {}
+
+// Set in this tab while an identity other than the master is active: a
+// reload always comes back as the master, and says so (task-subaccounts-client.md § UI).
+const IDENTITY_ACTIVE_KEY = 'bkp:identity-active';
+const markIdentityActive = (master) => {
+  try { sessionStorage.setItem(IDENTITY_ACTIVE_KEY, master); } catch { /* no session storage here */ }
+};
+const forgetIdentityActive = () => {
+  try { sessionStorage.removeItem(IDENTITY_ACTIVE_KEY); } catch { /* no session storage here */ }
+};
+const takeIdentityActive = () => {
+  try {
+    const master = sessionStorage.getItem(IDENTITY_ACTIVE_KEY);
+    sessionStorage.removeItem(IDENTITY_ACTIVE_KEY);
+    return master;
+  } catch {
+    return null;
+  }
+};
+
+const base64Bytes = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
+
+/**
+ * The session keys of an identity from its card and its keys as a backup
+ * carries them (exportBackup), once they are proven to be its: the card's
+ * user_hash is its signing key's, the secret signing key signs for it, and
+ * the secret KEM key opens what is sealed to its crypt_pkey.
+ */
+const identityKeysOf = ({ identity, keys }) => {
+  assertBackupConsistent({ identity, keys });
+  const signSkey = base64Bytes(keys.sign_skey);
+  const cryptSkey = base64Bytes(keys.crypt_skey);
+  let opens = false;
+  try {
+    const { cipherText, sharedSecret } = ml_kem1024.encapsulate(decodeHexOrBase64(identity.crypt_pkey));
+    const opened = ml_kem1024.decapsulate(cipherText, cryptSkey);
+    opens = opened.length === sharedSecret.length && opened.every((byte, i) => byte === sharedSecret[i]);
+  } catch {
+    opens = false;
+  }
+  if (!opens) {
+    signSkey.fill(0);
+    cryptSkey.fill(0);
+    throw new Error('The identity\'s encryption key does not match its card.');
+  }
+  return {
+    signSkey,
+    cryptSkey,
+    evmSkey: keys.evm_skey,
+    contactSkey: keys.contact_skey,
+    metaSeed: typeof keys.meta_seed === 'string' && keys.meta_seed ? keys.meta_seed : null,
+  };
+};
 
 /** What an account's vault holds that must be gone once it is destroyed (destroyUserVault). */
 export class AccountAlreadyHereError extends Error {
@@ -152,6 +206,20 @@ export class EncryptionManagerPQ extends EventTarget {
   #currentVault = null;
 
   #localUserCards = []
+  // The account the device's passkey opened (task-subaccounts-client.md
+  // § Terms): its vault is #currentVault, and stays open while another
+  // identity of the person's set is active.
+  #masterUserHash = null;
+  // The active identity's card while it is not the master: the master's card
+  // is its row of #localUserCards. Its keys are the session keys below.
+  #activeCard = null;
+  // Identity switches run one at a time, in the order asked.
+  #transition = Promise.resolve();
+  // Bumped by every login and logout: a switch begun before one never acts after it.
+  #sessionEpoch = 0;
+  // The identities left during this session, for the switcher: display data
+  // and the unsent writes counted when leaving, never a key.
+  #leftIdentities = new Map();
   #currentUserHash = null;
   #bootstrapUserHash = null;
   #sessionEnded = null;
@@ -261,6 +329,65 @@ export class EncryptionManagerPQ extends EventTarget {
     return this.#bootstrapUserHash ?? this.#currentUserHash;
   }
 
+  /** The account the device's passkey opened this session, or null. */
+  get masterUserHash() {
+    return this.#masterUserHash;
+  }
+
+  /** Whether the identity open now is the master itself. */
+  get isMasterActive() {
+    const owner = this.localStorageOwnerHash;
+    return owner !== null && owner === this.#masterUserHash;
+  }
+
+  #returnedAfterReload = false;
+
+  /** Whether this sign-in came back as the master after a reload left another identity active. */
+  get returnedAfterReload() {
+    return this.#returnedAfterReload;
+  }
+
+  dismissReturnedAfterReload() {
+    this.#returnedAfterReload = false;
+  }
+
+  /** A copy of the active identity's card, or null while none is open. */
+  get activeIdentity() {
+    const card = this.#activeIdentityCard();
+    return card ? { ...card } : null;
+  }
+
+  /** The identities left during this session: `{ userHash, name, master, pendingWrites }`, no keys. */
+  leftIdentities() {
+    return [...this.#leftIdentities.values()].map((entry) => ({ ...entry }));
+  }
+
+  #activeIdentityCard() {
+    const owner = this.localStorageOwnerHash;
+    if (!owner) return null;
+    if (this.#activeCard?.user_hash === owner) return this.#activeCard;
+    return this.#localUserCards.find((card) => card.user_hash === owner) ?? null;
+  }
+
+  // An edit of the active identity's card: the master's is kept in the local
+  // registry; another identity's lives in its own records (personas,
+  // keyring), so here it changes for the session only.
+  // `assertCurrent` (#sessionFence) holds the edit to the session it began in.
+  async #updateActiveCard(change, assertCurrent = () => {}) {
+    assertCurrent();
+    const owner = this.#currentUserHash;
+    const idx = this.#localUserCards.findIndex((card) => card.user_hash === owner);
+    if (idx !== -1 && this.#activeCard?.user_hash !== owner) {
+      this.#localUserCards[idx] = { ...this.#localUserCards[idx], ...change };
+      await this.#saveLocalUserCards();
+      assertCurrent();
+      return this.#localUserCards[idx];
+    }
+    if (!owner || this.#activeCard?.user_hash !== owner) throw new Error('User not found in local identities');
+    this.#activeCard = { ...this.#activeCard, ...change };
+    return this.#activeCard;
+  }
+
   async initialize() {
     if (typeof this.#rawStore.keys === 'function') {
       await this.clearPasskeyRotations().catch((e) => console.warn('[EncryptionManagerPQ] passkey-change cleanup will retry:', e));
@@ -317,6 +444,7 @@ export class EncryptionManagerPQ extends EventTarget {
     const session = currentSessionToken();
     const oldVault = this.#currentVault;
     if (!userHash || !this.isAuth || !isPrfVault(oldVault)) throw new Error('Sign in to a PRF-locked account before changing its passkey.');
+    if (userHash !== this.#masterUserHash) throw new Error('Return to the account the passkey opens before changing it.');
     await this.#clearPasskeyRotations();
     await this.#loadLocalUserCards();
     const card = this.#localUserCards.find((entry) => entry.user_hash === userHash);
@@ -325,7 +453,7 @@ export class EncryptionManagerPQ extends EventTarget {
     if (!oldLock) throw new LocalVaultMissingError();
     const newVaultId = newPrfVaultId();
     const markerKey = `${PASSKEY_ROTATION_PREFIX}${newVaultId}`;
-    const current = () => this.#currentUserHash === userHash && sameSessionToken(session, currentSessionToken()) && this.#currentVault === oldVault;
+    const current = () => this.#currentUserHash === userHash && this.#masterUserHash === userHash && sameSessionToken(session, currentSessionToken()) && this.#currentVault === oldVault;
     await this.#rawStore.set(markerKey, { userHash, oldVaultId: oldVault.id, newVaultId });
     let newVault = null;
     let committed = false;
@@ -459,6 +587,7 @@ export class EncryptionManagerPQ extends EventTarget {
     // collection outlive any one session. Signing in without a logout first —
     // an account switch — would otherwise resolve this account's slot names
     // against the previous account's addresses.
+    this.#sessionEpoch++;
     this.#slotResolver = null;
     resetUserStorageCollection();
     if (this.#currentUserHash !== null && this.#currentUserHash !== userHash) {
@@ -499,6 +628,7 @@ export class EncryptionManagerPQ extends EventTarget {
       throw e;
     }
     this.#activateSession(userHash, identity);
+    this.#returnedAfterReload = takeIdentityActive() === userHash;
     this.#loginPasskeyFlags = recovery.flags;
     this.#renewPasskeyRecoveryAfterLogin(recovery);
     return identity;
@@ -509,7 +639,7 @@ export class EncryptionManagerPQ extends EventTarget {
     const sessionEnded = this.#sessionEnded?.signal;
     const current = () => this.#currentUserHash === userHash && sameSessionToken(session, currentSessionToken());
     if (!current() || !this.#signSkey || !sessionEnded) return 'stale';
-    const card = this.#localUserCards.find(u => u.user_hash === userHash);
+    const card = this.#activeIdentityCard();
     if (!card) throw new Error(`User ${userHash} not found in local identities`);
     try {
       const acceptedAfter = await acceptedCardTimestamp(userHash);
@@ -659,12 +789,10 @@ export class EncryptionManagerPQ extends EventTarget {
       vault = await openLegacyVault(identity.vaultId);
     }
 
-    let signSkey, cryptSkey, evmSkey, contactSkey;
+    let keys;
     try {
-      signSkey = this.#normalizeKey(await vault.get('sign_skey'));
-      cryptSkey = this.#normalizeKey(await vault.get('crypt_skey'));
-      evmSkey = await vault.get('evm_skey');
-      contactSkey = await vault.get('contact_skey');
+      keys = await this.#readVaultKeys(vault);
+      const { signSkey } = keys;
 
       if (discoverVault) {
         const discoveredEntry = await this.#rawStore.get(`local-vault-${vault.id}`);
@@ -689,25 +817,50 @@ export class EncryptionManagerPQ extends EventTarget {
         await this.#rawStore.set(`pq-vault-owner-${vault.id}`, userHash);
       }
     } catch (e) {
+      keys?.signSkey?.fill?.(0);
+      keys?.cryptSkey?.fill?.(0);
       await this.#lockUnlessCurrent(vault);
       throw e;
     }
 
     this.#currentVault = vault;
+    this.#masterUserHash = userHash;
+    this.#activeCard = null;
+    this.#adoptKeys(userHash, keys);
+    return identity;
+  }
+
+  // The account keys a vault holds, as the session keeps them: copies, which
+  // leaving the identity wipes.
+  async #readVaultKeys(vault) {
+    return {
+      signSkey: this.#normalizeKey(await vault.get('sign_skey')),
+      cryptSkey: this.#normalizeKey(await vault.get('crypt_skey')),
+      evmSkey: await vault.get('evm_skey'),
+      contactSkey: await vault.get('contact_skey'),
+      metaSeed: null,
+    };
+  }
+
+  // `userHash`'s keys become the session's, opened for its bootstrap: the
+  // stores seal for it from here, and #activateSession makes it the session.
+  #adoptKeys(userHash, { signSkey, cryptSkey, evmSkey, contactSkey, metaSeed }) {
     this.#signSkey = signSkey;
     this.#cryptSkey = cryptSkey;
     this.#evmSkey = evmSkey;
     this.#contactSkey = contactSkey;
+    this.#metaSeed = metaSeed;
     if (!(this.#cryptSkey instanceof Uint8Array)) {
       console.warn('Crypt key not found in vault, storage slots will not open');
     }
     this.#bootstrapUserHash = userHash;
-    return identity;
   }
 
   #activateSession(userHash, identity) {
     this.#bootstrapUserHash = null;
     this.#currentUserHash = userHash;
+    this.#leftIdentities.delete(userHash);
+    this.#returnedAfterReload = false;
     this.#sessionEnded?.abort();
     this.#sessionEnded = new AbortController();
 
@@ -906,6 +1059,8 @@ export class EncryptionManagerPQ extends EventTarget {
   #lockCurrentVault() {
     if (isPrfVault(this.#currentVault)) this.#currentVault.lock();
     this.#currentVault = null;
+    this.#masterUserHash = null;
+    this.#leftIdentities.clear();
   }
 
   // Replays the durable outbox for the logged-in account: once right away,
@@ -1012,27 +1167,32 @@ export class EncryptionManagerPQ extends EventTarget {
   }
 
   async logout() {
+    this.#sessionEpoch++;
+    // A tab that never opened an account keeps the mark: it is the reload the
+    // mark is for, and its sign-in shows it.
+    if (this.#masterUserHash) forgetIdentityActive();
+    await this.#endActiveSession();
+    this.#loginPasskeyFlags = null;
+    this.#lockCurrentVault();
+    console.log('Logged out — secret key wiped');
+    this.#dispatchAuthChange();
+  }
+
+  // Ends the active identity's session as logout does, but leaves the
+  // master's vault open: the outbox drain, notes, storage codec, slot
+  // resolver, read sessions, relay credentials, gate and read cache of the
+  // identity go, and its keys are wiped.
+  async #endActiveSession() {
     const hadActiveAccount = this.#currentUserHash !== null;
     this.#sessionEnded?.abort();
     this.#sessionEnded = null;
     this.#stopOutboxDrain();
     this.#dropNotes();
     setStorageJsonCodec(null);
-    if (this.#signSkey) {
-      this.#signSkey.fill(0);
-      this.#signSkey = null;
-    }
-    if (this.#cryptSkey) {
-      this.#cryptSkey.fill(0);
-      this.#cryptSkey = null;
-    }
-    this.#evmSkey = null;
-    this.#contactSkey = null;
-    this.#metaSeed = null;
-    this.#loginPasskeyFlags = null;
+    this.#wipeSessionKeys();
     this.#currentUserHash = null;
     this.#bootstrapUserHash = null;
-    this.#lockCurrentVault();
+    this.#activeCard = null;
     // Slot addresses and the storage shape belong to the account that just
     // left; carrying either into the next login would point at its rows.
     this.#slotResolver = null;
@@ -1041,11 +1201,178 @@ export class EncryptionManagerPQ extends EventTarget {
     clearRelayCredentials();
     resetGate();
     forgetPeerGalleryReads();
+    (await import('@/lib/data/localCrypto')).clearLocalStorageKey();
 
     if (hadActiveAccount) await this.#clearAccountReadCache();
+  }
 
-    console.log('Logged out — secret key wiped');
+  #wipeSessionKeys() {
+    this.#signSkey?.fill?.(0);
+    this.#cryptSkey?.fill?.(0);
+    this.#signSkey = null;
+    this.#cryptSkey = null;
+    this.#evmSkey = null;
+    this.#contactSkey = null;
+    this.#metaSeed = null;
+  }
+
+  // ---------- identities of the person's set ----------
+  //
+  // task-subaccounts-client.md § Activating an identity: the session becomes
+  // another identity's, as a sign-in to it alone would, while the master's
+  // vault stays open; returning to the master reads its keys from that vault.
+  // Neither asks for a passkey.
+
+  /**
+   * Makes `identity` (its card) the active identity, with `keys` as a backup
+   * carries them (exportBackup). The keys are checked before the active
+   * session ends; once it has, a failure returns to the master. Resolves to
+   * the identity's card.
+   */
+  activateIdentity({ identity, keys }) {
+    return this.#serialized(() => this.#activateIdentity(identity, keys));
+  }
+
+  /** Makes the master the active identity again; resolves to its card. */
+  returnToMaster() {
+    return this.#serialized(() => this.#returnToMaster());
+  }
+
+  #serialized(run) {
+    const next = this.#transition.then(run, run);
+    this.#transition = next.catch(() => {});
+    return next;
+  }
+
+  async #activateIdentity(given, keys) {
+    const vault = this.#currentVault;
+    const master = this.#masterUserHash;
+    if (!vault || !master || !this.isAuth) throw new Error('Sign in to your account before switching identities.');
+    if (given?.user_hash === master) return this.#returnToMaster();
+    if (given?.user_hash === this.#currentUserHash) return { ...this.#activeCard };
+    // A card, not a local account: no vault of its own on this device.
+    const card = { ...given };
+    delete card.vaultId;
+    delete card.vaultLock;
+    const opened = identityKeysOf({ identity: card, keys });
+    const userHash = card.user_hash;
+    const ours = this.#switchFence(vault);
+    try {
+      await this.#leaveActiveIdentity(ours);
+      if (!ours()) throw new SessionFencedError('The account was closed or signed in again while the identity was opening.');
+    } catch (e) {
+      opened.signSkey.fill(0);
+      opened.cryptSkey.fill(0);
+      throw e;
+    }
+    try {
+      this.#activeCard = card;
+      this.#adoptKeys(userHash, opened);
+      startLeaderElection(userHash, () => {});
+      // The card check of sign-in: an identity new to this server publishes
+      // its card here before anything is written as it.
+      const published = await this.#passBootstrapCard(userHash, { mode: 'sign-in', card, deferDelivery: true });
+      if (!ours()) throw new SessionFencedError('The account was closed or signed in again while the identity was opening.');
+      if (published === 'deferred') throw new LoginDeferredError(userHash);
+    } catch (e) {
+      if (this.#bootstrapUserHash === userHash) {
+        stopDrainLoop();
+        stopLeaderElection();
+        this.#wipeSessionKeys();
+        this.#bootstrapUserHash = null;
+        this.#activeCard = null;
+      }
+      // A logout or sign-in since owns the session now: nothing here touches it.
+      if (ours() && this.#currentUserHash === null) {
+        try {
+          await this.#openMaster(vault, master, ours);
+        } catch (back) {
+          console.warn('[EncryptionManagerPQ] the master account could not be opened again:', back);
+          if (ours()) await this.logout();
+        }
+      }
+      throw e;
+    }
+    this.#activateSession(userHash, card);
+    markIdentityActive(master);
+    return { ...card };
+  }
+
+  async #returnToMaster() {
+    const vault = this.#currentVault;
+    const master = this.#masterUserHash;
+    if (!vault || !master) throw new Error('Sign in to your account first.');
+    if (this.#currentUserHash === master) return { ...this.#activeIdentityCard() };
+    const ours = this.#switchFence(vault);
+    await this.#leaveActiveIdentity(ours);
+    try {
+      return { ...(await this.#openMaster(vault, master, ours)) };
+    } catch (e) {
+      if (ours()) await this.logout();
+      throw e;
+    }
+  }
+
+  // Whether the session a switch started from is still the one open: the
+  // same vault, and no logout or sign-in since. A vault opened again can be
+  // the same object, so the vault alone does not tell.
+  #switchFence(vault) {
+    const epoch = this.#sessionEpoch;
+    return () => this.#sessionEpoch === epoch && this.#currentVault === vault;
+  }
+
+  // The master's session again, its keys read from its open vault.
+  async #openMaster(vault, master, ours) {
+    const identity = this.#localUserCards.find((card) => card.user_hash === master);
+    if (!identity) throw new Error(`User ${master} not found in local identities`);
+    const keys = await this.#readVaultKeys(vault);
+    if (!ours() || this.#currentUserHash !== null || !this.#signKeyMatchesIdentity(keys.signSkey, identity)) {
+      keys.signSkey?.fill?.(0);
+      keys.cryptSkey?.fill?.(0);
+      throw new SessionFencedError('The account changed while it was being opened again.');
+    }
+    this.#adoptKeys(master, keys);
+    this.#activateSession(master, identity);
+    forgetIdentityActive();
+    return identity;
+  }
+
+  // Counts what the leaving identity has not sent while its stores still
+  // open, for the switcher, then ends its session.
+  // `ours` (#switchFence) is checked once the count is in: a login or logout
+  // meanwhile owns the session, and the switch leaves it, and the switcher,
+  // as they are.
+  async #leaveActiveIdentity(ours) {
+    const leaving = this.#currentUserHash;
+    if (leaving) {
+      let pendingWrites = null;
+      try {
+        pendingWrites = await this.#unsentWriteCount(leaving);
+      } catch (e) {
+        console.warn('[EncryptionManagerPQ] the unsent writes could not be counted:', e);
+      }
+      if (!ours()) throw new SessionFencedError('The account was closed or signed in again while the switch was leaving it.');
+      this.#leftIdentities.set(leaving, {
+        userHash: leaving,
+        name: this.#activeIdentityCard()?.name ?? '',
+        master: leaving === this.#masterUserHash,
+        pendingWrites,
+      });
+    }
+    await this.#endActiveSession();
     this.#dispatchAuthChange();
+  }
+
+  /** The writes of the active identity not yet sent: outbox entries, and intents not in the outbox yet. */
+  async unsentWriteCount() {
+    const owner = this.#currentUserHash;
+    return owner ? this.#unsentWriteCount(owner) : 0;
+  }
+
+  async #unsentWriteCount(userHash) {
+    const [entries, { entries: intents }] = await Promise.all([pendingEntries(userHash), intentsOf(userHash)]);
+    const queued = new Set(entries.map((entry) => entry.sourceIntentId).filter(Boolean));
+    return entries.length + intents.filter((intent) => !queued.has(intent.id)).length;
   }
 
   async deleteUserVault(userHash) {
@@ -1056,7 +1383,7 @@ export class EncryptionManagerPQ extends EventTarget {
     }
     const identity = this.#localUserCards[identityIndex];
 
-    if (this.#currentUserHash === userHash) {
+    if (this.#currentUserHash === userHash || this.#masterUserHash === userHash) {
       await this.logout();
     }
 
@@ -1095,7 +1422,7 @@ export class EncryptionManagerPQ extends EventTarget {
     await this.#loadLocalUserCards();
     const card = this.#localUserCards.find((i) => i.user_hash === userHash);
     const id = vaultId ?? card?.vaultId ?? null;
-    if (this.#currentUserHash === userHash) await this.logout();
+    if (this.#currentUserHash === userHash || this.#masterUserHash === userHash) await this.logout();
     if (id) await this.#clearAccountVault(id, card?.vaultId === id ? (card.vaultLock ?? 'legacy') : null);
     await this.#forgetAccountLocalState(userHash);
     if (card) await this.#removeLocalUserCard(userHash);
@@ -1117,7 +1444,10 @@ export class EncryptionManagerPQ extends EventTarget {
     if ((await this.#rawStore.get(`local-vault-${vaultId}`)) != null) {
       throw new Error('The account\'s vault on this device did not clear.');
     }
-    if (open) this.#currentVault = null;
+    if (open) {
+      this.#currentVault = null;
+      this.#masterUserHash = null;
+    }
     if (!prf && stored?.accountID && stored.accountID !== vaultId) await this.#forgetLegacyLock(stored.accountID);
     await this.#rawStore.remove(`pq-vault-owner-${vaultId}`);
   }
@@ -1157,7 +1487,8 @@ export class EncryptionManagerPQ extends EventTarget {
     this.dispatchEvent(new CustomEvent('authChange', {
       detail: {
         isAuthenticated: this.isAuth,
-        userHash: this.#currentUserHash
+        userHash: this.#currentUserHash,
+        masterUserHash: this.#masterUserHash,
       }
     }));
   }
@@ -1217,7 +1548,7 @@ export class EncryptionManagerPQ extends EventTarget {
    * the connection; throws when it can never get there.
    */
   async pushCurrentUserCard() {
-    const card = this.#localUserCards.find(u => u.user_hash === this.#currentUserHash);
+    const card = this.#currentUserHash ? this.#activeIdentityCard() : null;
     if (!card) return 'synced';
     return this.#publishCardOrQueue(card);
   }
@@ -1234,13 +1565,9 @@ export class EncryptionManagerPQ extends EventTarget {
    * card waits in the outbox, like any other profile edit.
    */
   async updateOwnUserCardName(newName) {
-    const idx = this.#localUserCards.findIndex(u => u.user_hash === this.#currentUserHash);
-    if (idx === -1) throw new Error('User not found in local identities');
-
-    this.#localUserCards[idx] = { ...this.#localUserCards[idx], name: newName };
-    await this.#saveLocalUserCards();
-    await this.#publishCardOrQueue(this.#localUserCards[idx]);
-    return this.#localUserCards[idx];
+    const card = await this.#updateActiveCard({ name: newName }, this.#sessionFence('rename'));
+    await this.#publishCardOrQueue(card);
+    return card;
   }
 
   // Sign Challenge
@@ -1305,6 +1632,11 @@ export class EncryptionManagerPQ extends EventTarget {
   async guardianMetaSeed({ create = false } = {}) {
     if (!this.#currentVault) throw new Error('Vault not loaded');
     if (this.#metaSeed) return this.#metaSeed;
+    // Another identity's seed came with its keys; the vault holds the master's.
+    if (!this.isMasterActive) {
+      if (create) throw new Error('This identity has no guardian keys on this device.');
+      return null;
+    }
     const vault = this.#currentVault;
     // One seed per account, ever: a second one would answer some owners with
     // keys the first never derives. Another tab shares the vault, so the
@@ -1321,7 +1653,7 @@ export class EncryptionManagerPQ extends EventTarget {
     const seed = await (create && locks ? locks.request(`meta_seed:${vault.id}`, make) : make());
     // A logout or switch while this ran leaves the seed in its own vault and
     // nothing in this session.
-    if (this.#currentVault !== vault) throw new Error('The account changed while the guardian keys were being read');
+    if (this.#currentVault !== vault || !this.isMasterActive) throw new Error('The account changed while the guardian keys were being read');
     this.#metaSeed = seed;
     return seed;
   }
@@ -1335,12 +1667,15 @@ export class EncryptionManagerPQ extends EventTarget {
    */
   async loadRecoveryProgress() {
     if (!this.#currentVault) throw new Error('Vault not loaded');
+    // A recovery is run by a standalone account, never by an identity opened from another's vault.
+    if (!this.isMasterActive) return null;
     const text = await this.#currentVault.get('recovery_progress');
     return typeof text === 'string' ? JSON.parse(text) : null;
   }
 
   async saveRecoveryProgress(progress) {
     if (!this.#currentVault) throw new Error('Vault not loaded');
+    if (!this.isMasterActive) throw new Error('A recovery runs as its own account, not as an identity of another.');
     await this.#currentVault.set('recovery_progress', JSON.stringify(progress));
   }
 
@@ -1352,6 +1687,8 @@ export class EncryptionManagerPQ extends EventTarget {
 
   async exportVaultKeys() {
     if (!this.#currentVault) throw new Error('Vault not loaded');
+    const card = this.#activeIdentityCard();
+    if (!card) throw new Error('No identity is open');
 
     // contact_skey is the secp256k1 key behind signContactChallenge — the
     // optical handshake. Without it an imported account cannot add a contact
@@ -1361,8 +1698,8 @@ export class EncryptionManagerPQ extends EventTarget {
       crypt_skey: arrayToBase64(this.#cryptSkey),
       evm_skey: this.#evmSkey,
       contact_skey: this.#contactSkey,
-      sign_pkey: this.#localUserCards.find(u => u.user_hash === this.localStorageOwnerHash).sign_pkey,
-      crypt_pkey: this.#localUserCards.find(u => u.user_hash === this.localStorageOwnerHash).crypt_pkey
+      sign_pkey: card.sign_pkey,
+      crypt_pkey: card.crypt_pkey
     };
   }
 
@@ -1706,11 +2043,19 @@ export class EncryptionManagerPQ extends EventTarget {
    * The account's backup, as a backup file holds it: `identity` is what the
    * caller shows as the account (the store's currentUser), and the keys are the
    * vault's, with the guardian seed, so a restored account or a linked device
-   * derives the same guardian keys.
+   * derives the same guardian keys. All of it is the open identity's, read in
+   * one session: an `identity` shown before a switch, or a switch while the
+   * keys are read, refuses the export rather than mix two identities.
    */
   async exportBackup(identity) {
+    const assertCurrent = this.#sessionFence('backup export');
+    if (identity?.user_hash !== this.#currentUserHash) {
+      throw new SessionFencedError('backup export: the identity shown is not the one open now');
+    }
     const keys = await this.exportVaultKeys();
+    assertCurrent();
     const metaSeed = await this.guardianMetaSeed();
+    assertCurrent();
     if (metaSeed) keys.meta_seed = metaSeed;
     if (!keys.contact_skey) {
       // A vault restored before contact_skey was carried has none, and an
@@ -1724,7 +2069,7 @@ export class EncryptionManagerPQ extends EventTarget {
   #loginPasskeyFlags = null;
 
   passkeyFlags() {
-    return this.#loginPasskeyFlags;
+    return this.isMasterActive ? this.#loginPasskeyFlags : null;
   }
 
   #renewPasskeyRecoveryAfterLogin(recovery) {
@@ -1769,11 +2114,14 @@ export class EncryptionManagerPQ extends EventTarget {
   }
 
   async currentVaultLock() {
+    if (!this.isMasterActive) return null;
     const vault = this.#currentVault;
     return isPrfVault(vault) ? prfLockOf(vault.id) : null;
   }
 
   passkeyRecoveryScope() {
+    // The passkey opens the master: its recovery is the master's, and waits while another identity is active.
+    if (!this.isMasterActive) throw new SessionFencedError('passkey recovery: it belongs to the account the passkey opens');
     const assertSession = this.#sessionFence('passkey recovery');
     const userHash = this.#currentUserHash;
     const signSkey = this.#signSkey;
@@ -1874,33 +2222,31 @@ export class EncryptionManagerPQ extends EventTarget {
     const patch = {};
     if (name !== undefined) patch.name = name;
     if (notes !== undefined) patch.notes = notes;
+    // The save belongs to the identity and session it began in: the record
+    // it stored goes out with that identity's outbox, and nothing of it
+    // reaches an identity switched to meanwhile.
+    const assertCurrent = this.#sessionFence('profile save');
+    const owner = this.#currentUserHash;
     const rootStatus = await saveStorageJsonPatch({
-      userHash: this.#currentUserHash,
+      userHash: owner,
       uuid: this.#rootSlotUuid(),
       jsonPatch: patch,
       signSkey: this.#signSkey,
     });
 
-    // 2. Update local cards
-    const idx = this.#localUserCards.findIndex(u => u.user_hash === this.#currentUserHash);
-    if (idx === -1) {
+    // 2. Update the identity's card
+    const current = this.#activeIdentityCard();
+    if (!current) {
       throw new Error('User not found in local cards');
     }
 
-    const current = this.#localUserCards[idx];
-
-    this.#localUserCards[idx] = {
-      ...current,
+    const updated = await this.#updateActiveCard({
       name: name !== undefined ? name : current.name,
       userStorage: {
         ...current.userStorage,
         notes: notes !== undefined ? notes : current.userStorage?.notes,
       }
-    };
-
-    await this.#saveLocalUserCards();
-
-    const updated = this.#localUserCards[idx];
+    }, assertCurrent);
     const cardChanged = (
       (name !== undefined && name !== current.name) ||
       current.sign_pkey !== updated.sign_pkey ||
@@ -2349,11 +2695,8 @@ export class EncryptionManagerPQ extends EventTarget {
    * The photos themselves live in the avatars slot (lib/avatars/gallery).
    */
   async setLocalAvatar({ avatarId, dataUrl }) {
-    const idx = this.#localUserCards.findIndex(u => u.user_hash === this.#currentUserHash);
-    if (idx === -1) throw new Error('No user is currently logged in');
-    this.#localUserCards[idx] = { ...this.#localUserCards[idx], avatar: dataUrl, avatarId };
-    await this.#saveLocalUserCards();
-    return this.#localUserCards[idx];
+    if (!this.#currentUserHash) throw new Error('No user is currently logged in');
+    return this.#updateActiveCard({ avatar: dataUrl, avatarId });
   }
 
   // The key every storage slot's JSON is sealed with. The salt names the
