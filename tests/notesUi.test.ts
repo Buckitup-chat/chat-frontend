@@ -499,6 +499,64 @@ describe('the people to chat with', () => {
 		const listed = userPQStore().allNetworkUsers.map((u: { user_hash: string }) => u.user_hash);
 		expect(listed).toEqual(expect.arrayContaining([ctx.authorHash, ctx.peerHash]));
 	}, 60_000);
+
+	it('leave out a deleted note\'s peer after a reload too: never listed, never a contact, never recovered', async () => {
+		await register(A);
+		const store = await notesStore();
+		const { note } = await store.create('Gone');
+		await A.app.$dialogs.sendMessage({ noteId: note.id } as never, 'publishes the note cards', () => {});
+		const { notes } = await notesOf();
+		const ctx = noteDialogContext(notes, note.id);
+		await waitFor(() => expect([ctx.authorHash, ctx.peerHash].every((h) => server.table('user_cards').has(h))).toBe(true));
+		await store.deleteNote(note.id);
+		await waitFor(() => expect(store.deletions).toEqual({}));
+		await waitFor(() => expect(server.table('dialog_keys').get(`${ctx.dialogHash}|${ctx.authorHash}`)?.deleted_flag).toBe(true));
+		expect(store.notes.map((n) => n.id)).not.toContain(note.id);
+
+		// a reload: nothing of this session's knowledge of the note is left
+		await harness.startApp(A);
+		await A.app.store.login(A.hash);
+		const reloaded = await notesStore();
+		await waitFor(() => expect(reloaded.recoveredState.kind).toBe('listed'));
+		// a finished deletion is no recovered note
+		expect(reloaded.recovered.map((n) => n.peerHash)).not.toContain(ctx.peerHash);
+		// its peer is known as the account's own identity, from the notes identity's verified (deleted) key row
+		const { isNoteIdentity } = await import('@/lib/data/noteDialogs');
+		await waitFor(() => expect(isNoteIdentity(ctx.peerHash)).toBe(true));
+
+		const users = await mountScreen((await import('@/components/UserList.vue')).default);
+		const { userPQStore } = await import('@/store/userPQ.store');
+		await waitFor(() => expect(userPQStore().allNetworkUsers.map((u: { user_hash: string }) => u.user_hash)).toContain(ctx.peerHash));
+		await flushPromises();
+		expect(users.html()).not.toContain(ctx.peerHash.slice(2, 20));
+
+		const posts = server.posts.length;
+		await expect(A.app.$dialogs.sendMessage(ctx.peerHash as never, 'to a deleted note as a contact', () => {})).rejects.toThrow(/not a contact/);
+		expect(server.posts.slice(posts)).toEqual([]);
+	}, 90_000);
+
+	it('take only key rows the notes identity verifiably signed: a forged one hides no contact', async () => {
+		const B = newClient('Bob');
+		await register(B);
+		await register(A);
+		const store = await notesStore();
+		await store.create('Real');
+		const { notes } = await notesOf();
+		// a row naming Bob as a peer of the notes identity, in their very dialog, but not signed by it
+		const { dialogHash } = await import('@buckitup/pq-client/dialogs');
+		const forged = {
+			dialog_hash: dialogHash(notes.identity.userHash, B.hash), sender_hash: notes.identity.userHash, peer_hash: B.hash,
+			peer_kem_wrap_key_b64: 'AAAA', peer_wrapped_msg_key_b64: 'AAAA', deleted_flag: true, owner_timestamp: 1_900_000_000, sign_b64: 'AAAA',
+		};
+		server.table('dialog_keys').set(`${forged.dialog_hash}|${forged.sender_hash}`, forged as never);
+		await harness.startApp(A);
+		await A.app.store.login(A.hash);
+		const reloaded = await notesStore();
+		await waitFor(() => expect(reloaded.recoveredState.kind).toBe('listed'));
+		const { isNoteIdentity } = await import('@/lib/data/noteDialogs');
+		expect(isNoteIdentity(notes.identity.userHash)).toBe(true);
+		expect(isNoteIdentity(B.hash)).toBe(false);
+	}, 90_000);
 });
 
 describe('a delivered receipt across a switch from a note to a contact\'s chat', () => {

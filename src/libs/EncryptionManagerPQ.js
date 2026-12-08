@@ -1249,13 +1249,22 @@ export class EncryptionManagerPQ extends EventTarget {
    * keeps that have no entry — recovered, unnamed — from `keyRows`, the
    * notes identity's `dialog_keys` rows as read. Each row is verified there
    * against the notes identity's key; one that is not is `ignored`. Bound to
-   * the session as noteDialog is. Every dialog it names is marked a note's.
+   * the session as noteDialog is. Every dialog it names is marked a note's,
+   * and so is the dialog of every row it verified, a deleted note's included.
    * @returns {import('@buckitup/pq-client/noteDialog').NoteDialogDirectory}
    */
   noteDirectory(listed, keyRows) {
     const notes = this.#sessionNotes('noteDirectory');
     const directory = noteDialogDirectory(notes, listed, keyRows);
     for (const entry of directory.entries) markNoteDialog(entry.dialogHash, [notes.identity.userHash, entry.peerHash]);
+    // Every key row the SDK verified as the notes identity's names one of the
+    // account's own note dialogs, a deleted one included: a finished deletion
+    // is no entry (it is not recovered), but its peer is still the account's
+    // identity, never a contact, and never shown as one after a reload.
+    const ignored = new Set(directory.ignored);
+    for (const row of keyRows) {
+      if (!ignored.has(row)) markNoteDialog(row.dialog_hash, [notes.identity.userHash, row.peer_hash]);
+    }
     return directory;
   }
 
