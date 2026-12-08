@@ -263,6 +263,23 @@ const scheduleDecrypt = (newRows) => {
     decryptTimer = setTimeout(async () => {
         if (generation !== dialogGeneration) return;
 
+        // A delivered receipt of this pass is bound to the dialog the pass
+        // started in, read now: the route can move on while a row is being
+        // verified, and every computed here then names the next dialog. It
+        // goes only for that dialog's own rows, and only while this page is
+        // still mounted on it.
+        const receiptTarget = capabilities.value.receipts && peerHash.value && dialogHash.value
+            ? { peerHash: peerHash.value, dialogHash: dialogHash.value, me: $userPQ.currentUserHash }
+            : null;
+        const sendDeliveredReceipt = (row) => {
+            if (!receiptTarget || !pageAlive || generation !== dialogGeneration) return;
+            if (dialogHash.value !== receiptTarget.dialogHash || row.dialog_hash !== receiptTarget.dialogHash) return;
+            if (!row.sign_hash || row.sender_hash === receiptTarget.me) return;
+            $dialogs.sendDeliveredReceipt(receiptTarget.peerHash, {
+                messageId: row.message_id, messageSignHash: row.sign_hash,
+            });
+        };
+
         // Tombstones go through admission like any row: a deletion is a
         // signed tip revision that outgoing refs_map entries point at
         // (pq_dialogs.md §Tail calculation), so a gate that never sees the
@@ -300,11 +317,7 @@ const scheduleDecrypt = (newRows) => {
                 // which stays a deliberate act. A tombstone is a revision
                 // like any other and gets its own receipt: the sender learns
                 // the deletion reached the peer, not just the server.
-                if (capabilities.value.receipts && verdict.status === 'verified' && row.sender_hash !== $userPQ.currentUserHash && row.sign_hash) {
-                    $dialogs.sendDeliveredReceipt(peerHash.value, {
-                        messageId: row.message_id, messageSignHash: row.sign_hash,
-                    });
-                }
+                if (verdict.status === 'verified') sendDeliveredReceipt(row);
                 const date = new Date(row.owner_timestamp * 1000);
                 const timestamp = `${date.getHours().toString().padStart(2, '0')}:${date.getMinutes().toString().padStart(2, '0')}`;
                 const base = {
@@ -384,11 +397,7 @@ const scheduleDecrypt = (newRows) => {
                 // inside the gate rather than at its own admission, and
                 // once it is marked verified the pending filter above
                 // excludes it from every later pass.
-                if (capabilities.value.receipts && entry._raw.sender_hash !== $userPQ.currentUserHash) {
-                    $dialogs.sendDeliveredReceipt(peerHash.value, {
-                        messageId: entry._raw.message_id, messageSignHash: entry._raw.sign_hash,
-                    });
-                }
+                sendDeliveredReceipt(entry._raw);
             }
         }
 
