@@ -37,6 +37,14 @@
 			</button>
 		</template>
 
+		<div class="_divider mt-4">From another device or site</div>
+		<p class="ui-small ui-secondary px-3">
+			Show a code here and scan or paste it in the app that has the account, under Add a device. It works across servers.
+		</p>
+		<div class="px-3">
+			<button type="button" class="btn btn-outline-dark w-100" :disabled="busy" data-test="keyring-by-code" @click="addByCode">Show a code</button>
+		</div>
+
 		<template v-if="others.length">
 			<div class="_divider mt-4">From an account on this device</div>
 			<p class="ui-small ui-secondary px-3">Its own passkey is asked for once, to read its keys.</p>
@@ -100,6 +108,9 @@ const {
 		busy.value = false;
 	}
 }, { errorTitle: 'The account was not added', begin: () => keyring.beginImport() });
+
+// The device-link screen in keyring mode takes over from here.
+const addByCode = () => $mitt?.emit('modal::open', { id: 'keyring_link_device', mode: 'keyring' });
 
 const addLocal = async (account: LocalAccount) => {
 	busy.value = true;

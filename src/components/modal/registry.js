@@ -72,6 +72,15 @@ export const modalRegistry = {
 		modalStatic: true,
 	},
 
+	// The device-link screen adding an account to the master's keyring (opened with `mode: 'keyring'`).
+	keyring_link_device: {
+		header: true,
+		component: 'Modal_Link_Device',
+		modalClass: 'modal-sm',
+		title: 'Add an account by code',
+		icon: '_icon_reload',
+	},
+
 	keyring_add: {
 		header: true,
 		modalStatic: true,
