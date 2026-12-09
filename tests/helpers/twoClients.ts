@@ -60,8 +60,19 @@ export type Vault = {
 	get(k: string): Promise<unknown>;
 	set(k: string, v: unknown): Promise<void>;
 	clear(): Promise<void>;
+	entries?(): Promise<Array<[string, unknown]>>;
+	lock?(): void;
 };
-export type VaultDisk = { vaults: Map<string, Vault>; raw: Map<string, unknown> };
+/**
+ * A device's vault storage. `hold`, when set, runs before every raw write
+ * or removal and may throw or never settle: a write stopped there, as a
+ * closed tab or a crash stops it.
+ */
+export type VaultDisk = {
+	vaults: Map<string, Vault>;
+	raw: Map<string, unknown>;
+	hold?: (op: 'set' | 'remove', key: string) => void | Promise<void>;
+};
 
 export type App = {
 	store: ReturnType<typeof import('@/store/userPQ.store').userPQStore>;
@@ -69,7 +80,9 @@ export type App = {
 	outbox: typeof import('@/lib/data/outbox');
 	wrapper: VueWrapper | null;
 };
-export type Client = { name: string; idb: IDBFactory; vault: VaultDisk; hash: string; app: App };
+/** `passkey`: the device's authenticator (helpers/prfAuthenticator), for PRF-locked accounts. */
+export type Client = { name: string; idb: IDBFactory; vault: VaultDisk; hash: string; app: App; passkey?: PrfPasskey };
+type PrfPasskey = ReturnType<typeof import('./prfAuthenticator').prfAuthenticator>;
 
 export type SwalCall = Record<string, unknown>;
 
@@ -311,22 +324,56 @@ export const createCollectionsModule = async () => {
 };
 
 export const vaultState = (G.vaultState ??= { current: null });
+const memoryVault = (id: string): Vault => {
+	const data = new Map<string, unknown>();
+	return {
+		id,
+		async get(k) { return data.get(k); },
+		async set(k, v) { data.set(k, v); },
+		async clear() { data.clear(); },
+		async entries() { return [...data]; },
+		lock() {},
+	};
+};
+
 export const vaultModule = {
-	connect: async ({ vaultID, addNewVault }: { vaultID: string; addNewVault?: boolean }) => {
+	// A PRF vault (`useLockKey`) is made on first use of its id and refuses
+	// another key afterwards, as local-vault's decryption does.
+	connect: async ({ vaultID, addNewVault, keyOptions }: { vaultID: string; addNewVault?: boolean; keyOptions?: { useLockKey?: { privateKey: Uint8Array } } }) => {
 		const disk = vaultState.current!;
 		if (addNewVault) {
 			const id = `vault-${disk.vaults.size + 1}`;
-			const data = new Map();
-			disk.vaults.set(id, { id, async get(k) { return data.get(k); }, async set(k, v) { data.set(k, v); }, async clear() { data.clear(); } });
+			disk.vaults.set(id, memoryVault(id));
 			disk.raw.set(`local-vault-${id}`, { accountID: `account-${id}`, data: 'sealed' });
 			return disk.vaults.get(id);
+		}
+		const lockKey = keyOptions?.useLockKey;
+		if (lockKey) {
+			const key = Array.from(lockKey.privateKey).join(',');
+			const row = disk.raw.get(`local-vault-${vaultID}`) as { key?: string } | undefined;
+			if (!row || !disk.vaults.has(vaultID)) {
+				disk.vaults.set(vaultID, memoryVault(vaultID));
+				disk.raw.set(`local-vault-${vaultID}`, { data: 'sealed', key });
+			} else if (row.key !== key) {
+				throw new Error('decryption failed');
+			}
 		}
 		return disk.vaults.get(vaultID);
 	},
 	rawStorage: () => ({
 		async get(k: string) { return vaultState.current!.raw.get(k); },
-		async set(k: string, v: unknown) { vaultState.current!.raw.set(k, v); },
-		async remove(k: string) { vaultState.current!.raw.delete(k); },
+		async set(k: string, v: unknown) {
+			const disk = vaultState.current!;
+			await disk.hold?.('set', k);
+			disk.raw.set(k, v);
+		},
+		async remove(k: string) {
+			const disk = vaultState.current!;
+			await disk.hold?.('remove', k);
+			disk.raw.delete(k);
+			if (k.startsWith('local-vault-')) disk.vaults.delete(k.slice('local-vault-'.length));
+		},
+		async keys() { return [...vaultState.current!.raw.keys()]; },
 	}),
 };
 
@@ -343,6 +390,7 @@ export const startApp = async (client: Client) => {
 	if (clients.active?.app?.outbox) clients.active.app.outbox.stopLeaderElection();
 	globalThis.indexedDB = client.idb;
 	vaultState.current = client.vault;
+	if (client.passkey) Object.defineProperty(globalThis.navigator, 'credentials', { value: client.passkey.credentials, configurable: true });
 	vi.stubGlobal('fetch', server.fetch);
 	server.listeners = new Set();
 	reconnects.clear();
@@ -359,9 +407,9 @@ export const startApp = async (client: Client) => {
 	clients.active = client;
 	return client.app;
 };
-export const register = async (client: Client) => {
+export const register = async (client: Client, { lock = 'legacy' }: { lock?: 'legacy' | 'prf' } = {}) => {
 	const { store } = await startApp(client);
-	await store.registerNewUser({ name: client.name, lock: 'legacy' } as never);
+	await store.registerNewUser({ name: client.name, lock } as never);
 	client.hash = store.currentUserHash as unknown as string;
 	return client.app;
 };

@@ -27,6 +27,7 @@ const userPQ = reactive({
 		userPQ.activeIsMaster = true;
 	}),
 	dismissReturnedAfterReload: vi.fn(() => { userPQ.returnedAfterReload = false; }),
+	makeMaster: vi.fn(async (_userHash: string) => ({ status: 'signed-in' as 'signed-in' | 'sign-in-needed' })),
 	getMyUserByHash: (hash: string) => (hash === MASTER ? { user_hash: MASTER, name: 'Alice' } : undefined),
 });
 vi.mock('@/store/userPQ.store', () => ({ userPQStore: () => userPQ }));
@@ -396,11 +397,42 @@ describe('the person\'s set in the switcher', () => {
 		expect(keyring.load).toHaveBeenCalled();
 	});
 
+	it('makes an added account, direct or reached further, the master on this device once the person confirms', async () => {
+		userPQ.makeMaster.mockClear();
+		const wrapper = mountSwitcher();
+		// accounts only: not a persona, not a damaged entry
+		const rows = wrapper.findAll('[data-test="set-row"]');
+		expect(rows.map((r) => r.find('[data-test="set-make-master"]').exists())).toEqual([false, true, false]);
+
+		swal.fire.mockImplementationOnce(async () => ({}) as never);
+		await wrapper.get('[data-test="keyring-make-master"]').trigger('click');
+		await flushPromises();
+		expect(swal.fire).toHaveBeenCalledWith(expect.objectContaining({ title: 'Make Bob the master on this device?', confirmButtonText: 'Make master' }));
+		expect(userPQ.makeMaster).not.toHaveBeenCalled();
+
+		swal.fire.mockImplementationOnce(async () => ({ isConfirmed: true }));
+		await rows[1].get('[data-test="set-make-master"]').trigger('click');
+		await flushPromises();
+		expect(userPQ.makeMaster).toHaveBeenCalledWith(CAROL);
+	});
+
+	it('says so when the change is made but the passkey has to open the new master once more', async () => {
+		userPQ.makeMaster.mockImplementationOnce(async () => ({ status: 'sign-in-needed' }));
+		swal.fire.mockClear();
+		swal.fire.mockImplementationOnce(async () => ({ isConfirmed: true }));
+		const wrapper = mountSwitcher();
+		await wrapper.get('[data-test="keyring-make-master"]').trigger('click');
+		await flushPromises();
+		expect(swal.fire).toHaveBeenLastCalledWith(expect.objectContaining({ title: 'Bob is the master on this device', text: 'Sign in with your passkey to open it.' }));
+	});
+
 	it('offers no export, detach or adding while another identity is active', () => {
 		actAs(BOB_P, 'Bob at work');
 		const wrapper = mountSwitcher();
 		expect(wrapper.find('[data-test="keyring-export"]').exists()).toBe(false);
 		expect(wrapper.find('[data-test="keyring-detach"]').exists()).toBe(false);
+		expect(wrapper.find('[data-test="keyring-make-master"]').exists()).toBe(false);
+		expect(wrapper.find('[data-test="set-make-master"]').exists()).toBe(false);
 		expect(wrapper.find('[data-test="set-master-only"]').exists()).toBe(false);
 		// the set stays listed, and the active one is marked
 		expect(wrapper.get('[data-test="set-active"]').text()).toContain('Acting as this identity');

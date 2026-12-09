@@ -110,6 +110,8 @@
 					<template v-if="$userPQ.activeIsMaster">
 						<button v-if="!account.damaged" type="button" class="btn btn-outline-dark btn-sm" :disabled="busy"
 							data-test="keyring-export" @click="exportAccount(account)">Export</button>
+						<button v-if="!account.damaged" type="button" class="btn btn-outline-dark btn-sm" :disabled="busy"
+							data-test="keyring-make-master" @click="makeMaster(account.userHash, account.label || account.name)">Make master on this device</button>
 						<button type="button" class="btn btn-outline-danger btn-sm" :disabled="busy"
 							data-test="keyring-detach" @click="detach(account)">Detach</button>
 					</template>
@@ -153,6 +155,8 @@
 						</div>
 						<button v-if="node.userHash !== $userPQ.currentUserHash && !(node.kind === 'account' && node.damaged)" type="button" class="btn btn-dark btn-sm"
 							:disabled="busy" data-test="set-switch" @click="switchToSetNode(node)">Switch</button>
+						<button v-if="node.kind === 'account' && !node.damaged && $userPQ.activeIsMaster" type="button" class="btn btn-outline-dark btn-sm"
+							:disabled="busy" data-test="set-make-master" @click="makeMaster(node.userHash, nodeName(node))">Make master on this device</button>
 					</li>
 				</ul>
 			</template>
@@ -303,6 +307,31 @@ const detach = async (account: KeyringView) => {
 	await act('Could not detach the account', async () => {
 		await identitySet.detach(account.userHash);
 		await keyring.load();
+	});
+};
+
+/**
+ * An added account of the set becomes the account this device's passkey
+ * opens (task-subaccounts-client.md § Switching the master). The current
+ * master stays in the set through the new one's added accounts; other
+ * devices keep their own master. A persona cannot be the master.
+ */
+const makeMaster = async (userHash: string, name: string) => {
+	if (busy.value || !$swal) return;
+	const shown = name || shortUserId(userHash);
+	const answer = await $swal.fire({
+		icon: 'question',
+		title: `Make ${shown} the master on this device?`,
+		text: `From now on your passkey opens ${shown} on this device, and ${masterName.value} stays in your set as one of ${shown}'s added accounts. Other devices keep the account they open, and every backup keeps working. Your passkey is asked once.`,
+		showCancelButton: true,
+		confirmButtonText: 'Make master',
+	});
+	if (!answer.isConfirmed || !(await confirmLeaving())) return;
+	await act('Could not change the master', async () => {
+		const outcome = await $userPQ.makeMaster(userHash);
+		if (outcome?.status === 'sign-in-needed') {
+			$swal?.fire({ icon: 'info', title: `${shown} is the master on this device`, text: 'Sign in with your passkey to open it.' });
+		}
 	});
 };
 

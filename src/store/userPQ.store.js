@@ -299,6 +299,31 @@ export const userPQStore = defineStore('userPQ', () => {
   /** Any identity of the master's set, at any depth, opened with keys found along the way. */
   const activateSetIdentity = (userHash) => switchIdentity(() => em.value.activateSetIdentity(userHash));
 
+  /**
+   * Added account `userHash` of the set becomes the master on this device
+   * (task-subaccounts-client.md § Switching the master). Resolves to the
+   * manager's outcome: 'signed-in' as the new master, or 'sign-in-needed'
+   * when the change is made and the passkey has to open it once more.
+   */
+  /** @returns {Promise<{ status: 'signed-in' | 'sign-in-needed', error?: unknown }>} */
+  const makeMaster = async (userHash) => {
+    let outcome = null;
+    try {
+      await switchIdentity(async () => {
+        outcome = await em.value.makeMaster(userHash);
+        if (outcome.status !== 'signed-in') throw outcome.error;
+        return em.value.activeIdentity;
+      });
+    } catch (e) {
+      // Made, but not signed in: the passkey opens the new master at the next sign-in.
+      if (outcome?.status === 'sign-in-needed') return outcome;
+      throw e;
+    }
+    return outcome;
+  };
+
+
+
   /** The active identity's writes not sent yet: what leaving it now leaves behind. */
   const unsentWriteCount = async () => (em.value ? em.value.unsentWriteCount() : 0);
 
@@ -724,6 +749,7 @@ export const userPQStore = defineStore('userPQ', () => {
     activatePersona,
     activateKeyringAccount,
     activateSetIdentity,
+    makeMaster,
     unsentWriteCount,
     dismissReturnedAfterReload,
     deleteAccount,

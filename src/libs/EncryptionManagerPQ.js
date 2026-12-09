@@ -1,6 +1,7 @@
 import {
   vaultStorage, createLegacyVault, openLegacyVault, discoverLegacyVault, forgetLegacyLock,
   createPrfVault, createPrfVaultWithSeed, newPrfVaultId, openPrfVault, dropPrfVault, prfLockOf, isPrfVault,
+  lockRecordFor, newLockSalt, readPasskeySeed,
 } from './accountVault';
 import * as secp from '@noble/secp256k1';
 import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
@@ -20,6 +21,7 @@ import {
   KEYRING_SLOT, KeyringRefusedError, cardOf, checkAccount, keyringPatch, keysOf, readKeyring, serverOrigin,
 } from '@/lib/keyring/keyring';
 import { walkSet, wipeSource } from '@/lib/identitySet/identitySet';
+import { MASTER_SWITCH_PREFIX, MasterSwitchRefusedError, isMasterSwitchMarker, leftoverVault } from '@/lib/identitySet/masterSwitch';
 import { readShapeOnce } from '@/lib/data/shapeRead';
 import {
   storeUserCardIntentUnderLock, storeCardIntentUnderLock, withCardLock, decideCardConstruction, acceptedCardTimestamp,
@@ -411,6 +413,7 @@ export class EncryptionManagerPQ extends EventTarget {
   async initialize() {
     if (typeof this.#rawStore.keys === 'function') {
       await this.clearPasskeyRotations().catch((e) => console.warn('[EncryptionManagerPQ] passkey-change cleanup will retry:', e));
+      await this.clearMasterSwitches().catch((e) => console.warn('[EncryptionManagerPQ] master-change cleanup will retry:', e));
     }
   }
 
@@ -519,6 +522,230 @@ export class EncryptionManagerPQ extends EventTarget {
     }
   }
 
+  /** Clears what interrupted master changes left here; resolves to how many records remain. */
+  clearMasterSwitches() {
+    return withRestoreLock(() => this.#clearMasterSwitches());
+  }
+
+  async #clearMasterSwitches() {
+    const keys = await this.#rawStore.keys();
+    const storedRegistry = await this.#rawStore.get('pq-vaults-registry');
+    const registry = Array.isArray(storedRegistry) ? storedRegistry : [];
+    let remaining = 0;
+    for (const key of keys.filter((value) => value.startsWith(MASTER_SWITCH_PREFIX))) {
+      const marker = await this.#rawStore.get(key);
+      const discardId = isMasterSwitchMarker(marker) ? leftoverVault(marker, registry, this.#currentVault?.id ?? null) : null;
+      if (!discardId) {
+        remaining++;
+        continue;
+      }
+      try {
+        await this.#clearAccountVault(discardId, 'prf');
+        await this.#rawStore.remove(key);
+      } catch (e) {
+        remaining++;
+        console.warn('[EncryptionManagerPQ] an interrupted master change could not be cleared:', e);
+      }
+    }
+    return remaining;
+  }
+
+  /**
+   * Makes added account `userHash` of the person's set the master on this
+   * device (task-subaccounts-client.md § Switching the master): the account
+   * this device's passkey opens from now on. Other devices keep their own
+   * master; nothing on the server says which account is a device's master.
+   *
+   * Each step is durable before the next begins:
+   * 1. the old master goes into the new master's keyring, written as the new
+   *    master and read back from the server's copy: keyrings are followed one
+   *    way only, and this is the new master's path back to the old one;
+   * 2. a record of the change (MASTER_SWITCH_PREFIX) is written;
+   * 3. the new master's vault is made under the same passkey — one prompt, a
+   *    new salt on the same credential — its keys written, then opened again
+   *    from what is stored and checked;
+   * 4. the registry's card for the old master becomes the new master's: the commit;
+   * 5. the new master is signed in with the vault just made, the old vault
+   *    is cleared and the record removed.
+   * Stopped before 4, the device stays the old master's (a start clears the
+   * new vault); from 4 on it is the new master's (a start clears the old
+   * one). The old master's backups and its vaults elsewhere are untouched.
+   * Resolves to `{ status: 'signed-in' }`, or `{ status: 'sign-in-needed', error }`
+   * when the change is made but the sign-in after it failed: the passkey
+   * opens the new master at the next one.
+   */
+  makeMaster(userHash) {
+    return withRestoreLock(() => this.#serialized(() => this.#makeMaster(userHash)));
+  }
+
+  async #makeMaster(userHash) {
+    const oldMaster = this.#masterUserHash;
+    if (!this.#currentVault || !oldMaster || !this.isAuth) throw new MasterSwitchRefusedError('not-signed-in', 'Sign in to your account before changing the master.');
+    if (userHash === oldMaster) throw new MasterSwitchRefusedError('already', 'This account is already the one your passkey opens.');
+    if (this.#currentUserHash !== oldMaster) await this.#returnToMaster();
+    const oldVault = this.#currentVault;
+    if (!isPrfVault(oldVault)) {
+      throw new MasterSwitchRefusedError('lock', 'Your account here is locked the older way, which this change cannot carry over to another account. Change its passkey first.');
+    }
+    await this.#clearMasterSwitches();
+    await this.#loadLocalUserCards();
+    const oldCard = this.#localUserCards.find((card) => card.user_hash === oldMaster);
+    if (!oldCard || oldCard.vaultId !== oldVault.id) throw new Error('The account vault changed while preparing the change.');
+    if (this.#localUserCards.some((card) => card.user_hash === userHash)) {
+      throw new MasterSwitchRefusedError('local', 'This account already signs in on this device with a passkey of its own. Sign in to it directly instead.');
+    }
+    if (await oldVault.get('recovery_progress')) {
+      throw new MasterSwitchRefusedError('recovery', 'A recovery from your guardians is in progress in this account. Finish it before changing the master.');
+    }
+    const oldLock = await prfLockOf(oldVault.id);
+    if (!oldLock) throw new LocalVaultMissingError();
+
+    // The new master as the set reaches it, and the old master's backup.
+    const { owner, assertCurrent: masterCurrent } = this.#masterPersonaSession('master change');
+    const walk = await this.#walkMasterSet(owner, masterCurrent, userHash);
+    const found = walk.found;
+    if (found?.kind === 'persona') {
+      if (found.owner !== walk.master) wipeSource(found.owner);
+      throw new MasterSwitchRefusedError('persona', 'A persona cannot be the master: it is derived from its account and has no backups of its own.');
+    }
+    if (!found) throw new MasterSwitchRefusedError('not-found', 'This account is not in your set now, or cannot be read. Try again when you are online.');
+    const newCard = cardOf(found.entry.card);
+    const newKeys = keysOf(found.entry.keys);
+    const check = checkAccount({ identity: newCard, keys: newKeys });
+    if (!check.ok) throw new MasterSwitchRefusedError('damaged', `This account cannot be the master: ${check.reason}`);
+    const oldBackup = await this.exportBackup(this.#activeIdentityCard());
+    masterCurrent();
+
+    // 1. The new master's path back to the old one, confirmed on the server.
+    await this.#activateIdentity(newCard, newKeys);
+    try {
+      await this.#keepInKeyring(oldBackup, oldCard.name, { owner: userHash, assertCurrent: this.#sessionFence('master change') });
+    } finally {
+      if (this.#currentUserHash === userHash) await this.#returnToMaster();
+    }
+    const session = currentSessionToken();
+    const current = () => this.#currentUserHash === oldMaster && this.#masterUserHash === oldMaster
+      && sameSessionToken(session, currentSessionToken()) && this.#currentVault === oldVault;
+    if (!current()) throw new SessionFencedError('The account changed while the change was prepared.');
+
+    // 2.–4. The new master's vault under the same passkey, then the commit.
+    const newLock = lockRecordFor({ credentialId: oldLock.credentialId, rpId: oldLock.rpId, transports: oldLock.transports, salt: newLockSalt() });
+    const newVaultId = newPrfVaultId();
+    const markerKey = `${MASTER_SWITCH_PREFIX}${newVaultId}`;
+    const newRegistryCard = { ...newCard, vaultId: newVaultId, vaultLock: 'prf' };
+    await this.#rawStore.set(markerKey, { oldUserHash: oldMaster, newUserHash: userHash, oldVaultId: oldVault.id, newVaultId });
+    let seed = null;
+    let newVault = null;
+    try {
+      seed = await readPasskeySeed(newLock);
+      if (!current()) throw new SessionFencedError('The account changed while its passkey was asked.');
+      // Each handle gets its own copy of the seed: the lock key keeps the seed it
+      // is given and wipes it when the handle locks (@lo-fi/local-data-lock, SDK vault).
+      newVault = (await createPrfVaultWithSeed({ lock: newLock, seed: seed.slice(), vaultId: newVaultId })).vault;
+      await this.#writeAccountKeys(newVault, newKeys);
+      // Opened again from what is stored, its lock record and its rows, and read back.
+      newVault.lock();
+      const storedLock = await prfLockOf(newVaultId);
+      if (JSON.stringify(storedLock) !== JSON.stringify(newLock)) throw new Error('The new vault\'s lock was not stored as it was made.');
+      newVault = (await createPrfVaultWithSeed({ lock: storedLock, seed: seed.slice(), vaultId: newVaultId })).vault;
+      await this.#checkAccountVault(newVault, newRegistryCard, newKeys);
+      await this.#rawStore.set(`pq-vault-owner-${newVaultId}`, userHash);
+      if (!current()) throw new SessionFencedError('The account changed while its new vault was made.');
+      const cards = this.#localUserCards.map((card) => (card.user_hash === oldMaster ? newRegistryCard : card));
+      await this.#rawStore.set('pq-vaults-registry', cards);
+      this.#localUserCards = cards;
+    } catch (e) {
+      try {
+        newVault?.lock();
+        await this.#clearAccountVault(newVaultId, 'prf');
+        await this.#rawStore.remove(markerKey);
+      } catch (cleanupError) {
+        e.cleanupError = cleanupError;
+        console.warn('[EncryptionManagerPQ] the new master\'s vault will be cleared on next start:', cleanupError);
+      }
+      throw e;
+    } finally {
+      seed?.fill(0);
+    }
+
+    // 5. Committed: the passkey opens the new master from now on.
+    let outcome = { status: 'signed-in' };
+    try {
+      await this.#login(userHash, newVault);
+    } catch (e) {
+      console.warn('[EncryptionManagerPQ] the new master is set; its sign-in will be asked again:', e);
+      outcome = { status: 'sign-in-needed', error: e };
+    }
+    try {
+      await this.#clearAccountVault(oldVault.id, 'prf');
+      await this.#rawStore.remove(markerKey);
+    } catch (e) {
+      console.warn('[EncryptionManagerPQ] the old master\'s vault will be cleared on next start:', e);
+    }
+    return outcome;
+  }
+
+  // Account `backup` held in the keyring of the account `session` is open as,
+  // with the same keys, as the server's own copy of the slot shows: added
+  // when it is not there, left as it is when it is.
+  async #keepInKeyring(backup, label, { owner, assertCurrent }) {
+    const target = backup.identity.user_hash;
+    const held = async () => {
+      const entry = await this.#serverKeyringEntry(owner, target, assertCurrent);
+      return !!entry && ['sign_skey', 'crypt_skey', 'evm_skey', 'contact_skey'].every((name) => entry.keys[name] === backup.keys[name])
+        && (!backup.keys.meta_seed || entry.keys.meta_seed === backup.keys.meta_seed);
+    };
+    if (await held()) return;
+    const offline = (cause) => new MasterSwitchRefusedError('offline', 'Your account could not be added to the other account on the server, so nothing was changed. Try again when you are online.', { cause });
+    try {
+      const added = await this.#addToKeyring(backup, { label }, { owner, assertCurrent });
+      if (added.slot !== 'synced') throw offline(new Error(`the keyring write is ${added.slot}`));
+    } catch (e) {
+      if (e instanceof KeyringRefusedError && e.code === 'unavailable') throw offline(e);
+      // already in this device's copy of the slot: what counts is the server's
+      if (!(e instanceof KeyringRefusedError && e.code === 'duplicate')) throw e;
+    }
+    if (!(await held())) throw offline(new Error('the server\'s keyring does not hold the account'));
+  }
+
+  // The keyring entry for `userHash` in `owner`'s slot as the server holds
+  // it, never this device's copy; null when it is not there or cannot be read.
+  async #serverKeyringEntry(owner, userHash, assertCurrent) {
+    const address = await this.#provenSlotAddress(KEYRING_SLOT, owner, assertCurrent);
+    if (address.kind !== 'named') return null;
+    const slot = await this.#provenSlotRow(owner, address.uuid, assertCurrent, { serverOnly: true });
+    if (slot.state === 'unavailable' || slot.state === 'absent') return null;
+    const value = await this.#decryptJson(slot.row.value_b64);
+    assertCurrent();
+    return readKeyring(value).entries.get(userHash) ?? null;
+  }
+
+  // An account's keys, as an import writes them, in `vault`. The arrays are
+  // the vault's once set (it may keep the very array), so they are not wiped here.
+  async #writeAccountKeys(vault, keys) {
+    await vault.set('sign_skey', base64Bytes(keys.sign_skey));
+    await vault.set('crypt_skey', base64Bytes(keys.crypt_skey));
+    await vault.set('evm_skey', keys.evm_skey);
+    await vault.set('contact_skey', keys.contact_skey);
+    if (keys.meta_seed) await vault.set('meta_seed', keys.meta_seed);
+  }
+
+  // `vault` holds the keys of `card`'s account, exactly `keys`; throws otherwise.
+  async #checkAccountVault(vault, card, keys) {
+    const stored = await this.#readVaultKeys(vault);
+    try {
+      const same = stored.signSkey instanceof Uint8Array && this.#signKeyMatchesIdentity(stored.signSkey, card)
+        && arrayToBase64(stored.signSkey) === keys.sign_skey
+        && stored.cryptSkey instanceof Uint8Array && arrayToBase64(stored.cryptSkey) === keys.crypt_skey
+        && stored.evmSkey === keys.evm_skey && stored.contactSkey === keys.contact_skey
+        && ((await vault.get('meta_seed')) ?? null) === (keys.meta_seed ?? null);
+      if (!same) throw new Error('The new vault did not keep the account\'s keys.');
+    } finally {
+      stored.signSkey?.fill?.(0);
+      stored.cryptSkey?.fill?.(0);
+    }
+  }
+
   async #openVault(vaultId, mode) {
     const lock = await prfLockOf(vaultId);
     if (mode === 'prf' || lock) {
@@ -602,7 +829,13 @@ export class EncryptionManagerPQ extends EventTarget {
 
   // Authentification
 
-  async login(userHash) {
+  login(userHash) {
+    return this.#login(userHash, null);
+  }
+
+  // `madeVault`: the vault of `userHash` this session made and holds open
+  // (a master change), signed in with no passkey prompt.
+  async #login(userHash, madeVault) {
     // This class is a singleton, so the resolver cache and the storage
     // collection outlive any one session. Signing in without a logout first —
     // an account switch — would otherwise resolve this account's slot names
@@ -621,7 +854,7 @@ export class EncryptionManagerPQ extends EventTarget {
     };
     let identity;
     try {
-      identity = await this.#openAccountLocally(userHash, null, recovery);
+      identity = await this.#openAccountLocally(userHash, madeVault, recovery);
     } catch (e) {
       dropRecovery();
       if (e instanceof VaultKeyError) {
@@ -1805,10 +2038,10 @@ export class EncryptionManagerPQ extends EventTarget {
       if (slot.kind === 'unavailable') throw new KeyringRefusedError('unavailable', 'The added accounts cannot be read now, so nothing was added. Try again when you are online.');
       const existing = slot.kind === 'found' ? readKeyring(slot.value).entries.get(card.user_hash) : undefined;
       if (existing) return this.#takeGuardianSeed(existing, card, accountKeys, assertCurrent);
-      const personas = await this.readPersonasSlot();
-      assertCurrent();
+      // The owner's own personas, read in the session the addition belongs to.
+      const personas = await this.#readProvenSlotJson(PERSONAS_SLOT, owner, assertCurrent);
       if (personas.kind === 'unavailable') throw new KeyringRefusedError('unavailable', 'Your personas cannot be read now, so nothing was added. Try again when you are online.');
-      if (personas.kind === 'found' && [...personas.entries.keys()].some((index) => this.#personaUserHash(owner, index) === card.user_hash)) {
+      if (personas.kind === 'found' && [...entriesOf(personas.value).keys()].some((index) => this.#personaUserHash(owner, index) === card.user_hash)) {
         throw new KeyringRefusedError('duplicate', 'This account is one of your personas.');
       }
       const entry = {
