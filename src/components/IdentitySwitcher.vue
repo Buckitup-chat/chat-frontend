@@ -11,6 +11,7 @@
 			<div class="ui-small ui-secondary" data-test="identity-active-role">
 				{{ $userPQ.activeIsMaster ? 'Your account on this device' : `An identity of ${masterName}` }}
 			</div>
+			<div v-if="activeServerLine" class="ui-small ui-secondary" data-test="identity-active-server">{{ activeServerLine }}</div>
 		</div>
 
 		<ul v-if="rows.length" class="_list">
@@ -79,6 +80,37 @@
 				</form>
 			</template>
 		</section>
+
+		<section v-if="$userPQ.masterUserHash" class="_personas" data-test="keyring">
+			<div class="ui-small ui-secondary _heading">Accounts added to {{ masterName }}</div>
+			<div v-if="keyring.state === 'unavailable'" class="ui-small _waiting" data-test="keyring-unavailable">
+				Your added accounts cannot be read now. Open this again when you are online.
+			</div>
+			<div v-else-if="keyring.state === 'error'" class="ui-small _waiting" data-test="keyring-error">{{ keyring.error }}</div>
+
+			<ul v-if="keyring.accounts.length" class="_list">
+				<li v-for="account in keyring.accounts" :key="account.userHash" class="_row" data-test="keyring-row">
+					<div class="_text">
+						<div class="_row-name">{{ account.label || account.name || shortUserId(account.userHash) }}</div>
+						<div v-if="serverLine(account.server)" class="ui-small ui-secondary" data-test="keyring-server-line">{{ serverLine(account.server) }}</div>
+						<div v-if="account.damaged" class="ui-small _waiting" data-test="keyring-damaged">Damaged: {{ account.damaged }}</div>
+						<div v-else-if="account.userHash === $userPQ.currentUserHash" class="ui-small ui-secondary" data-test="keyring-active">Acting as this account</div>
+						<div v-else-if="waitingOf(account.userHash)" class="ui-small _waiting" data-test="identity-waiting">
+							Waiting to send · {{ waitingOf(account.userHash) }}
+						</div>
+						<div v-if="!account.damaged && account.noGuardianKeys" class="ui-small ui-secondary" data-test="keyring-no-guardian">No guardian keys</div>
+					</div>
+					<button v-if="account.damaged && $userPQ.activeIsMaster" type="button" class="btn btn-outline-dark btn-sm" :disabled="busy"
+						data-test="keyring-add-again" @click="openAddAccount">Add again</button>
+					<button v-else-if="!account.damaged && account.userHash !== $userPQ.currentUserHash" type="button" class="btn btn-dark btn-sm" :disabled="busy"
+						data-test="keyring-switch" @click="switchToAccount(account)">Switch</button>
+				</li>
+			</ul>
+
+			<button v-if="$userPQ.activeIsMaster" type="button" class="btn btn-outline-dark btn-sm align-self-start ms-3" data-test="keyring-add" @click="openAddAccount">
+				Add account
+			</button>
+		</section>
 	</div>
 </template>
 
@@ -86,6 +118,8 @@
 import { computed, inject, ref } from 'vue';
 import { userPQStore } from '@/store/userPQ.store';
 import { usePersonasStore, type PersonaView } from '@/store/personas.store';
+import { useKeyringStore } from '@/store/keyring.store';
+import { serverLine, type KeyringView } from '@/lib/keyring/keyring';
 import { shortUserId } from '@/lib/shortUserId';
 
 type Swal = { fire: (options: Record<string, unknown>) => Promise<{ isConfirmed?: boolean; value?: unknown }> };
@@ -93,6 +127,8 @@ type LeftIdentity = { userHash: string; name: string; master: boolean; pendingWr
 
 const $userPQ = userPQStore();
 const personas = usePersonasStore();
+const keyring = useKeyringStore();
+const $mitt = inject<{ emit: (event: string, data?: unknown) => void } | null>('$mitt', null);
 const $swal = inject<Swal | null>('$swal', null);
 const busy = ref(false);
 const newName = ref('');
@@ -117,7 +153,7 @@ const rows = computed<LeftIdentity[]>(() => {
 		list.push(left.find((entry) => entry.userHash === master) ?? { userHash: master, name: masterName.value, master: true, pendingWrites: null });
 	}
 	// A persona's waiting writes show on its own row below.
-	const personaHashes = new Set(personas.personas.map((p) => p.userHash));
+	const personaHashes = new Set([...personas.personas.map((p) => p.userHash), ...keyring.accounts.map((a) => a.userHash)]);
 	for (const entry of left) {
 		if (entry.userHash !== master && entry.userHash !== $userPQ.currentUserHash && entry.pendingWrites && !personaHashes.has(entry.userHash)) list.push(entry);
 	}
@@ -166,6 +202,16 @@ const rename = async (persona: PersonaView) => {
 
 const setHidden = (persona: PersonaView, hide: boolean) =>
 	act(hide ? 'Could not hide the persona' : 'Could not show the persona', () => personas.setHidden(persona.index, hide));
+
+const switchToAccount = async (account: KeyringView) => {
+	if (busy.value || !(await confirmLeaving())) return;
+	await act('Could not switch', () => keyring.activate(account));
+};
+
+const openAddAccount = () => $mitt?.emit('modal::open', { id: 'keyring_add' });
+
+// Where the active identity lives, when it is an added account of another server.
+const activeServerLine = computed(() => serverLine(keyring.byHash($userPQ.currentUserHash)?.server));
 
 const confirmLeaving = async (): Promise<boolean> => {
 	let unsent = 0;

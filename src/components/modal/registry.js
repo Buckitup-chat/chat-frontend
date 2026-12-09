@@ -72,6 +72,15 @@ export const modalRegistry = {
 		modalStatic: true,
 	},
 
+	keyring_add: {
+		header: true,
+		modalStatic: true,
+		component: 'Modal_Keyring_Add',
+		modalClass: 'modal-sm',
+		title: 'Add an account',
+		icon: '_icon_profile',
+	},
+
 	account_restore_local: {
 		header: true,
 		modalStatic: true,

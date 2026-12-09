@@ -51,10 +51,28 @@ const personas = reactive({
 });
 vi.mock('@/store/personas.store', () => ({ usePersonasStore: () => personas }));
 
+type Added = { userHash: string; label: string; name: string; server: string; added_at: number; damaged?: string; noGuardianKeys?: boolean };
+const keyring = reactive({
+	accounts: [] as Added[],
+	state: 'listed' as string,
+	error: null as string | null,
+	byHash(hash: string | null) { return this.accounts.find((a) => a.userHash === hash) ?? null; },
+	activate: vi.fn(async (account: Added) => {
+		userPQ.currentUser = { user_hash: account.userHash, name: account.name };
+		userPQ.currentUserHash = account.userHash;
+		userPQ.activeIsMaster = false;
+	}),
+});
+vi.mock('@/store/keyring.store', () => ({ useKeyringStore: () => keyring }));
+vi.mock('@/lib/keyring/keyring', () => ({
+	serverLine: (server: string | null | undefined) => (server && server !== 'https://here.example' ? `from ${new URL(server).host} · on here.example` : null),
+}));
+const mitt = { emit: vi.fn() };
+
 const IdentitySwitcher = (await import('@/components/IdentitySwitcher.vue')).default;
 
 const swal = { fire: vi.fn(async () => ({ isConfirmed: false })) };
-const mountSwitcher = () => mount(IdentitySwitcher, { global: { provide: { $swal: swal } } });
+const mountSwitcher = () => mount(IdentitySwitcher, { global: { provide: { $swal: swal, $mitt: mitt } } });
 
 const actAs = (hash: string, name: string) => {
 	userPQ.currentUser = { user_hash: hash, name };
@@ -71,6 +89,10 @@ beforeEach(() => {
 	personas.personas = [];
 	personas.state = 'listed';
 	for (const fn of [personas.activate, personas.create, personas.rename, personas.setHidden]) fn.mockClear();
+	keyring.accounts = [];
+	keyring.state = 'listed';
+	keyring.activate.mockClear();
+	mitt.emit.mockClear();
 	swal.fire.mockClear();
 	swal.fire.mockImplementation(async () => ({ isConfirmed: false }));
 });
@@ -204,5 +226,51 @@ describe('personas in the switcher', () => {
 	it('says when the list is cut short by the server', () => {
 		personas.state = 'incomplete';
 		expect(mountSwitcher().get('[data-test="personas-incomplete"]').text()).toContain('could not be checked');
+	});
+});
+
+describe('added accounts in the switcher', () => {
+	const bob: Added = { userHash: 'u_' + 'b'.repeat(128), label: 'Bob', name: 'Bob', server: 'https://partner.example', added_at: 1 };
+	const dan: Added = { userHash: 'u_' + 'd'.repeat(128), label: 'Dan', name: 'Dan', server: 'https://here.example', added_at: 2, noGuardianKeys: true };
+	const eve: Added = { userHash: 'u_' + 'e'.repeat(128), label: 'Eve', name: 'Eve', server: 'https://here.example', added_at: 3, damaged: 'Its contact key is not the one its card certifies.' };
+
+	beforeEach(() => {
+		actAs(MASTER, 'Alice');
+		keyring.accounts = [bob, dan, eve];
+	});
+
+	it('lists them with where they live, what they lack, and what keeps one from opening', () => {
+		const rows = mountSwitcher().findAll('[data-test="keyring-row"]');
+		expect(rows.map((r) => r.text())).toEqual([expect.stringContaining('Bob'), expect.stringContaining('Dan'), expect.stringContaining('Eve')]);
+		expect(rows[0].get('[data-test="keyring-server-line"]').text()).toBe('from partner.example · on here.example');
+		expect(rows[1].find('[data-test="keyring-server-line"]').exists()).toBe(false);
+		expect(rows[1].get('[data-test="keyring-no-guardian"]').text()).toBe('No guardian keys');
+		expect(rows[2].get('[data-test="keyring-damaged"]').text()).toContain('contact key');
+		// a damaged entry is never offered to open; it is offered to add again
+		expect(rows[2].find('[data-test="keyring-switch"]').exists()).toBe(false);
+		expect(rows[2].find('[data-test="keyring-add-again"]').exists()).toBe(true);
+	});
+
+	it('switches to one, and shows where the active account lives', async () => {
+		const wrapper = mountSwitcher();
+		await wrapper.findAll('[data-test="keyring-switch"]')[0].trigger('click');
+		await flushPromises();
+		expect(keyring.activate).toHaveBeenCalledWith(bob);
+		expect(wrapper.get('[data-test="identity-active-server"]').text()).toBe('from partner.example · on here.example');
+		expect(wrapper.get('[data-test="keyring-active"]').text()).toContain('Acting as this account');
+	});
+
+	it('opens the add screen from the master, for a new account or one to add again', async () => {
+		const wrapper = mountSwitcher();
+		await wrapper.get('[data-test="keyring-add"]').trigger('click');
+		await wrapper.get('[data-test="keyring-add-again"]').trigger('click');
+		expect(mitt.emit.mock.calls).toEqual([['modal::open', { id: 'keyring_add' }], ['modal::open', { id: 'keyring_add' }]]);
+	});
+
+	it('offers no adding while another identity is active', () => {
+		actAs(bob.userHash, 'Bob');
+		const wrapper = mountSwitcher();
+		expect(wrapper.find('[data-test="keyring-add"]').exists()).toBe(false);
+		expect(wrapper.find('[data-test="keyring-add-again"]').exists()).toBe(false);
 	});
 });

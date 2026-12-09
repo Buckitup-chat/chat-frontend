@@ -17,6 +17,9 @@ import {
   PERSONAS_SLOT, PersonaReadUnavailableError, entriesOf, lowestFreeIndex, personasPatch, readServerCard, scanPersonaCards,
 } from '@/lib/personas/personas';
 import {
+  KEYRING_SLOT, KeyringRefusedError, cardOf, checkAccount, keyringPatch, keysOf, readKeyring, serverOrigin,
+} from '@/lib/keyring/keyring';
+import {
   storeUserCardIntentUnderLock, storeCardIntentUnderLock, withCardLock, decideCardConstruction, acceptedCardTimestamp,
   BootstrapCardRejectedError, CardAuthoringBlockedError, freshestOwnCard,
 } from '@/lib/data/userCardIntent';
@@ -145,30 +148,15 @@ export class PersonaCardPendingError extends Error {
 
 /**
  * The session keys of an identity from its card and its keys as a backup
- * carries them (exportBackup), once they are proven to be its: the card's
- * user_hash is its signing key's, the secret signing key signs for it, and
- * the secret KEM key opens what is sealed to its crypt_pkey.
+ * carries them (exportBackup), once checkAccount (lib/keyring) proves them its:
+ * the same check every keyring source and every keyring read makes.
  */
 const identityKeysOf = ({ identity, keys }) => {
-  assertBackupConsistent({ identity, keys });
-  const signSkey = base64Bytes(keys.sign_skey);
-  const cryptSkey = base64Bytes(keys.crypt_skey);
-  let opens = false;
-  try {
-    const { cipherText, sharedSecret } = ml_kem1024.encapsulate(decodeHexOrBase64(identity.crypt_pkey));
-    const opened = ml_kem1024.decapsulate(cipherText, cryptSkey);
-    opens = opened.length === sharedSecret.length && opened.every((byte, i) => byte === sharedSecret[i]);
-  } catch {
-    opens = false;
-  }
-  if (!opens) {
-    signSkey.fill(0);
-    cryptSkey.fill(0);
-    throw new Error('The identity\'s encryption key does not match its card.');
-  }
+  const check = checkAccount({ identity, keys });
+  if (!check.ok) throw new Error(check.reason);
   return {
-    signSkey,
-    cryptSkey,
+    signSkey: base64Bytes(keys.sign_skey),
+    cryptSkey: base64Bytes(keys.crypt_skey),
     evmSkey: keys.evm_skey,
     contactSkey: keys.contact_skey,
     metaSeed: typeof keys.meta_seed === 'string' && keys.meta_seed ? keys.meta_seed : null,
@@ -1450,7 +1438,7 @@ export class EncryptionManagerPQ extends EventTarget {
   #masterPersonaSession(step) {
     const owner = this.#currentUserHash;
     if (!owner || owner !== this.#masterUserHash || !this.#signSkey || !this.#cryptSkey) {
-      throw new Error('Personas are managed from the account your passkey opens. Return to it first.');
+      throw new Error('Personas and added accounts are managed from the account your passkey opens. Return to it first.');
     }
     return { owner, assertCurrent: this.#sessionFence(step) };
   }
@@ -1479,18 +1467,26 @@ export class EncryptionManagerPQ extends EventTarget {
    */
   async readPersonasSlot() {
     const { owner, assertCurrent } = this.#masterPersonaSession('personas slot');
-    const address = await this.#provenSlotAddress(PERSONAS_SLOT, owner, assertCurrent);
+    const slot = await this.#readProvenSlotJson(PERSONAS_SLOT, owner, assertCurrent);
+    return slot.kind === 'found' ? { kind: 'found', entries: entriesOf(slot.value) } : slot;
+  }
+
+  // Named slot `name` of `owner` as this device can prove it (#provenSlotRow):
+  // `found` with its decrypted value, `absent` only when proven, `unavailable`
+  // otherwise. A record that does not decrypt or is malformed throws.
+  async #readProvenSlotJson(name, owner, assertCurrent) {
+    const address = await this.#provenSlotAddress(name, owner, assertCurrent);
     if (address.kind === 'unavailable') return { kind: 'unavailable', reason: address.reason };
     if (address.kind === 'undecryptable' || address.kind === 'invalid') {
-      throw new Error(`The personas list cannot be read (${address.reason ?? 'it does not decrypt'}); nothing was changed`, { cause: address.error });
+      throw new Error(`The ${name} slot cannot be read (${address.reason ?? 'it does not decrypt'}); nothing was changed`, { cause: address.error });
     }
     if (address.kind === 'none') return { kind: 'absent' };
     const slot = await this.#provenSlotRow(owner, address.uuid, assertCurrent);
-    if (slot.state === 'unavailable') return { kind: 'unavailable', reason: `the personas slot: ${slot.reason}` };
+    if (slot.state === 'unavailable') return { kind: 'unavailable', reason: `the ${name} slot: ${slot.reason}` };
     if (slot.state === 'absent') return { kind: 'absent' };
     const value = await this.#decryptJson(slot.row.value_b64);
     assertCurrent();
-    return { kind: 'found', entries: entriesOf(value) };
+    return { kind: 'found', value };
   }
 
   /**
@@ -1738,6 +1734,203 @@ export class EncryptionManagerPQ extends EventTarget {
         parent.signSkey?.fill?.(0);
         parent.cryptSkey?.fill?.(0);
       }
+    });
+  }
+
+  // ---------- keyring (task-subaccounts-client.md § Added accounts: the keyring) ----------
+  //
+  // The full keys of accounts added to the master, in its encrypted `keyring`
+  // slot, one entry per user_hash. Every source goes through addToKeyring and
+  // its one check (lib/keyring checkAccount), which every read makes again.
+  // Keys leave the slot only to activate an account; the switcher gets
+  // KeyringViews, which hold none. The slot is written only while the master
+  // is active, and an added account's own vault and passkey are never touched.
+
+  /** The master's added accounts as the switcher shows them: no keys; a damaged one says why. */
+  listKeyring() {
+    const { owner, assertCurrent } = this.#masterPersonaSession('keyring');
+    return this.#personaWork(owner, async () => {
+      const slot = await this.#readProvenSlotJson(KEYRING_SLOT, owner, assertCurrent);
+      if (slot.kind === 'unavailable') return { state: 'unavailable', reason: slot.reason, accounts: [] };
+      return { state: 'listed', accounts: slot.kind === 'found' ? readKeyring(slot.value).views : [] };
+    });
+  }
+
+  /**
+   * Adds an account (`{ identity, keys }` as a backup carries it) to the
+   * master's keyring, after checkAccount. Refused for the master itself, an
+   * account already in the keyring (a damaged entry may be added again), and
+   * one of the master's personas. `server`: the account's own server, the
+   * app's when empty. Resolves once the entry is durable on this device.
+   */
+  addToKeyring(contents, opts = {}) {
+    return this.#addToKeyring(contents, opts, this.#masterPersonaSession('keyring'));
+  }
+
+  /**
+   * An addition from a source that takes time to read (a backup file: picked,
+   * its password typed, decrypted), bound now to the master's open session.
+   * Its `add` goes through addToKeyring in that session, and is refused —
+   * nothing written — once a logout, a switch, or a sign-in again even to the
+   * same master has ended it.
+   */
+  beginKeyringImport() {
+    const session = this.#masterPersonaSession('keyring');
+    return {
+      add: async (contents, opts = {}) => {
+        session.assertCurrent();
+        return this.#addToKeyring(contents, opts, session);
+      },
+    };
+  }
+
+  // `session`: the master's open session the addition belongs to (#masterPersonaSession),
+  // pinned by the caller before anything it awaited.
+  #addToKeyring({ identity, keys }, { server = '', label = '' }, { owner, assertCurrent }) {
+    const card = cardOf(identity ?? {});
+    const accountKeys = keysOf(keys ?? {});
+    const check = checkAccount({ identity: card, keys: accountKeys });
+    if (!check.ok) return Promise.reject(new KeyringRefusedError('damaged', `This account cannot be added: ${check.reason}`));
+    if (card.user_hash === owner) return Promise.reject(new KeyringRefusedError('master', 'This is the account your passkey opens: it cannot be added to itself.'));
+    let origin;
+    try {
+      origin = serverOrigin(server);
+    } catch (e) {
+      return Promise.reject(new KeyringRefusedError('damaged', `The server address is not one: ${e.message}`));
+    }
+    return this.#personaWork(owner, async () => {
+      const slot = await this.#readProvenSlotJson(KEYRING_SLOT, owner, assertCurrent);
+      if (slot.kind === 'unavailable') throw new KeyringRefusedError('unavailable', 'The added accounts cannot be read now, so nothing was added. Try again when you are online.');
+      const existing = slot.kind === 'found' ? readKeyring(slot.value).entries.get(card.user_hash) : undefined;
+      if (existing) return this.#takeGuardianSeed(existing, card, accountKeys, assertCurrent);
+      const personas = await this.readPersonasSlot();
+      assertCurrent();
+      if (personas.kind === 'unavailable') throw new KeyringRefusedError('unavailable', 'Your personas cannot be read now, so nothing was added. Try again when you are online.');
+      if (personas.kind === 'found' && [...personas.entries.keys()].some((index) => this.#personaUserHash(owner, index) === card.user_hash)) {
+        throw new KeyringRefusedError('duplicate', 'This account is one of your personas.');
+      }
+      const entry = {
+        label: String(label ?? '').trim() || card.name || 'Added account',
+        server: origin,
+        card,
+        keys: accountKeys,
+        added_at: Math.floor(Date.now() / 1000),
+      };
+      const saved = await this.saveSlotJson(KEYRING_SLOT, keyringPatch({ [card.user_hash]: entry }));
+      assertCurrent();
+      return {
+        userHash: card.user_hash, label: entry.label, name: card.name, server: origin, added_at: entry.added_at,
+        ...(check.noGuardianKeys ? { noGuardianKeys: true } : {}),
+        slot: saved.status,
+      };
+    });
+  }
+
+  // An account already in the keyring is added once. The one thing a later
+  // backup of it may bring is the guardian seed its entry was added without:
+  // the same account, the same keys and card, now with its seed. The entry
+  // keeps its label, server and time; a seed it has is never replaced, and
+  // none is ever made.
+  async #takeGuardianSeed(existing, card, keys, assertCurrent) {
+    if (existing.keys.meta_seed) {
+      if (keys.meta_seed && keys.meta_seed !== existing.keys.meta_seed) {
+        throw new KeyringRefusedError('duplicate', 'This account is already added with its guardian seed; a seed is never replaced.');
+      }
+      throw new KeyringRefusedError('duplicate', 'This account is already added.');
+    }
+    if (!keys.meta_seed) throw new KeyringRefusedError('duplicate', 'This account is already added.');
+    const sameKeys = ['sign_skey', 'crypt_skey', 'evm_skey', 'contact_skey'].every((name) => keys[name] === existing.keys[name]);
+    const sameCard = Object.keys(existing.card).every((field) => field === 'name' || card[field] === existing.card[field]);
+    if (!sameKeys || !sameCard) {
+      throw new KeyringRefusedError('duplicate', 'This account is already added, with other keys than this backup carries; nothing was changed.');
+    }
+    const entry = { ...existing, keys: { ...existing.keys, meta_seed: keys.meta_seed } };
+    const saved = await this.saveSlotJson(KEYRING_SLOT, keyringPatch({ [existing.card.user_hash]: entry }));
+    assertCurrent();
+    return {
+      userHash: existing.card.user_hash, label: existing.label, name: existing.card.name, server: existing.server, added_at: existing.added_at,
+      slot: saved.status,
+    };
+  }
+
+  /**
+   * Adds another account of this device to the master's keyring: its own
+   * vault is opened with its own passkey, read, and locked again — nothing of
+   * it changes — and what it holds goes through addToKeyring. The whole
+   * addition belongs to the master's session it began in: a logout, or a
+   * sign-in again even to the same master, while the vault opens ends it
+   * before anything is written.
+   */
+  addLocalAccount(userHash, { label = '' } = {}) {
+    const session = this.#masterPersonaSession('keyring');
+    return this.#readLocalAccount(userHash, session).then((contents) => {
+      session.assertCurrent();
+      return this.#addToKeyring(contents, { label }, session);
+    });
+  }
+
+  // Another account on this device, as a backup of it carries it, read for `session`.
+  async #readLocalAccount(userHash, { owner, assertCurrent }) {
+    if (userHash === owner) throw new KeyringRefusedError('master', 'This is the account your passkey opens: it cannot be added to itself.');
+    await this.#loadLocalUserCards();
+    assertCurrent();
+    const card = this.#localUserCards.find((entry) => entry.user_hash === userHash);
+    if (!card) throw new Error(`User ${userHash} not found in local identities`);
+    if (!(await this.#holdsVault(card))) throw new LocalVaultMissingError();
+    assertCurrent();
+    const vault = await this.#openVault(card.vaultId, card.vaultLock);
+    try {
+      assertCurrent();
+      const keys = await this.#readVaultKeys(vault);
+      try {
+        assertCurrent();
+        if (!(keys.signSkey instanceof Uint8Array) || !this.#signKeyMatchesIdentity(keys.signSkey, card)) throw new AccountPasskeyMismatchError();
+        const metaSeed = (await vault.get('meta_seed')) ?? null;
+        assertCurrent();
+        return {
+          identity: cardOf(card),
+          keys: {
+            sign_skey: arrayToBase64(keys.signSkey),
+            crypt_skey: arrayToBase64(keys.cryptSkey),
+            evm_skey: keys.evmSkey,
+            contact_skey: keys.contactSkey,
+            ...(metaSeed ? { meta_seed: metaSeed } : {}),
+          },
+        };
+      } finally {
+        keys.signSkey?.fill?.(0);
+        keys.cryptSkey?.fill?.(0);
+      }
+    } finally {
+      await this.#lockUnlessCurrent(vault);
+    }
+  }
+
+  /**
+   * Makes added account `userHash` the active identity (activateIdentity),
+   * with its keys read from the keyring as the master: from another identity
+   * the switch passes through the master first. A damaged entry is refused,
+   * as is one no longer in the keyring.
+   */
+  activateKeyringAccount(userHash) {
+    return this.#serialized(async () => {
+      const vault = this.#currentVault;
+      const master = this.#masterUserHash;
+      if (!vault || !master || !this.isAuth) throw new Error('Sign in to your account before switching identities.');
+      if (this.#currentUserHash === userHash) return { ...this.#activeCard };
+      if (this.#currentUserHash !== master) await this.#returnToMaster();
+      const { owner, assertCurrent } = this.#masterPersonaSession('keyring');
+      const slot = await this.#readProvenSlotJson(KEYRING_SLOT, owner, assertCurrent);
+      if (slot.kind === 'unavailable') throw new KeyringRefusedError('unavailable', 'The added accounts cannot be read now. Try again when you are online.');
+      const { entries, views } = readKeyring(slot.kind === 'found' ? slot.value : null);
+      const entry = entries.get(userHash);
+      if (!entry) {
+        const damaged = views.find((view) => view.userHash === userHash)?.damaged;
+        throw damaged
+          ? new KeyringRefusedError('damaged', `This account cannot be opened: ${damaged} Add it again.`)
+          : new KeyringRefusedError('unavailable', 'This account is not among the added accounts.');
+      }
+      return this.#activateIdentity(entry.card, entry.keys);
     });
   }
 

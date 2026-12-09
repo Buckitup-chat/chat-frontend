@@ -293,6 +293,9 @@ export const userPQStore = defineStore('userPQ', () => {
   /** The master's persona `index`, opened with keys derived from the master's vault. */
   const activatePersona = (index, name) => switchIdentity(() => em.value.activatePersona(index, name));
 
+  /** An account added to the master's keyring, opened with the keys the keyring holds for it. */
+  const activateKeyringAccount = (userHash) => switchIdentity(() => em.value.activateKeyringAccount(userHash));
+
   /** The active identity's writes not sent yet: what leaving it now leaves behind. */
   const unsentWriteCount = async () => (em.value ? em.value.unsentWriteCount() : 0);
 
@@ -716,6 +719,7 @@ export const userPQStore = defineStore('userPQ', () => {
     activateIdentity,
     returnToMaster,
     activatePersona,
+    activateKeyringAccount,
     unsentWriteCount,
     dismissReturnedAfterReload,
     deleteAccount,
