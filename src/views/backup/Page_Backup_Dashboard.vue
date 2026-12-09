@@ -35,9 +35,12 @@
 					<CommunityBackupCard />
 				</div>
 
+				<!-- What a backup of the master brings back with it (task-subaccounts-client.md § Backups). -->
+				<p v-if="$userPQ.activeIsMaster && setLine" class="ui-small ui-secondary" data-test="backup-set-count">{{ setLine }}</p>
 				<PasskeyRecoveryCard v-if="$userPQ.activeIsMaster" />
 				<p v-else class="ui-small ui-secondary" data-test="passkey-recovery-master-only">
-					Passkey recovery is set up in the account your passkey opens. This identity comes back with it.
+					Passkey recovery is set up in {{ masterName }}, the account your passkey opens. This identity comes back with it: restore
+					{{ masterName }} and switch to it from there.
 				</p>
 
 				<!-- The other side of it: pieces of contacts' backups this account keeps. -->
@@ -168,10 +171,26 @@ import PasskeyRecoveryCard from '@/components/recovery/PasskeyRecoveryCard.vue';
 import { healthView, isLiveBackup } from '@/components/recovery/backup/backupFlow';
 import { useRecoveryBackupStore } from '@/store/recoveryBackup.store';
 import { userPQStore } from '@/store/userPQ.store';
+import { useIdentitySetStore } from '@/store/identitySet.store';
 import { backupFileSavedAt } from '@/lib/backupFileRecord';
 import { shortDay } from '@/lib/shortDate';
 
 const $userPQ = userPQStore();
+const identitySet = useIdentitySetStore();
+
+const masterName = computed(() => $userPQ.getMyUserByHash($userPQ.masterUserHash)?.name || 'your account');
+
+// "N identities come back with this account": the set as read, personas and
+// accounts that open; "at least" while a branch could not be read.
+const setLine = computed(() => {
+	if (identitySet.state !== 'listed' && identitySet.state !== 'incomplete') return '';
+	const n = identitySet.recoverable;
+	if (!n && identitySet.state === 'listed') return '';
+	const count = `${n} ${n === 1 ? 'identity comes' : 'identities come'}`;
+	return identitySet.state === 'incomplete'
+		? `At least ${count} back with this account; some of your accounts cannot be read now.`
+		: `${count[0].toUpperCase()}${count.slice(1)} back with this account.`;
+});
 const $modal = inject('$modal');
 const store = useRecoveryBackupStore();
 

@@ -96,6 +96,12 @@ describe('the keyring as read', () => {
 		expect(views).toEqual([expect.objectContaining({ userHash: bob.identity.user_hash, damaged: expect.stringMatching(/contact certificate/) })]);
 	});
 
+	it('reads a detached entry, as a copy not yet written back holds it (null), as gone, not damaged', () => {
+		const { entries, views } = readKeyring({ entries: { [String(bob.identity.user_hash)]: null, [String(carol.identity.user_hash)]: entry(carol) } });
+		expect([...entries.keys()]).toEqual([carol.identity.user_hash]);
+		expect(views.map((v) => v.userHash)).toEqual([carol.identity.user_hash]);
+	});
+
 	it('is empty for a record with no entries', () => {
 		expect(readKeyring(null).views).toEqual([]);
 		expect(readKeyring({ entries: [] }).views).toEqual([]);

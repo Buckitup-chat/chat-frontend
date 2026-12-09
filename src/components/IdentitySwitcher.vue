@@ -99,17 +99,63 @@
 							Waiting to send · {{ waitingOf(account.userHash) }}
 						</div>
 						<div v-if="!account.damaged && account.noGuardianKeys" class="ui-small ui-secondary" data-test="keyring-no-guardian">No guardian keys</div>
+						<div v-if="branchUnavailable(account.userHash)" class="ui-small _waiting" data-test="keyring-branch-unavailable">
+							Its own personas and accounts cannot be read now.
+						</div>
 					</div>
 					<button v-if="account.damaged && $userPQ.activeIsMaster" type="button" class="btn btn-outline-dark btn-sm" :disabled="busy"
 						data-test="keyring-add-again" @click="openAddAccount">Add again</button>
 					<button v-else-if="!account.damaged && account.userHash !== $userPQ.currentUserHash" type="button" class="btn btn-dark btn-sm" :disabled="busy"
 						data-test="keyring-switch" @click="switchToAccount(account)">Switch</button>
+					<template v-if="$userPQ.activeIsMaster">
+						<button v-if="!account.damaged" type="button" class="btn btn-outline-dark btn-sm" :disabled="busy"
+							data-test="keyring-export" @click="exportAccount(account)">Export</button>
+						<button type="button" class="btn btn-outline-danger btn-sm" :disabled="busy"
+							data-test="keyring-detach" @click="detach(account)">Detach</button>
+					</template>
 				</li>
 			</ul>
 
 			<button v-if="$userPQ.activeIsMaster" type="button" class="btn btn-outline-dark btn-sm align-self-start ms-3" data-test="keyring-add" @click="openAddAccount">
 				Add account
 			</button>
+		</section>
+
+		<section v-if="$userPQ.masterUserHash" class="_personas" data-test="identity-set">
+			<div v-if="identitySet.state === 'loading'" class="ui-small ui-secondary px-3" data-test="set-loading">Reading the identities your accounts lead to…</div>
+			<div v-else-if="identitySet.state === 'incomplete'" class="ui-small _waiting px-3" data-test="set-incomplete">
+				Some of your accounts cannot be read now, so what they lead to is not all listed. They are read again when you are back online.
+			</div>
+			<div v-else-if="identitySet.state === 'error'" class="ui-small _waiting px-3" data-test="set-error">{{ identitySet.error }}</div>
+			<div v-if="(identitySet.state === 'incomplete' || identitySet.state === 'error') && $userPQ.activeIsMaster" class="px-3">
+				<button type="button" class="btn btn-outline-dark btn-sm" data-test="set-retry" @click="identitySet.retry()">Read again</button>
+			</div>
+			<div v-else-if="identitySet.masterOnly && $userPQ.activeIsMaster" class="ui-small ui-secondary px-3" data-test="set-master-only">
+				Only {{ masterName }} is here so far. Create a persona or add an account to act as another identity.
+			</div>
+
+			<template v-if="identitySet.reachedFurther.length">
+				<div class="ui-small ui-secondary _heading">Reached through your added accounts</div>
+				<ul class="_list">
+					<li v-for="node in identitySet.reachedFurther" :key="node.userHash" class="_row" data-test="set-row">
+						<div class="_text">
+							<div class="_row-name">{{ nodeName(node) }}</div>
+							<div class="ui-small ui-secondary" data-test="set-via">
+								{{ node.kind === 'persona' ? 'A persona' : 'An account' }} of {{ ownerName(node.owner) }}
+							</div>
+							<div v-if="node.kind === 'account' && serverLine(node.server)" class="ui-small ui-secondary" data-test="set-server-line">{{ serverLine(node.server) }}</div>
+							<div v-if="node.kind === 'account' && node.damaged" class="ui-small _waiting" data-test="set-damaged">Damaged: {{ node.damaged }}</div>
+							<div v-else-if="node.kind === 'account' && node.unavailable" class="ui-small _waiting" data-test="set-unavailable">Its own personas and accounts cannot be read now.</div>
+							<div v-if="node.userHash === $userPQ.currentUserHash" class="ui-small ui-secondary" data-test="set-active">Acting as this identity</div>
+							<div v-else-if="waitingOf(node.userHash)" class="ui-small _waiting" data-test="identity-waiting">
+								Waiting to send · {{ waitingOf(node.userHash) }}
+							</div>
+						</div>
+						<button v-if="node.userHash !== $userPQ.currentUserHash && !(node.kind === 'account' && node.damaged)" type="button" class="btn btn-dark btn-sm"
+							:disabled="busy" data-test="set-switch" @click="switchToSetNode(node)">Switch</button>
+					</li>
+				</ul>
+			</template>
 		</section>
 	</div>
 </template>
@@ -120,14 +166,17 @@ import { userPQStore } from '@/store/userPQ.store';
 import { usePersonasStore, type PersonaView } from '@/store/personas.store';
 import { useKeyringStore } from '@/store/keyring.store';
 import { serverLine, type KeyringView } from '@/lib/keyring/keyring';
+import { useIdentitySetStore } from '@/store/identitySet.store';
+import type { SetNode } from '@/lib/identitySet/identitySet';
 import { shortUserId } from '@/lib/shortUserId';
 
-type Swal = { fire: (options: Record<string, unknown>) => Promise<{ isConfirmed?: boolean; value?: unknown }> };
+type Swal = { fire: (options: Record<string, unknown>) => Promise<{ isConfirmed?: boolean; isDenied?: boolean; value?: unknown }> };
 type LeftIdentity = { userHash: string; name: string; master: boolean; pendingWrites: number | null };
 
 const $userPQ = userPQStore();
 const personas = usePersonasStore();
 const keyring = useKeyringStore();
+const identitySet = useIdentitySetStore();
 const $mitt = inject<{ emit: (event: string, data?: unknown) => void } | null>('$mitt', null);
 const $swal = inject<Swal | null>('$swal', null);
 const busy = ref(false);
@@ -209,6 +258,53 @@ const switchToAccount = async (account: KeyringView) => {
 };
 
 const openAddAccount = () => $mitt?.emit('modal::open', { id: 'keyring_add' });
+
+// The person's set past the master's own personas and accounts (identitySet.store).
+const nodeName = (node: SetNode) => (node.kind === 'account' ? node.label || node.name : node.name) || shortUserId(node.userHash);
+const ownerName = (owner: string) => {
+	const node = identitySet.byHash(owner);
+	return node ? nodeName(node) : shortUserId(owner);
+};
+const branchUnavailable = (userHash: string) => {
+	const node = identitySet.byHash(userHash);
+	return node?.kind === 'account' && !!node.unavailable;
+};
+const switchToSetNode = async (node: SetNode) => {
+	if (busy.value || !(await confirmLeaving())) return;
+	await act('Could not switch', () => identitySet.activate(node));
+};
+
+/** A backup file of an added account, from its keyring entry. */
+const exportAccount = (account: KeyringView) =>
+	$mitt?.emit('modal::open', { id: 'account_backup_local', exportOf: account.userHash, name: account.label || account.name });
+
+/**
+ * Detaching takes the account out of this set on every device of the master;
+ * its own vault, passkey and backups stay where they are. A backup of it is
+ * offered first: this may be the only place its keys are kept.
+ */
+const detach = async (account: KeyringView) => {
+	if (busy.value || !$swal) return;
+	const name = account.label || account.name || shortUserId(account.userHash);
+	const answer = await $swal.fire({
+		icon: 'warning',
+		title: `Detach ${name}?`,
+		text: `${name} leaves ${masterName.value}'s set on every device of ${masterName.value}. Its own vault, passkey and backups stay where they are. If this is the only copy of its keys you have, export a backup file first.`,
+		showCancelButton: true,
+		showDenyButton: !account.damaged,
+		denyButtonText: 'Export a backup first',
+		confirmButtonText: 'Detach',
+	});
+	if (answer.isDenied) {
+		exportAccount(account);
+		return;
+	}
+	if (!answer.isConfirmed) return;
+	await act('Could not detach the account', async () => {
+		await identitySet.detach(account.userHash);
+		await keyring.load();
+	});
+};
 
 // Where the active identity lives, when it is an added account of another server.
 const activeServerLine = computed(() => serverLine(keyring.byHash($userPQ.currentUserHash)?.server));

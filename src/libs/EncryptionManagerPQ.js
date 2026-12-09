@@ -19,6 +19,8 @@ import {
 import {
   KEYRING_SLOT, KeyringRefusedError, cardOf, checkAccount, keyringPatch, keysOf, readKeyring, serverOrigin,
 } from '@/lib/keyring/keyring';
+import { walkSet, wipeSource } from '@/lib/identitySet/identitySet';
+import { readShapeOnce } from '@/lib/data/shapeRead';
 import {
   storeUserCardIntentUnderLock, storeCardIntentUnderLock, withCardLock, decideCardConstruction, acceptedCardTimestamp,
   BootstrapCardRejectedError, CardAuthoringBlockedError, freshestOwnCard,
@@ -1931,6 +1933,171 @@ export class EncryptionManagerPQ extends EventTarget {
           : new KeyringRefusedError('unavailable', 'This account is not among the added accounts.');
       }
       return this.#activateIdentity(entry.card, entry.keys);
+    });
+  }
+
+  // ---------- the person's set (task-subaccounts-client.md § The person's set) ----------
+  //
+  // Read while the master is active: its own slots through its session, those
+  // of every account reached through a keyring under that account's keys, in
+  // a read context of the walk's own (#readAccountSlots) that keeps no
+  // subscription, no session and no key past the walk (lib/identitySet).
+
+  /** Lists the master's set: SetNodes, no keys; `complete` false when a branch could not be read. */
+  listSet() {
+    const { owner, assertCurrent } = this.#masterPersonaSession('identity set');
+    return this.#personaWork(owner, async () => {
+      const walk = await this.#walkMasterSet(owner, assertCurrent);
+      return { nodes: walk.nodes, complete: walk.complete };
+    });
+  }
+
+  async #walkMasterSet(owner, assertCurrent, target = null) {
+    const masterCard = this.#localUserCards.find((card) => card.user_hash === owner);
+    const master = {
+      userHash: owner,
+      name: masterCard?.name ?? '',
+      signSkey: this.#signSkey,
+      cryptSkey: this.#cryptSkey,
+      signPkey: masterCard?.sign_pkey ?? '',
+    };
+    const walk = await walkSet(master, {
+      read: (account) => (account === master ? this.#readMasterSlots(owner, assertCurrent) : this.#readAccountSlots(account)),
+      personaHash: (account, index) => {
+        const family = accountPersonas({ signSkey: account.signSkey, cryptSkey: account.cryptSkey });
+        try {
+          return family.userHash(index);
+        } finally {
+          family.wipe();
+        }
+      },
+      open: (entry) => ({
+        userHash: entry.card.user_hash,
+        name: entry.card.name,
+        signSkey: base64Bytes(entry.keys.sign_skey),
+        cryptSkey: base64Bytes(entry.keys.crypt_skey),
+        signPkey: entry.card.sign_pkey,
+      }),
+    }, { target });
+    assertCurrent();
+    return { ...walk, master };
+  }
+
+  // The master's own slots, through its session: its pending writes included.
+  async #readMasterSlots(owner, assertCurrent) {
+    const personas = await this.readPersonasSlot();
+    if (personas.kind === 'unavailable') return { kind: 'unavailable', reason: 'your personas cannot be read now' };
+    const keyring = await this.#readProvenSlotJson(KEYRING_SLOT, owner, assertCurrent);
+    if (keyring.kind === 'unavailable') return { kind: 'unavailable', reason: 'your added accounts cannot be read now' };
+    return {
+      kind: 'read',
+      personas: personas.kind === 'found' ? personas.entries : null,
+      keyring: keyring.kind === 'found' ? readKeyring(keyring.value) : null,
+    };
+  }
+
+  // Another account's `personas` and `keyring` slots, read as the public can
+  // read them and opened with its own keys: its root at the address its crypt
+  // key derives, each row verified against its own signing key. Anything not
+  // read, verified or opened makes the account unavailable, never empty.
+  async #readAccountSlots(account) {
+    const unavailable = { kind: 'unavailable', reason: `${account.name || 'An account'} cannot be read now` };
+    try {
+      const storageKey = await deriveStorageKey(account.cryptSkey);
+      const signPkeyOf = async (userHash) => (userHash === account.userHash ? account.signPkey : null);
+      const readJson = async (uuid) => {
+        const rows = await readShapeOnce('user_storage', `uuid='${uuid}'`, AbortSignal.timeout(20_000));
+        const row = rows.find((r) => r.user_hash === account.userHash);
+        if (!row) return null;
+        if ((await verifyReplicatedRow('user_storage', row, signPkeyOf)).status !== 'verified') throw new Error('a row does not verify');
+        if (wireBool(row.deleted_flag) || !row.value_b64) return null;
+        return openJson(storageKey, row.value_b64);
+      };
+      const root = await readJson(deriveRootSlotUuid(account.cryptSkey));
+      const slots = root && typeof root.slots === 'object' && root.slots !== null && !Array.isArray(root.slots) ? root.slots : {};
+      const slot = (name) => (typeof slots[name] === 'string' && SLOT_UUID.test(slots[name]) ? readJson(slots[name]) : null);
+      const personas = await slot(PERSONAS_SLOT);
+      const keyring = await slot(KEYRING_SLOT);
+      return {
+        kind: 'read',
+        personas: personas ? entriesOf(personas) : null,
+        keyring: keyring ? readKeyring(keyring) : null,
+      };
+    } catch (e) {
+      console.warn('[EncryptionManagerPQ] an account of the set could not be read:', e?.message ?? e);
+      return unavailable;
+    }
+  }
+
+  /**
+   * Makes identity `userHash` of the master's set the active identity: the
+   * walk finds what opens it — a persona's owner's keys, an added account's
+   * keyring entry, at any depth — and activateIdentity opens it. From another
+   * identity the switch passes through the master first, whose slots the
+   * walk reads. A persona's card must be on the server already (activatePersona).
+   */
+  activateSetIdentity(userHash) {
+    return this.#serialized(async () => {
+      const vault = this.#currentVault;
+      const master = this.#masterUserHash;
+      if (!vault || !master || !this.isAuth) throw new Error('Sign in to your account before switching identities.');
+      if (this.#currentUserHash === userHash) return { ...this.#activeIdentityCard() };
+      if (userHash === master) return this.#returnToMaster();
+      if (this.#currentUserHash !== master) await this.#returnToMaster();
+      const { owner, assertCurrent } = this.#masterPersonaSession('identity set');
+      const walk = await this.#walkMasterSet(owner, assertCurrent, userHash);
+      const found = walk.found;
+      if (!found) throw new KeyringRefusedError('unavailable', 'This identity is not in your set now, or cannot be read.');
+      if (found.kind === 'account') return this.#activateIdentity(found.entry.card, found.entry.keys);
+      const persona = derivePersona({ signSkey: found.owner.signSkey, cryptSkey: found.owner.cryptSkey }, found.index);
+      // The owner's keys came with the walk; the master's are the session's own.
+      if (found.owner !== walk.master) wipeSource(found.owner);
+      try {
+        const identity = { ...cardKeyFields(persona), name: found.name };
+        const card = await readServerCard(identity.user_hash);
+        assertCurrent();
+        if (card.kind === 'unavailable') throw new PersonaReadUnavailableError(`the card of ${found.name}`, card.error);
+        if (card.kind !== 'found' || !card.verified) throw new PersonaCardPendingError();
+        return await this.#activateIdentity(identity, {
+          sign_skey: arrayToBase64(persona.signSkey),
+          crypt_skey: arrayToBase64(persona.cryptSkey),
+          contact_skey: bytesToHex(persona.contactSkey),
+          evm_skey: bytesToHex(persona.evmSkey),
+          meta_seed: bytesToHex(persona.metaSeed),
+        });
+      } finally {
+        wipePersona(persona);
+      }
+    });
+  }
+
+  /**
+   * Detaches added account `userHash` from the master's keyring (task-subaccounts-client.md
+   * § Added accounts: entries are removed only by the person). Its own vault,
+   * passkey and backups elsewhere are untouched; only this keyring forgets it.
+   */
+  detachKeyringAccount(userHash) {
+    const { owner, assertCurrent } = this.#masterPersonaSession('keyring');
+    return this.#personaWork(owner, async () => {
+      const slot = await this.#readProvenSlotJson(KEYRING_SLOT, owner, assertCurrent);
+      if (slot.kind === 'unavailable') throw new KeyringRefusedError('unavailable', 'The added accounts cannot be read now, so nothing was changed.');
+      const listed = slot.kind === 'found' ? readKeyring(slot.value).views : [];
+      if (!listed.some((view) => view.userHash === userHash)) throw new KeyringRefusedError('unavailable', 'This account is not added to your account.');
+      const saved = await this.saveSlotJson(KEYRING_SLOT, keyringPatch({ [userHash]: null }));
+      assertCurrent();
+      return { userHash, slot: saved.status };
+    });
+  }
+
+  /** Added account `userHash` as a backup of it carries it, from the master's keyring: what a backup file of it holds. */
+  exportKeyringAccount(userHash) {
+    const { owner, assertCurrent } = this.#masterPersonaSession('keyring');
+    return this.#personaWork(owner, async () => {
+      const slot = await this.#readProvenSlotJson(KEYRING_SLOT, owner, assertCurrent);
+      if (slot.kind === 'unavailable') throw new KeyringRefusedError('unavailable', 'The added accounts cannot be read now.');
+      const entry = slot.kind === 'found' ? readKeyring(slot.value).entries.get(userHash) : undefined;
+      if (!entry) throw new KeyringRefusedError('damaged', 'This account cannot be exported from here: it is not added, or its entry is damaged.');
+      return { version: 1, identity: { ...entry.card }, keys: { ...entry.keys } };
     });
   }
 

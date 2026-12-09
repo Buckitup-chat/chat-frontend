@@ -176,6 +176,8 @@ export function readKeyring(record: unknown): { entries: Map<string, KeyringEntr
 	const views: KeyringView[] = [];
 	if (!map || typeof map !== 'object' || Array.isArray(map)) return { entries, views };
 	for (const [userHash, raw] of Object.entries(map as Record<string, unknown>)) {
+		// A detached entry, as a copy not yet written back holds it: gone, not damaged.
+		if (raw === null) continue;
 		const e = (raw && typeof raw === 'object' ? raw : {}) as Partial<KeyringEntry>;
 		const card = cardOf((e.card ?? {}) as Record<string, unknown>);
 		const view: KeyringView = {

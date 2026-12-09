@@ -57,6 +57,7 @@ const keyring = reactive({
 	state: 'listed' as string,
 	error: null as string | null,
 	byHash(hash: string | null) { return this.accounts.find((a) => a.userHash === hash) ?? null; },
+	load: vi.fn(async () => {}),
 	activate: vi.fn(async (account: Added) => {
 		userPQ.currentUser = { user_hash: account.userHash, name: account.name };
 		userPQ.currentUserHash = account.userHash;
@@ -64,6 +65,24 @@ const keyring = reactive({
 	}),
 });
 vi.mock('@/store/keyring.store', () => ({ useKeyringStore: () => keyring }));
+
+type Node = { kind: string; userHash: string; name: string; label?: string; owner?: string; depth: number; server?: string; damaged?: string; unavailable?: string };
+const identitySet = reactive({
+	nodes: [] as Node[],
+	state: 'listed' as string,
+	error: null as string | null,
+	get reachedFurther(): Node[] { return this.nodes.filter((n: Node) => n.kind !== 'master' && n.depth > 1); },
+	get masterOnly(): boolean { return this.state === 'listed' && this.nodes.length === 1; },
+	byHash(hash: string | null): Node | null { return this.nodes.find((n: Node) => n.userHash === hash) ?? null; },
+	activate: vi.fn(async (node: Node) => {
+		userPQ.currentUser = { user_hash: node.userHash, name: node.name };
+		userPQ.currentUserHash = node.userHash;
+		userPQ.activeIsMaster = false;
+	}),
+	detach: vi.fn(async () => {}),
+	retry: vi.fn(async () => {}),
+});
+vi.mock('@/store/identitySet.store', () => ({ useIdentitySetStore: () => identitySet }));
 vi.mock('@/lib/keyring/keyring', () => ({
 	serverLine: (server: string | null | undefined) => (server && server !== 'https://here.example' ? `from ${new URL(server).host} · on here.example` : null),
 }));
@@ -92,6 +111,11 @@ beforeEach(() => {
 	keyring.accounts = [];
 	keyring.state = 'listed';
 	keyring.activate.mockClear();
+	identitySet.nodes = [];
+	identitySet.state = 'listed';
+	identitySet.activate.mockClear();
+	identitySet.detach.mockClear();
+	identitySet.retry.mockClear();
 	mitt.emit.mockClear();
 	swal.fire.mockClear();
 	swal.fire.mockImplementation(async () => ({ isConfirmed: false }));
@@ -272,5 +296,113 @@ describe('added accounts in the switcher', () => {
 		const wrapper = mountSwitcher();
 		expect(wrapper.find('[data-test="keyring-add"]').exists()).toBe(false);
 		expect(wrapper.find('[data-test="keyring-add-again"]').exists()).toBe(false);
+	});
+});
+
+describe('the person\'s set in the switcher', () => {
+	const BOB = 'u_' + 'b'.repeat(128);
+	const BOB_P = 'u_' + '1'.repeat(128);
+	const CAROL = 'u_' + 'c'.repeat(128);
+	const DAN = 'u_' + 'd'.repeat(128);
+	const bob: Added = { userHash: BOB, label: 'Bob', name: 'Bob', server: 'https://here.example', added_at: 1 };
+
+	beforeEach(() => {
+		actAs(MASTER, 'Alice');
+		keyring.accounts = [bob];
+		identitySet.nodes = [
+			{ kind: 'master', userHash: MASTER, name: 'Alice', depth: 0 },
+			{ kind: 'account', userHash: BOB, name: 'Bob', label: 'Bob', owner: MASTER, depth: 1, server: 'https://here.example' },
+			{ kind: 'persona', userHash: BOB_P, name: 'Bob at work', owner: BOB, depth: 2 },
+			{ kind: 'account', userHash: CAROL, name: 'Carol', label: 'Carol', owner: BOB, depth: 2, server: 'https://partner.example' },
+			{ kind: 'account', userHash: DAN, name: 'Dan', label: 'Dan', owner: BOB, depth: 2, server: 'https://here.example', damaged: 'Its contact key is not the one its card certifies.' },
+		];
+	});
+
+	it('lists what the master\'s accounts lead to, whose each is, and switches to one', async () => {
+		const wrapper = mountSwitcher();
+		const rows = wrapper.findAll('[data-test="set-row"]');
+		expect(rows.map((r) => r.get('[data-test="set-via"]').text())).toEqual(['A persona of Bob', 'An account of Bob', 'An account of Bob']);
+		expect(rows[1].get('[data-test="set-server-line"]').text()).toBe('from partner.example · on here.example');
+		// a damaged one is shown, never offered to open
+		expect(rows[2].get('[data-test="set-damaged"]').text()).toContain('contact key');
+		expect(rows[2].find('[data-test="set-switch"]').exists()).toBe(false);
+
+		await rows[0].get('[data-test="set-switch"]').trigger('click');
+		await flushPromises();
+		expect(identitySet.activate).toHaveBeenCalledWith(expect.objectContaining({ userHash: BOB_P }));
+	});
+
+	it('shows the set\'s states: reading, incomplete, error, and the master alone', () => {
+		identitySet.state = 'loading';
+		expect(mountSwitcher().find('[data-test="set-loading"]').exists()).toBe(true);
+		identitySet.state = 'incomplete';
+		expect(mountSwitcher().get('[data-test="set-incomplete"]').text()).toContain('cannot be read now');
+		identitySet.state = 'error';
+		identitySet.error = 'boom';
+		expect(mountSwitcher().get('[data-test="set-error"]').text()).toBe('boom');
+		identitySet.state = 'listed';
+		identitySet.nodes = [identitySet.nodes[0]];
+		keyring.accounts = [];
+		expect(mountSwitcher().get('[data-test="set-master-only"]').text()).toContain('Only Alice is here so far');
+	});
+
+	it('offers to read the set again when it could not be read whole, and only to the master', async () => {
+		for (const state of ['incomplete', 'error']) {
+			identitySet.state = state;
+			identitySet.retry.mockClear();
+			const wrapper = mountSwitcher();
+			await wrapper.get('[data-test="set-retry"]').trigger('click');
+			expect(identitySet.retry).toHaveBeenCalledTimes(1);
+		}
+		identitySet.state = 'listed';
+		expect(mountSwitcher().find('[data-test="set-retry"]').exists()).toBe(false);
+		identitySet.state = 'incomplete';
+		actAs(BOB_P, 'Bob at work');
+		expect(mountSwitcher().find('[data-test="set-retry"]').exists()).toBe(false);
+	});
+
+	it('marks an added account whose own slots cannot be read', () => {
+		identitySet.nodes[1] = { ...identitySet.nodes[1], unavailable: 'Bob cannot be read now' };
+		expect(mountSwitcher().get('[data-test="keyring-branch-unavailable"]').text()).toContain('cannot be read now');
+	});
+
+	it('exports an added account as a backup file', async () => {
+		const wrapper = mountSwitcher();
+		await wrapper.get('[data-test="keyring-export"]').trigger('click');
+		expect(mitt.emit).toHaveBeenCalledWith('modal::open', { id: 'account_backup_local', exportOf: BOB, name: 'Bob' });
+	});
+
+	it('offers an export before detaching, and detaches only when the person says so', async () => {
+		const wrapper = mountSwitcher();
+		// the person picks the export first: nothing is detached
+		swal.fire.mockImplementationOnce(async () => ({ isDenied: true }) as never);
+		await wrapper.get('[data-test="keyring-detach"]').trigger('click');
+		await flushPromises();
+		expect(swal.fire).toHaveBeenCalledWith(expect.objectContaining({ title: 'Detach Bob?', showDenyButton: true, denyButtonText: 'Export a backup first' }));
+		expect(mitt.emit).toHaveBeenCalledWith('modal::open', { id: 'account_backup_local', exportOf: BOB, name: 'Bob' });
+		expect(identitySet.detach).not.toHaveBeenCalled();
+
+		// cancelled: nothing
+		swal.fire.mockImplementationOnce(async () => ({}) as never);
+		await wrapper.get('[data-test="keyring-detach"]').trigger('click');
+		await flushPromises();
+		expect(identitySet.detach).not.toHaveBeenCalled();
+
+		// confirmed: detached, and the list read again
+		swal.fire.mockImplementationOnce(async () => ({ isConfirmed: true }));
+		await wrapper.get('[data-test="keyring-detach"]').trigger('click');
+		await flushPromises();
+		expect(identitySet.detach).toHaveBeenCalledWith(BOB);
+		expect(keyring.load).toHaveBeenCalled();
+	});
+
+	it('offers no export, detach or adding while another identity is active', () => {
+		actAs(BOB_P, 'Bob at work');
+		const wrapper = mountSwitcher();
+		expect(wrapper.find('[data-test="keyring-export"]').exists()).toBe(false);
+		expect(wrapper.find('[data-test="keyring-detach"]').exists()).toBe(false);
+		expect(wrapper.find('[data-test="set-master-only"]').exists()).toBe(false);
+		// the set stays listed, and the active one is marked
+		expect(wrapper.get('[data-test="set-active"]').text()).toContain('Acting as this identity');
 	});
 });

@@ -35,8 +35,12 @@ const backupFileName = (rawName, encrypted) => {
  * `exportToFile()` resolves when the file has been handed to the browser and
  * the form has been reset. It throws if the vault cannot be read or the write
  * fails, so each screen keeps its own wording for the failure.
+ *
+ * `source`: another account than the active one — an added account of the
+ * master's keyring, exported before it is detached: `{ name, load }`, where
+ * `load` resolves to its backup contents. Without one, the active account.
  */
-export function useLocalBackupExport() {
+export function useLocalBackupExport({ source = null } = {}) {
 	const $userPQ = userPQStore();
 
 	const protect = ref(true);
@@ -74,16 +78,18 @@ export function useLocalBackupExport() {
 		// a second click would export, derive and download the whole thing twice.
 		processing.value = true;
 		try {
-			const vault = await $userPQ.exportBackup();
+			const vault = source ? await source.load() : await $userPQ.exportBackup();
 
 			const json = JSON.stringify(vault, null, 2);
 			// PBKDF2-SHA-256 600k → AES-256-GCM (src/lib/backupCrypto.ts). The
 			// previous scheme derived its key by slicing the password bytes, so a
 			// ten-character password left a two-byte key.
 			const body = password.value ? await encryptBackupFile(json, password.value) : json;
-			downloadFile(body, backupFileName($userPQ.currentUser?.name || 'account', !!password.value), 'text/plain');
+			const name = source ? source.name : $userPQ.currentUser?.name;
+			downloadFile(body, backupFileName(name || 'account', !!password.value), 'text/plain');
 			void markFileBackupMade(vault.identity.user_hash);
-			if ($userPQ.currentUserHash) rememberBackupFileSaved($userPQ.currentUserHash);
+			const saved = source ? vault.identity.user_hash : $userPQ.currentUserHash;
+			if (saved) rememberBackupFileSaved(saved);
 
 			showPassword.value = true;
 			password.value = '';
