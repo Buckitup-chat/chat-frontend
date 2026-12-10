@@ -14,6 +14,7 @@ import { getDialogCollections } from '@/lib/data/collections';
 import { settled } from '@/lib/data/shapeLink';
 import { readableOwnEntries, type OutboxEntry } from '@/lib/data/outbox';
 import { intentsOf } from '@/lib/data/intents';
+import { getAllAcceptedForRelation, freshestOf } from '@/lib/data/acceptedSnapshot';
 import { kvGet, kvSet } from '@/lib/data/localStore';
 import { withNamedLock } from '@/lib/data/serialized';
 import { assertSessionUnchanged } from '@/lib/data/sessionGuard';
@@ -113,7 +114,11 @@ async function pendingNoteWrites(owner: string, ctx: NoteDialogContext): Promise
 	let outbox: OutboxEntry[];
 	let intents: Awaited<ReturnType<typeof intentsOf>>;
 	try {
-		[outbox, intents] = await Promise.all([readableOwnEntries(owner), intentsOf(owner)]);
+		// An intent is resolved only once its write is stored in the outbox:
+		// read in this order, a write on its way from one to the other is seen
+		// in one of them. Read at once, it can be in neither.
+		intents = await intentsOf(owner);
+		outbox = await readableOwnEntries(owner);
 	} catch (e) {
 		return { kind: 'pending', reason: `this device's writes cannot be read now (${String((e as Error)?.message ?? e)})` };
 	}
@@ -147,13 +152,42 @@ const liveWithin = async (coll: unknown): Promise<boolean> => {
 	return state.state === 'live';
 };
 
+/**
+ * The note's messages as the server holds them: the live shape's tips, each
+ * replaced by this device's accepted revision when that one is newer and
+ * live. A message is confirmed on acceptance, not visibility, and recorded in
+ * the accepted snapshot as it is accepted (coordinator.ts reconcileAccepted):
+ * a live revision the server took and the shape does not show yet — a new
+ * message, or an edit over another device's retraction — is live there
+ * unless a newer revision retracts it, which the shape will show. An accepted
+ * retraction never stands in for the shape: a phase waits until the shape
+ * shows it, so another device's newer revision over it is seen first.
+ * Not known when the accepted snapshot cannot be read.
+ */
+async function messageTips(ctx: NoteDialogContext, messages: { toArray: Row[] }): Promise<Row[] | null> {
+	let accepted: Row[];
+	try {
+		accepted = (await getAllAcceptedForRelation('dialog_messages')).filter((r) =>
+			r.dialog_hash === ctx.dialogHash && r.sender_hash === ctx.authorHash);
+	} catch {
+		return null;
+	}
+	const tips = new Map(messages.toArray.filter((r) => r.dialog_hash === ctx.dialogHash).map((r) => [r.message_id, r]));
+	for (const row of accepted) {
+		const shown = tips.get(row.message_id);
+		if (!wireBool(row.deleted_flag) && row !== shown && freshestOf(shown, row) === row) tips.set(row.message_id, row);
+	}
+	return [...tips.values()];
+}
+
 /** The note as the server holds it: only a shape that is live is evidence; anything less is not known. */
 async function deletionEvidence(ctx: NoteDialogContext, listEntry: NoteDeletionWrites['listEntry']): Promise<NoteDeletionState> {
 	const colls = getDialogCollections(ctx.dialogHash) as unknown as { messages: { toArray: Row[] }; keys: { toArray: Row[] } };
 	const [messagesLive, keysLive, entry] = await Promise.all([liveWithin(colls.messages), liveWithin(colls.keys), listEntry()]);
 	const key = keysLive ? colls.keys.toArray.find((r) => r.sender_hash === ctx.authorHash) ?? null : null;
+	const tips = messagesLive ? await messageTips(ctx, colls.messages) : null;
 	return {
-		messages: messagesLive ? { status: 'complete', tips: colls.messages.toArray.filter((r) => r.dialog_hash === ctx.dialogHash) } : { status: 'incomplete' },
+		messages: tips ? { status: 'complete', tips } : { status: 'incomplete' },
 		dialogKey: !keysLive ? { status: 'unknown' } : key ? { status: 'found', row: key } : { status: 'absent' },
 		listEntry: { status: entry },
 	};
