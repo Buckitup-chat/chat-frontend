@@ -22,6 +22,10 @@ const server = {
 	mode: null as null | 'unavailable' | 'offline',
 	refusal: 'not_in_trust_chain',
 	refusalStatus: 403,
+	/** A request whose row carries one of these tags is answered only once its gate opens. */
+	gates: new Map<string, Promise<void>>(),
+	/** Tags of the rows a request was made for, gated or not. */
+	reached: new Set<string>(),
 };
 const tagOf = (m: Mutation) => String((m.modified ?? m.changes)?.tag);
 const postedTags = () => server.posts.map((batch) => batch.map(tagOf).join('+'));
@@ -30,6 +34,10 @@ vi.mock('@/api/client', () => ({
 	api: {
 		ingestWithAuthEach: async (mutations: Mutation[]) => {
 			server.posts.push(mutations);
+			for (const m of mutations) {
+				server.reached.add(tagOf(m));
+				await server.gates.get(tagOf(m));
+			}
 			if (server.mode === 'offline') throw new TypeError('Failed to fetch');
 			if (server.mode === 'unavailable') return { status: 503, json: async () => ({}) } as unknown as Response;
 			const results = mutations.map((m, index) => {
@@ -125,6 +133,8 @@ beforeEach(async () => {
 	server.mode = null;
 	server.refusal = 'not_in_trust_chain';
 	server.refusalStatus = 403;
+	server.gates = new Map();
+	server.reached = new Set();
 	chunkCache.clear();
 	vi.stubGlobal('navigator', { locks: makeFakeLockManager() });
 	storage = makeStorage();
@@ -494,6 +504,130 @@ describe('an approval hold is the writing identity\'s', () => {
 		await vi.waitFor(() => expect(derived.at(-1)).toEqual(['notes:dialog_messages']));
 		expect(tab.gate.blockedWriteShapes()).toEqual([]);
 		expect(tab.gate.hasBlockedShapes()).toBe(false);
+	});
+});
+
+describe('a held write the account\'s sender takes while a probe of it is deferred', () => {
+	const NOTES_WRITER = 'u_' + 'c'.repeat(128);
+	const NOTES = { kind: 'notes' } as const;
+	const noteRow = (tag: string, relation: string): Mutation[] => [{
+		type: 'insert',
+		modified: { message_id: `dmsg_${tag}`, sender_hash: NOTES_WRITER, dialog_hash: DIALOG, tag },
+		syncMetadata: { relation },
+	}];
+	const gate = () => {
+		let open!: () => void;
+		const opened = new Promise<void>((resolve) => { open = resolve; });
+		return { opened, open };
+	};
+	/** The next read of `id` by a targeted send (submitEntryToSender) waits for the returned gate. */
+	const holdTargetedRead = (id: string) => {
+		const held = gate();
+		const reached = gate();
+		const get = storage.get.bind(storage);
+		let armed = true;
+		storage.get = async (key: string) => {
+			if (armed && key === id && new Error().stack?.includes('submitEntryToSender')) {
+				armed = false;
+				reached.open();
+				await held.opened;
+			}
+			return get(key);
+		};
+		return { reached: reached.opened, release: held.open };
+	};
+
+	/**
+	 * The race of notesAccess.test.ts "approved, the notes go", gated step by step:
+	 * the account's sender is busy with another write when the probe marks the
+	 * held note write as probed; the sender takes the note write next, and the
+	 * probe's own send finds it in flight and is deferred.
+	 */
+	const raceHeldNoteWrite = async (others: { notes?: Mutation[]; account?: Mutation[] } = {}) => {
+		const [tab] = tabs;
+		tab.outbox._setLeaderForTests(true); // as tests/helpers/twoClients.ts: no send lock between runs
+		const { holdSessionIdentities } = await import('@/lib/data/sessionIdentities');
+		holdSessionIdentities(USER, () => ({ userHash: NOTES_WRITER, signingKey: async () => new Uint8Array(32).fill(5) }));
+		const derived: string[][] = [];
+		let probe: ((scope: string) => Promise<string>) | null = null;
+		tab.ingest.onDerivedApprovalHolds((account, scopes, p) => {
+			if (account !== USER) return;
+			derived.push(scopes);
+			probe = p;
+		});
+		const refused = new tab.ingest.IngestError('refused', { approvalBlocked: true });
+		const note = (await tab.outbox.enqueue(noteRow('note', 'dialog_messages'), USER, { signer: NOTES }))!;
+		await tab.outbox.recordFailure(note, refused);
+		if (others.notes) await tab.outbox.recordFailure((await tab.outbox.enqueue(others.notes, USER, { signer: NOTES }))!, refused);
+		if (others.account) await tab.outbox.recordFailure((await tab.outbox.enqueue(others.account, USER))!, refused);
+		await signIn(tab);
+		await vi.waitFor(() => expect(derived.at(-1)).toContain('notes:dialog_messages'));
+		const heldBefore = [...derived.at(-1)!];
+
+		// The account's sender is busy with another write.
+		const busy = gate();
+		server.gates.set('busy', busy.opened);
+		await tab.outbox.enqueue(card('busy'), USER);
+		tab.ingest.resumePendingWrites(USER, SKEY);
+		await vi.waitFor(() => expect(server.reached.has('busy')).toBe(true));
+
+		// Approved: the probe marks the held note write as probed, then waits.
+		server.writeGrants.add(shapeOfTable('dialog_messages'));
+		const targeted = holdTargetedRead(note);
+		const probed = probe!('notes:dialog_messages');
+		await targeted.reached;
+
+		// The sender, done with the other write, takes the probed note write.
+		const sending = gate();
+		server.gates.set('note', sending.opened);
+		busy.open();
+		await vi.waitFor(() => expect(server.reached.has('note')).toBe(true));
+
+		// The probe's own send finds it in flight: deferred, it proves nothing.
+		targeted.release();
+		expect(await probed).toBe('unknown');
+
+		// The server takes the note write from the account's sender.
+		sending.open();
+		await vi.waitFor(() => expect(entries().find((e) => e.id === note)?.status).toBe('accepted'));
+		expect(postedTags().filter((t) => t === 'note')).toEqual(['note']);
+		return { tab, derived, heldBefore };
+	};
+
+	it('tells the notes identity\'s holds that the write went, though no probe proved it', async () => {
+		const { derived } = await raceHeldNoteWrite();
+		await vi.waitFor(() => expect(derived.at(-1)).toEqual([]));
+	});
+
+	it('announces a change of the holds only when an accepted write was held, and once', async () => {
+		const { outbox, ingest } = tabs[0];
+		const changes: string[] = [];
+		outbox.onApprovalHeldChange((account) => changes.push(account));
+		const plain = (await outbox.enqueue(receipt('plain'), USER))!;
+		const held = (await outbox.enqueue(receipt('held'), USER))!;
+		await outbox.recordFailure(held, new ingest.IngestError('refused', { approvalBlocked: true }));
+		expect(changes).toEqual([USER]); // the hold itself
+		changes.length = 0;
+
+		expect(await outbox.markServerAccepted(plain)).toBe(true);
+		expect(changes).toEqual([]);
+		expect(await outbox.markServerAccepted(held)).toBe(true);
+		expect(changes).toEqual([USER]);
+		expect(entryOf('held').approvalHeld).toBeUndefined();
+		expect(await outbox.markServerAccepted(held)).toBe(true); // already accepted: nothing changes
+		expect(changes).toEqual([USER]);
+	});
+
+	it('keeps every other hold: of the notes identity\'s other shapes, and the account\'s own', async () => {
+		const { tab, derived, heldBefore } = await raceHeldNoteWrite({
+			notes: noteRow('note-key', 'dialog_keys'),
+			account: receipt('mine'),
+		});
+		expect(heldBefore.sort()).toEqual(['notes:dialog_keys', 'notes:dialog_messages']);
+		await vi.waitFor(() => expect(derived.at(-1)).toEqual(['notes:dialog_keys']));
+		expect(tab.gate.isWriteBlocked('dialog_message_receipts')).toBe(true);
+		expect(entryOf('note-key').approvalHeld).toBeTruthy();
+		expect(entryOf('mine').approvalHeld).toBeTruthy();
 	});
 });
 
