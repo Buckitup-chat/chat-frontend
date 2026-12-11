@@ -6,7 +6,7 @@ import { deriveVaultLocator, sealVault } from '@buckitup/pq-client/vaultEnvelope
 import { createPrfPasskey, readLockSeed, assertPrf } from '@buckitup/pq-client/vaultLock';
 import { toBase64 } from '@buckitup/pq-client/signature';
 import { TransportError } from '@buckitup/pq-client/transport';
-import { fetchVault, assertVaultReadableAnonymously } from '@/lib/recovery/vault';
+import { fetchVaults, assertVaultReadableAnonymously } from '@/lib/recovery/vault';
 import { SessionFencedError } from '@/lib/data/sessionGuard';
 import {
 	enablePasskeyRecovery, recoverWithPasskey, retirePasskeyRecovery, credentialKey, recoverySalt, recoveryWrapKey,
@@ -102,7 +102,7 @@ const enabled = async (auth = prfAuthenticator('at-create')) => {
 };
 
 const recover = (auth: ReturnType<typeof prfAuthenticator>) =>
-	recoverWithPasskey({ credentials: auth.credentials, rpId: 'localhost', fetchVault });
+	recoverWithPasskey({ credentials: auth.credentials, rpId: 'localhost', fetchVaults });
 
 const reasonOf = async (p: Promise<unknown>) => {
 	const e = await p.then(() => null, (err) => err);
@@ -662,7 +662,7 @@ describe('recovering where the browser takes one PRF salt per assertion', () => 
 
 	const watchedFetch = () => {
 		const keys: Uint8Array[] = [];
-		return { keys, fetchVault: (key: Uint8Array) => { keys.push(key); return fetchVault(key); } };
+		return { keys, fetchVaults: (key: Uint8Array) => { keys.push(key); return fetchVaults(key); } };
 	};
 	const allZero = (bytes: Uint8Array) => bytes.every((b) => b === 0);
 
@@ -673,7 +673,7 @@ describe('recovering where the browser takes one PRF salt per assertion', () => 
 		const { auth, lock } = await enabled();
 		const requests = oneSaltBrowser(auth, refusal);
 		const fetch = watchedFetch();
-		const { backup: restored, prepared } = await recoverWithPasskey({ credentials: auth.credentials, rpId: 'localhost', fetchVault: fetch.fetchVault });
+		const { backup: restored, prepared } = await recoverWithPasskey({ credentials: auth.credentials, rpId: 'localhost', fetchVaults: fetch.fetchVaults });
 		expect(requests).toEqual([
 			{ salts: 2, boundTo: null },
 			{ salts: 1, boundTo: null },
@@ -797,7 +797,7 @@ describe('recovering where the browser takes one PRF salt per assertion', () => 
 		});
 		auth.choose(lock.credentialId);
 		const fetch = watchedFetch();
-		const result = recoverWithPasskey({ credentials: auth.credentials, rpId: 'localhost', fetchVault: fetch.fetchVault });
+		const result = recoverWithPasskey({ credentials: auth.credentials, rpId: 'localhost', fetchVaults: fetch.fetchVaults });
 		expect(await reasonOf(result)).toBe('wrong-passkey');
 		expect(allZero(fetch.keys[0])).toBe(true);
 	});
@@ -815,7 +815,7 @@ describe('recovering where the browser takes one PRF salt per assertion', () => 
 			throw new DOMException('cancelled', 'NotAllowedError');
 		});
 		const fetch = watchedFetch();
-		const result = recoverWithPasskey({ credentials: second.credentials, rpId: 'localhost', fetchVault: fetch.fetchVault });
+		const result = recoverWithPasskey({ credentials: second.credentials, rpId: 'localhost', fetchVaults: fetch.fetchVaults });
 		expect(await reasonOf(result)).toBe('cancelled');
 		expect(requests).toHaveLength(3);
 		expect(allZero(fetch.keys[0])).toBe(true);
@@ -875,5 +875,64 @@ describe('golden passkey recovery (prf-recovery v1)', () => {
 	it('keys a credential by lowercase hex SHA3-256 of its raw ID, however the base64 is padded', () => {
 		expect(credentialKey('8PHy8/T19vf4+fr7/P3+/w==')).toBe('300f8660e7f42fa10f6bc25a36333ae9bf3c87595ee14ae4905863267682766c');
 		expect(credentialKey('8PHy8/T19vf4+fr7/P3+/w')).toBe('300f8660e7f42fa10f6bc25a36333ae9bf3c87595ee14ae4905863267682766c');
+	});
+});
+
+describe('a passkey that keeps copies of two accounts', () => {
+	// Alice's copy, then Bob's under the same passkey, as after a master change
+	// on a device: one recovery salt, one address, two rows.
+	const twoCopies = async () => {
+		const { auth, lock } = await enabled();
+		const alice = backup;
+		const made = account();
+		const bob: BackupContents = { ...made, identity: { ...made.identity, name: 'Bob' } };
+		backup = bob;
+		const second = await enablePasskeyRecovery({
+			credentials: auth.credentials, lock, label: 'Laptop', exportBackup: async () => bob, ...deps(), now: () => 1_700_000_000_000,
+		});
+		if (!second) throw new Error('test: recovery was declined');
+		expect(new Set(rows.map((r) => r.uuid)).size).toBe(1);
+		return { auth, alice, bob };
+	};
+	const hashes = (copies: readonly BackupContents[]) => copies.map((c) => c.identity.user_hash);
+
+	it.each([
+		['Alice\'s row first', false],
+		['Bob\'s row first', true],
+	])('%s: both are offered in one order, and the one chosen is restored', async (_, bobFirst) => {
+		const { auth, alice, bob } = await twoCopies();
+		if (bobFirst) rows.reverse();
+		expect(rows.map((r) => r.user_hash)).toEqual(bobFirst ? hashes([bob, alice]) : hashes([alice, bob]));
+		for (const pick of [alice, bob]) {
+			let offered: string[] = [];
+			const { backup: restored, prepared } = await recoverWithPasskey({
+				credentials: auth.credentials, rpId: 'localhost', fetchVaults,
+				choose: async (copies) => { offered = hashes(copies); return pick.identity.user_hash; },
+			});
+			expect(offered).toEqual(hashes([alice, bob]));
+			expect(restored.identity.user_hash).toBe(pick.identity.user_hash);
+			expect(restored.keys.sign_skey).toBe(pick.keys.sign_skey);
+			prepared.seed.fill(0);
+		}
+	});
+
+	it('restores nothing when none is chosen, or a choice that was not offered', async () => {
+		const { auth } = await twoCopies();
+		expect(await reasonOf(recoverWithPasskey({ credentials: auth.credentials, rpId: 'localhost', fetchVaults, choose: async () => null }))).toBe('not-chosen');
+		expect(await reasonOf(recoverWithPasskey({ credentials: auth.credentials, rpId: 'localhost', fetchVaults, choose: async () => 'u_other' }))).toBe('not-chosen');
+	});
+
+	it('refuses to pick one itself when nothing can ask', async () => {
+		const { auth } = await twoCopies();
+		expect(await reasonOf(recover(auth))).toBe('several');
+	});
+
+	it('with one copy, asks nothing', async () => {
+		const { auth } = await enabled();
+		const choose = vi.fn(async () => null);
+		const { backup: restored, prepared } = await recoverWithPasskey({ credentials: auth.credentials, rpId: 'localhost', fetchVaults, choose });
+		expect(restored.identity.user_hash).toBe(backup.identity.user_hash);
+		expect(choose).not.toHaveBeenCalled();
+		prepared.seed.fill(0);
 	});
 });

@@ -90,7 +90,9 @@ export type PasskeyRecoveryFailure =
 	| 'server'
 	| 'invalid'
 	| 'account-changed'
-	| 'passkey-failed';
+	| 'passkey-failed'
+	| 'not-chosen' // several accounts' copies, and none was chosen
+	| 'several'; // several accounts' copies, and nothing here can ask which
 
 export class PasskeyRecoveryError extends Error {
 	constructor(readonly reason: PasskeyRecoveryFailure, options?: { cause?: unknown }) {
@@ -275,7 +277,14 @@ export const renewPasskeyRecoveryAtLogin = async (deps: RenewDeps): Promise<Rene
 export interface RecoverDeps {
 	credentials: Credentials;
 	rpId: string;
-	fetchVault: (wrapKey: Uint8Array) => Promise<BackupContents>;
+	/** Every account's copy this key opens, in a fixed order (lib/recovery/vault fetchVaults). */
+	fetchVaults: (wrapKey: Uint8Array) => Promise<BackupContents[]>;
+	/**
+	 * Asked only when the passkey opens copies of more than one account:
+	 * resolves to the user_hash of the one to restore, or null when none is
+	 * chosen. Without it, several copies are refused ('several').
+	 */
+	choose?: (copies: readonly BackupContents[]) => Promise<string | null>;
 }
 
 export interface Recovered {
@@ -294,7 +303,7 @@ const assertForRecovery = async (credentials: Credentials, rpId: string, lockSal
 	return assertPrf(credentials, { rpId, credentialId, first: recoverySalt() });
 };
 
-export const recoverWithPasskey = async ({ credentials, rpId, fetchVault }: RecoverDeps): Promise<Recovered> => {
+export const recoverWithPasskey = async ({ credentials, rpId, fetchVaults, choose }: RecoverDeps): Promise<Recovered> => {
 	const salt = newLockSalt();
 	let answer: PrfAssertion | null = null;
 	let wrapKey: Uint8Array | null = null;
@@ -306,8 +315,9 @@ export const recoverWithPasskey = async ({ credentials, rpId, fetchVault }: Reco
 		answer.first.fill(0);
 		if (answer.second) seed = lockSeedFromPrf(answer.second);
 		answer.second?.fill(0);
-		const backup = await fetchVault(wrapKey);
+		const copies = await fetchVaults(wrapKey);
 		wrapKey.fill(0);
+		const backup = copies.length === 1 ? copies[0] : await chooseCopy(copies, choose);
 		assertBackupConsistent(backup);
 		seed ??= await askPasskey(() => readLockSeed(credentials, lock));
 		return { backup, prepared: { lock, seed } };
@@ -319,6 +329,15 @@ export const recoverWithPasskey = async ({ credentials, rpId, fetchVault }: Reco
 		answer?.second?.fill(0);
 		wrapKey?.fill(0);
 	}
+};
+
+// The copy the person chose, of those offered; never one the row order picked.
+const chooseCopy = async (copies: BackupContents[], choose: RecoverDeps['choose']): Promise<BackupContents> => {
+	if (!choose) throw new PasskeyRecoveryError('several');
+	const chosen = await choose(copies);
+	const backup = copies.find((copy) => copy.identity.user_hash === chosen);
+	if (!backup) throw new PasskeyRecoveryError('not-chosen');
+	return backup;
 };
 
 export const retirePasskeyRecovery = async (

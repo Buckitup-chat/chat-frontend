@@ -1,12 +1,11 @@
 # Task: subaccounts in the client — personas, adding accounts, switching
 
-**Status:** implementation planned; decisions of 2026-11-24 reflected below.
+**Status:** implemented locally; npm release and real-environment acceptance pending.
 **Sources:** `chat` `main`: `docs/pq/reqs/pq_subaccounts.proposed.md` (this task
 is its client side), `pq_notes_to_self.proposed.md`
 (notes identity derivation and per-signer session support already in the client).
-SDK `@buckitup/pq-client` 1.1.0
-([versioned contract](https://github.com/Buckitup-chat/pq-library/blob/b723b1042ae14bad84c88743ed9ed40b966c5a83/docs/protocol.md)).
-**Frontend base:** `chat-frontend` `main` at `de48486` (includes #130).
+SDK `@buckitup/pq-client` 1.5.0
+([versioned contract](https://github.com/Buckitup-chat/pq-library/blob/da07f8a5c52323ee355bec44ad328e9722c4b66a/docs/protocol.md)).
 **Before this task:** notes to self (`docs/task-notes-client.md`), which builds
 the derived-identity machinery this task reuses.
 
@@ -65,6 +64,9 @@ info = I2OSP(index, 4) || label                   # label and lengths as for the
 ```
 
 - Golden vectors in the SDK, next to the notes derivations.
+- The SDK `personas` module owns the slot format, free-index decision and
+  recovery scan. The client reads and verifies cards from its server and
+  supplies those results to the SDK.
 - The card name is the one the person chooses: contacts see the persona by it.
 - The list lives in the creating account's slot `personas`:
   `{ "personas": { "<index>": { "name": "…", "created_at": 0 } } }`, `$keyed`.
@@ -97,6 +99,9 @@ account:
       "added_at": 0
 } } }
 ```
+
+The SDK `accountBackup` and `keyring` modules validate raw entries and parse
+the slot. The client supplies its own error text, storage reads and writes.
 
 - **`keys`** is what a backup of the account carries: `sign_skey`,
   `crypt_skey`, `contact_skey`, `evm_skey`, `meta_seed`. With all of them the
@@ -195,6 +200,9 @@ each identity once. A device therefore sees everything the person has added
 on any device, whichever account it opens as master, and no state has to be
 kept in step across devices. Reading another account's slots means reading
 its User Storage with its keys (from the keyring), as that account.
+The SDK `identitySet` module owns the bounded walk, duplicate and cycle rules,
+and wiping of keys opened during the walk. The client supplies reads of each
+account's slots and activates the chosen identity.
 
 ## Switching the master
 

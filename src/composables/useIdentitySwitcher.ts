@@ -1,0 +1,297 @@
+// The identity switcher behind the active identity marker (task-subaccounts-
+// client.md § UI): every identity of the person's set the app can act as, the
+// writes each left unsent, and one switch at a time. The open state and the
+// switch's status line are shared, so the marker, the reload notice and the
+// switcher itself all show the same switch.
+import { computed, inject, ref } from 'vue';
+import { userPQStore } from '@/store/userPQ.store';
+import { usePersonasStore } from '@/store/personas.store';
+import { useKeyringStore } from '@/store/keyring.store';
+import { useIdentitySetStore } from '@/store/identitySet.store';
+import { serverLine } from '@/lib/keyring/keyring';
+import { shortUserId } from '@/lib/shortUserId';
+import { currentSessionToken, sameSessionToken } from '@/lib/data/outbox';
+import { SessionFencedError } from '@/lib/data/sessionGuard';
+
+type Swal = { fire: (options: Record<string, unknown>) => Promise<{ isConfirmed?: boolean; value?: unknown }> };
+type Mitt = { emit: (event: string, data?: unknown) => void };
+type LeftIdentity = { userHash: string; name: string; master: boolean; pendingWrites: number | null };
+
+export interface SwitcherEntry {
+	userHash: string;
+	name: string;
+	/** What the identity is, in a word or two: the marker's second line. */
+	kind: string;
+	/** The row's second line: its kind, or where an added account lives. */
+	detail: string;
+	master: boolean;
+	/** Why its keys cannot be opened; such a row is listed and never switched to. */
+	damaged: string | null;
+	/** Writes it left on this device; they go out once it is active again. */
+	waiting: number;
+	activate: (() => Promise<unknown>) | null;
+}
+
+/** The switch's status line: `lead`, the identity's name in bold, then `tail`. */
+export interface SwitchStatus {
+	lead: string;
+	name: string;
+	tail: string;
+	busy: boolean;
+}
+
+const open = ref(false);
+const busy = ref(false);
+const status = ref<SwitchStatus | null>(null);
+let statusTimer: ReturnType<typeof setTimeout> | null = null;
+
+const showStatus = (next: SwitchStatus | null) => {
+	if (statusTimer) clearTimeout(statusTimer);
+	statusTimer = null;
+	status.value = next;
+	if (next && !next.busy) statusTimer = setTimeout(() => { status.value = null; }, 6000);
+};
+
+/**
+ * Whether the session an action started in is still the one open. The outbox
+ * session token's generation changes whenever a session ends, so a logout, a
+ * switch or a sign-in again — to the same account too — makes it stale. With
+ * no session open at the start there is none for the action to belong to.
+ */
+const sessionFence = () => {
+	const started = currentSessionToken();
+	return () => !!started && sameSessionToken(started, currentSessionToken());
+};
+
+const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`;
+
+/** Who the app acts as, for a chat's header and composer: null while no identity is open. */
+export interface ActingAs {
+	userHash: string;
+	name: string;
+	master: boolean;
+}
+
+/**
+ * The active identity as a chat shows it, and the way to the switcher. Reads
+ * the session store only, so a chat page needs none of the identity lists.
+ */
+export function useActingAs() {
+	const $userPQ = userPQStore();
+	const actingAs = computed<ActingAs | null>(() => {
+		const current = $userPQ.currentUser as { user_hash?: string; name?: string } | null | undefined;
+		if (!current?.user_hash) return null;
+		return { userHash: current.user_hash, name: current.name || shortUserId(current.user_hash), master: !!$userPQ.activeIsMaster };
+	});
+	return { actingAs, openSwitcher: () => { open.value = true; } };
+}
+
+export function useIdentitySwitcher() {
+	const $userPQ = userPQStore();
+	const personas = usePersonasStore();
+	const keyring = useKeyringStore();
+	const identitySet = useIdentitySetStore();
+	const $swal = inject<Swal | null>('$swal', null);
+	const $mitt = inject<Mitt | null>('$mitt', null);
+
+	const left = computed(() => ($userPQ.leftIdentities ?? []) as LeftIdentity[]);
+	const waitingOf = (userHash: string) => left.value.find((e) => e.userHash === userHash)?.pendingWrites ?? 0;
+
+	const masterName = computed(() => {
+		const master = $userPQ.masterUserHash as string | null;
+		if (!master) return 'your account';
+		const current = $userPQ.currentUser as { user_hash: string; name?: string } | null;
+		if (current?.user_hash === master) return current.name || shortUserId(master);
+		const local = $userPQ.getMyUserByHash(master) as { name?: string } | undefined;
+		return local?.name || shortUserId(master);
+	});
+
+	const setNodeName = (userHash: string) => {
+		const node = identitySet.byHash(userHash);
+		if (!node) return shortUserId(userHash);
+		return (node.kind === 'account' ? node.label || node.name : node.name) || shortUserId(userHash);
+	};
+
+	// The master, its personas, its added accounts, what those lead to, and any
+	// identity left this session that is in none of them: each once.
+	const entries = computed<SwitcherEntry[]>(() => {
+		const list: SwitcherEntry[] = [];
+		const seen = new Set<string>();
+		const push = (entry: SwitcherEntry) => {
+			if (seen.has(entry.userHash)) return;
+			seen.add(entry.userHash);
+			list.push(entry);
+		};
+		const master = $userPQ.masterUserHash as string | null;
+		if (master) {
+			push({
+				userHash: master, name: masterName.value, kind: 'Main account', detail: 'Main account', master: true, damaged: null,
+				waiting: waitingOf(master), activate: () => $userPQ.returnToMaster(),
+			});
+		}
+		for (const persona of personas.visible) {
+			push({
+				userHash: persona.userHash, name: persona.name || shortUserId(persona.userHash), kind: 'Persona', detail: 'Persona', master: false,
+				damaged: null, waiting: waitingOf(persona.userHash), activate: () => personas.activate(persona),
+			});
+		}
+		for (const account of keyring.accounts) {
+			push({
+				userHash: account.userHash, name: account.label || account.name || shortUserId(account.userHash), kind: 'Added account',
+				detail: serverLine(account.server) ?? 'Added account', master: false, damaged: account.damaged ?? null,
+				waiting: waitingOf(account.userHash), activate: account.damaged ? null : () => keyring.activate(account),
+			});
+		}
+		for (const node of identitySet.reachedFurther) {
+			const owner = setNodeName(node.owner);
+			const account = node.kind === 'account' ? node : null;
+			push({
+				userHash: node.userHash, name: setNodeName(node.userHash), kind: account ? 'Added account' : 'Persona',
+				detail: account ? serverLine(account.server) ?? `Account of ${owner}` : `Persona of ${owner}`, master: false,
+				damaged: account?.damaged ?? null, waiting: waitingOf(node.userHash),
+				activate: account?.damaged ? null : () => identitySet.activate(node),
+			});
+		}
+		for (const entry of left.value) {
+			if (!entry.pendingWrites) continue;
+			push({
+				userHash: entry.userHash, name: entry.name || shortUserId(entry.userHash), kind: 'Identity', detail: 'Left this session',
+				master: false, damaged: null, waiting: entry.pendingWrites, activate: null,
+			});
+		}
+		return list;
+	});
+
+	const active = computed<SwitcherEntry | null>(() => {
+		const current = $userPQ.currentUser as { user_hash: string; name?: string } | null;
+		if (!current) return null;
+		const known = entries.value.find((e) => e.userHash === current.user_hash);
+		if (known) return { ...known, name: current.name || known.name };
+		// Opened from a backup file: an identity of no list here.
+		return {
+			userHash: current.user_hash, name: current.name || shortUserId(current.user_hash), kind: 'Identity', detail: 'Opened from a backup file',
+			master: false, damaged: null, waiting: 0, activate: null,
+		};
+	});
+
+	const others = computed(() => entries.value.filter((e) => e.userHash !== active.value?.userHash));
+
+	const loading = computed(() => [personas.state, keyring.state, identitySet.state].includes('loading'));
+	/** A list read short: some identities may be missing from the switcher. */
+	const incomplete = computed(() =>
+		['incomplete', 'unavailable', 'error'].includes(personas.state)
+		|| ['unavailable', 'error'].includes(keyring.state)
+		|| ['incomplete', 'error'].includes(identitySet.state));
+	const online = computed(() => $userPQ.isOnline !== false);
+	const activeIsMaster = computed(() => !!$userPQ.activeIsMaster);
+	const masterOnly = computed(() =>
+		activeIsMaster.value && !loading.value && !incomplete.value && !personas.pending && others.value.length === 0);
+
+	const failed = (title: string, e: unknown) => $swal?.fire({ icon: 'error', title, text: (e as Error)?.message ?? String(e) });
+
+	/** The active identity's unsent writes, confirmed before it is left; null when the person stays. */
+	/** The unsent writes the person agreed to leave; null when they stay, or when the session ended meanwhile. */
+	const confirmLeaving = async (stillCurrent: () => boolean): Promise<number | null> => {
+		let unsent = 0;
+		try {
+			unsent = await $userPQ.unsentWriteCount();
+		} catch {
+			unsent = 0;
+		}
+		if (!stillCurrent()) return null;
+		if (!unsent || !$swal) return unsent;
+		const { isConfirmed } = await $swal.fire({
+			icon: 'warning',
+			title: 'Some changes are not sent yet',
+			text: `${plural(unsent, 'change')} of ${active.value?.name ?? 'this identity'} wait on this device. They are sent when you switch back to it.`,
+			showCancelButton: true,
+			confirmButtonText: 'Switch anyway',
+		});
+		return isConfirmed && stillCurrent() ? unsent : null;
+	};
+
+	// One switch at a time, claimed before the first await: a second selection
+	// while the unsent-write check or the warning is pending is ignored. A
+	// switch chosen in a session that ended during that wait is dropped
+	// quietly: nothing of it reaches the session open now.
+	const switchTo = async (entry: SwitcherEntry) => {
+		const activate = entry.activate;
+		if (busy.value || !activate || entry.userHash === active.value?.userHash) return false;
+		busy.value = true;
+		const stillCurrent = sessionFence();
+		try {
+			const leaving = active.value?.name ?? '';
+			const unsent = await confirmLeaving(stillCurrent);
+			if (unsent === null || !stillCurrent()) return false;
+			open.value = false;
+			showStatus({ lead: 'Switching to ', name: entry.name, tail: '…', busy: true });
+			try {
+				// The switch opens a new session; the manager fences it against a logout or sign-in meanwhile.
+				await activate();
+			} catch (e) {
+				showStatus(null);
+				if (!(e instanceof SessionFencedError)) failed('Could not switch', e);
+				return false;
+			}
+			const now = active.value?.name || entry.name;
+			showStatus({
+				lead: 'You’re now ', name: now, busy: false,
+				tail: unsent ? `. ${plural(unsent, 'change')} from ${leaving} will send when you switch back.` : '',
+			});
+			return true;
+		} finally {
+			busy.value = false;
+		}
+	};
+
+	const createPersona = async () => {
+		if (busy.value || !$swal) return;
+		busy.value = true;
+		const stillCurrent = sessionFence();
+		try {
+			const { isConfirmed, value } = await $swal.fire({
+				title: 'New persona', input: 'text', inputPlaceholder: 'Its name', showCancelButton: true, confirmButtonText: 'Create',
+				text: 'A separate name with its own contacts and chats. Contacts won’t know it’s you.',
+			});
+			const name = typeof value === 'string' ? value.trim() : '';
+			// Named in a session that has ended since: the persona would be another account's.
+			if (!isConfirmed || !name || !stillCurrent()) return;
+			const created = await personas.create(name);
+			if (!stillCurrent()) return;
+			if (created.resumed) $swal.fire({ icon: 'info', title: 'An earlier persona was finished', text: `${created.name} was being created when it stopped; it is ready now. Create the next one again.` });
+			else if (created.card === 'awaiting') $swal.fire({ icon: 'info', title: 'Persona waiting for the server', text: `${created.name}'s card goes out once the server has an owner. It is listed, and can be opened, after that.` });
+		} catch (e) {
+			if (stillCurrent() && !(e instanceof SessionFencedError)) failed('Could not create the persona', e);
+		} finally {
+			busy.value = false;
+		}
+	};
+
+	const addAccount = () => {
+		open.value = false;
+		$mitt?.emit('modal::open', { id: 'keyring_add' });
+	};
+
+	return {
+		open,
+		busy,
+		status,
+		dismissStatus: () => showStatus(null),
+		active,
+		others,
+		/** The identity of the set with this user hash, as the switcher lists it; null when none is. */
+		entryOf: (userHash: string | null | undefined) => (userHash ? entries.value.find((e) => e.userHash === userHash) ?? null : null),
+		pending: computed(() => personas.pending),
+		masterName,
+		activeIsMaster,
+		loading,
+		incomplete,
+		online,
+		masterOnly,
+		canRetry: computed(() => activeIsMaster.value && ['incomplete', 'error'].includes(identitySet.state)),
+		retry: () => identitySet.retry(),
+		switchTo,
+		createPersona,
+		addAccount,
+	};
+}

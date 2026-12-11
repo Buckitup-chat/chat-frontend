@@ -2,12 +2,12 @@ import { defineStore } from 'pinia';
 import { computed, ref, watch } from 'vue';
 import { EncryptionManagerPQ } from '@/libs/EncryptionManagerPQ';
 import { userPQStore } from '@/store/userPQ.store';
-import { fetchVault, assertVaultReadableAnonymously } from '@/lib/recovery/vault';
+import { fetchVaults, assertVaultReadableAnonymously } from '@/lib/recovery/vault';
 import { SessionFencedError } from '@/lib/data/sessionGuard';
 import {
 	credentialKey, enablePasskeyRecovery, recoverWithPasskey, retirePasskeyRecovery, recoveryFailureOf,
 	fingerprintOf, isCopyStale, detectPrfSupport,
-	type PasskeyEnvelopeEntry, type PasskeyRecoveryFailure, type PrfSupport, type DeviceBoundReason, type Recovered,
+	type PasskeyEnvelopeEntry, type PasskeyRecoveryFailure, type PrfSupport, type DeviceBoundReason, type Recovered, type RecoverDeps,
 } from '@/lib/recovery/passkeyRecovery';
 import type { PrfLockRecord } from '@buckitup/pq-client/vaultLock';
 import type { BackupContents } from '@/lib/backupContents';
@@ -49,6 +49,8 @@ export const PASSKEY_RECOVERY_MESSAGES: Record<PasskeyRecoveryFailure, [title: s
 	invalid: ['The backup is not usable', 'Its keys do not belong to the account it names. Nothing was stored or imported.'],
 	'account-changed': ['Another account was opened meanwhile', 'The operation stopped before its next write. Open the account again and retry.'],
 	'passkey-failed': ['The passkey request failed', 'The browser refused it, and nothing was stored or changed. Try again; if it keeps failing, use a backup file, another device or your guardians.'],
+	'not-chosen': ['No account was chosen', 'This passkey restores more than one account, and none was chosen. Nothing was restored; try again and choose one.'],
+	several: ['This passkey restores more than one account', 'Nothing was restored, because which one to restore could not be asked here.'],
 };
 
 export const passkeyRecoveryMessage = (error: unknown): [title: string, text: string] | null => {
@@ -225,7 +227,9 @@ export const usePasskeyRecoveryStore = defineStore('passkeyRecovery', () => {
 		return { ...result, oldKey, oldCopy: oldKey ? entries.value[oldKey] ?? null : null };
 	};
 
-	const recover = (): Promise<Recovered> => recoverWithPasskey({ credentials: navigator.credentials, rpId: location.hostname, fetchVault });
+	/** `choose`: asked which account to restore when this passkey opens copies of more than one. */
+	const recover = ({ choose }: Pick<RecoverDeps, 'choose'> = {}): Promise<Recovered> =>
+		recoverWithPasskey({ credentials: navigator.credentials, rpId: location.hostname, fetchVaults, choose });
 
 	watch(() => $userPQ.currentUserHash, reset);
 

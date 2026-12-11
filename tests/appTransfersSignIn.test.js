@@ -28,6 +28,7 @@ vi.mock('@/components/RecoveryAlertBanner.vue', () => stub);
 vi.mock('@/components/RecoveryFinaleBanner.vue', () => stub);
 vi.mock('@/components/recovery/restore/RecoverScreen.vue', () => stub);
 vi.mock('@/views/menu/Menu_.vue', () => stub);
+vi.mock('@/components/identity/IdentitySwitcherDialog.vue', () => stub);
 vi.mock('@/components/modal/Modal_.vue', () => stub);
 vi.mock('@/components/swal/Swal_.vue', () => stub);
 

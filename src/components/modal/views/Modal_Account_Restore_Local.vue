@@ -58,122 +58,13 @@
 <style lang="scss" scoped></style>
 
 <script setup>
-import { decryptBackupFile, isEncryptedBackupFile } from '@/lib/backupCrypto';
-import { parseBackupContents } from '@/lib/backupContents';
+import { useBackupFile } from '@/composables/useBackupFile';
 import { useRestoreAccount } from '@/composables/useRestoreAccount';
 
-import { ref, inject } from 'vue';
-import errorMessage from '@/utils/errorMessage';
-
-const $swal = inject('$swal');
 const { restore } = useRestoreAccount();
-
-const fileString = ref();
-const requestDecrypt = ref();
-const password = ref();
-const showPassword = ref();
-const processing = ref(false);
-
-const fileInput = ref();
-const fileInputKey = ref(0);
-
-const handleRestore = async (event) => {
-	fileString.value = null;
-	requestDecrypt.value = null;
-
-	const file = Array.from(event.target.files)[0];
-	if (!file) return;
-
-	const reader = new FileReader();
-
-	reader.onload = async (e) => {
-		fileString.value = e.target.result;
-		if (!fileString.value) return;
-
-		// An encrypted backup is JSON as well — the envelope carries its KDF
-		// parameters in the clear — so "does it parse" cannot tell the two
-		// apart. Ask the format itself.
-		if (isEncryptedBackupFile(fileString.value)) {
-			requestDecrypt.value = true;
-			return;
-		}
-
-		let data;
-		try {
-			data = JSON.parse(fileString.value);
-			// JSON.parse accepts "null", "0" and "\"text\"" — all of them parse and
-			// none of them is a vault. Without this, applyBackup reads .identity
-			// off null and the screen reports a restore error for a file it should
-			// have refused, with the file input left unmounted.
-			if (!data || typeof data !== 'object') throw new Error('not a vault export');
-		} catch {
-			// Neither a plain export nor a backup envelope. Not a password
-			// problem either: asking for one here would offer a prompt that
-			// cannot succeed.
-			$swal.fire({
-				icon: 'error',
-				title: 'Not a backup file',
-				text: 'Choose a .bukitup backup exported from this app.',
-				timer: 8000,
-			});
-			// Remount the input, or picking the same file again fires no change
-			// event at all and the screen simply stops responding.
-			fileInputKey.value++;
-			return;
-		}
-
-		await applyBackup(data);
-	};
-
-	reader.onerror = () => {
-		$swal.fire({
-			icon: 'error',
-			title: 'File read error',
-			text: 'Could not read the selected file.',
-			timer: 5000,
-		});
-	};
-
-	reader.readAsText(file);
-};
-
-const decrypt = async () => {
-	try {
-		processing.value = true;
-		// No hand-rolled yield before the derivation: PBKDF2 runs in WebCrypto,
-		// off the main thread, so the spinner paints on its own.
-		const jsonString = await decryptBackupFile(fileString.value, password.value);
-		const data = JSON.parse(jsonString);
-		await applyBackup(data);
-	} catch (error) {
-		console.error(error);
-		$swal.fire({
-			icon: 'error',
-			title: 'Unable to decrypt',
-			text: 'Check if password is correct and the backup file is valid.',
-			footer: errorMessage(error),
-			timer: 15000,
-		});
-	} finally {
-		processing.value = false;
-	}
-};
-
-const applyBackup = async (data) => {
-	try {
-		if (!(await restore(parseBackupContents(data)))) {
-			fileInput.value = null;
-			fileInputKey.value++;
-		}
-	} catch (error) {
-		console.error('applyBackup error:', error);
-		$swal.fire({
-			icon: 'error',
-			title: 'Restore error',
-			text: errorMessage(error),
-			timer: 15000,
-		});
-		fileInputKey.value++;
-	}
-};
+// The file is read as every backup file is (useBackupFile); restoring it is this screen's part.
+const {
+	fileString, requestDecrypt, password, showPassword, processing, fileInput, fileInputKey,
+	handleFile: handleRestore, decrypt,
+} = useBackupFile((contents) => restore(contents));
 </script>

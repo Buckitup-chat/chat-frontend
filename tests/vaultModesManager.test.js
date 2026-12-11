@@ -1109,7 +1109,7 @@ describe('passkey recovery, end to end', () => {
 
 	it('on → site data cleared → restored with the same passkey → ordinary sign-in', async () => {
 		const { recoverWithPasskey, retirePasskeyRecovery, PasskeyRecoveryError } = await import('@/lib/recovery/passkeyRecovery');
-		const { fetchVault } = await import('@/lib/recovery/vault');
+		const { fetchVaults } = await import('@/lib/recovery/vault');
 
 		const { card: before } = await newAccount();
 		const em = freshManager();
@@ -1124,7 +1124,7 @@ describe('passkey recovery, end to end', () => {
 		expect(await freshManager().getLocalUserCards()).toEqual([]);
 
 		const creates = auth.calls.filter((c) => c === 'create').length;
-		const { backup, prepared } = await recoverWithPasskey({ credentials: navigator.credentials, rpId: 'localhost', fetchVault });
+		const { backup, prepared } = await recoverWithPasskey({ credentials: navigator.credentials, rpId: 'localhost', fetchVaults });
 		const restoring = freshManager();
 		const result = await restoring.importVaultKeys(backup.keys, { ...backup.identity }, { lock: prepared });
 		expect(result).toEqual({ status: 'active', userHash: before.user_hash });
@@ -1148,7 +1148,7 @@ describe('passkey recovery, end to end', () => {
 		});
 		expect(serverRows.find((r) => r.uuid === entry.locator)).toMatchObject({ deleted_flag: true, value_b64: 'AA==' });
 		expect(slot).toEqual({});
-		const gone = await recoverWithPasskey({ credentials: navigator.credentials, rpId: 'localhost', fetchVault }).catch((e) => e);
+		const gone = await recoverWithPasskey({ credentials: navigator.credentials, rpId: 'localhost', fetchVaults }).catch((e) => e);
 		expect(gone).toBeInstanceOf(PasskeyRecoveryError);
 		expect(gone.reason).toBe('absent');
 	});

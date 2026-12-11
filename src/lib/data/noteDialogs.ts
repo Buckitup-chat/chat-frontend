@@ -7,6 +7,8 @@
 // names a derived signer (an outbox entry, a ready-row intent): a reload
 // replays and reconciles those before any note is opened. It stays marked: a
 // note's dialog never becomes anyone else's.
+import { isNoteSigner } from './sessionIdentities';
+
 const noteDialogHashes = new Set<string>();
 // The identities of notes known on this device: the notes identity and the
 // note peers. Both parties of a note's dialog are derived from the account,
@@ -58,6 +60,9 @@ const NOTE_SIGNER_RELATIONS: Record<string, readonly string[]> = {
 	notes: ['user_cards', 'dialog_keys', 'dialog_messages'],
 	'note-peer': ['user_cards'],
 };
+// A persona's only write from its account's session is its card, at creation
+// or rename; once active it writes as itself, through no derived signer.
+const PERSONA_SIGNER_RELATIONS: readonly string[] = ['user_cards'];
 
 type NoteMutation = { modified?: SignedRow; changes?: SignedRow; syncMetadata?: { relation?: unknown } } | null;
 
@@ -72,6 +77,10 @@ export function noteWriteRefusal(mutations: readonly unknown[], signer: { kind?:
 		const relation = String(m?.syncMetadata?.relation ?? '');
 		if (!signer) {
 			if (accountRowInNote(row)) return 'the account does not sign rows into a note\'s dialog';
+			continue;
+		}
+		if (signer.kind === 'persona') {
+			if (!PERSONA_SIGNER_RELATIONS.includes(relation)) return `a persona writes no ${relation} from its account's session`;
 			continue;
 		}
 		if (!NOTE_SIGNER_RELATIONS[String(signer.kind)]?.includes(relation)) return `a note's ${String(signer.kind)} identity writes no ${relation}`;
@@ -94,7 +103,8 @@ type SignedRow = { dialog_hash?: unknown; user_hash?: unknown; peer_hash?: unkno
  * note's identities in it.
  */
 export function markSignedRows(mutations: readonly unknown[], signer: unknown): void {
-	if (!signer) return;
+	// A persona is a contact like any account, never a note's identity.
+	if (!isNoteSigner(signer as { kind?: unknown } | null)) return;
 	for (const m of mutations) {
 		const row = (m as { modified?: SignedRow; changes?: SignedRow } | null)?.modified
 			?? (m as { changes?: SignedRow } | null)?.changes;

@@ -8,6 +8,7 @@ import { mergeContactEdit } from '@/lib/data/storageIntent';
 import { initialAccessDecision, verifyContactConfirmation } from '@buckitup/pq-client/contactAccess';
 import { PrfUnsupportedError, forgetUnusablePasskey } from '@buckitup/pq-client/vaultLock';
 import { assertBackupConsistent } from '@/lib/backupContents';
+import { SessionFencedError } from '@/lib/data/sessionGuard';
 
 // Plaintext secrets earlier builds left in localStorage (reapPlaintextKeys).
 const TESTBED_KEYS = ['testbed.guardians', 'testbed.backups'];
@@ -57,9 +58,20 @@ export const userPQStore = defineStore('userPQ', () => {
   // across login/logout/account switch.
   const isAuthenticated = ref(false);
   const currentUserHash = ref(null);
+  // The account the passkey opened, and the identities of the person's set
+  // left this session with their unsent writes (task-subaccounts-client.md).
+  const masterUserHash = ref(null);
+  const leftIdentities = ref([]);
+  const returnedAfterReload = ref(false);
+  const identityBeforeReload = ref(null);
+  const activeIsMaster = computed(() => !!currentUserHash.value && currentUserHash.value === masterUserHash.value);
   const syncAuthState = () => {
     isAuthenticated.value = em.value?.isAuth ?? false;
     currentUserHash.value = em.value?.currentUserHash ?? null;
+    masterUserHash.value = em.value?.masterUserHash ?? null;
+    leftIdentities.value = em.value?.leftIdentities?.() ?? [];
+    returnedAfterReload.value = em.value?.returnedAfterReload ?? false;
+    identityBeforeReload.value = em.value?.identityBeforeReload ?? null;
   };
   // The manager is a process-wide singleton but this store's closure is
   // per-instance: without teardown every HMR reload of this file leaves an
@@ -190,10 +202,16 @@ export const userPQStore = defineStore('userPQ', () => {
   // imported account is not a second-class session until the next sign-in.
   const afterSignIn = (identity) => {
     currentUser.value = identity;
+    returnedAfterReload.value = em.value?.returnedAfterReload ?? false;
+    identityBeforeReload.value = em.value?.identityBeforeReload ?? null;
+    // A switch while these load makes them another identity's.
+    const owner = identity.user_hash;
+    const session = contactsSession;
+    const stillCurrent = () => currentUserHash.value === owner && currentUser.value?.user_hash === owner && contactsSession === session;
 
     // Load profile + contacts in background (PGlite may not be ready yet)
     em.value.loadUserProfile().then(profile => {
-      if (profile) {
+      if (profile && stillCurrent()) {
         currentUser.value = {
           ...currentUser.value,
           name: profile.name || identity.name,
@@ -206,6 +224,7 @@ export const userPQStore = defineStore('userPQ', () => {
     }).catch(() => {});
 
     em.value.loadContacts().then(loadedContacts => {
+      if (!stillCurrent()) return;
       const map = {};
       if (Array.isArray(loadedContacts)) {
         loadedContacts.forEach(c => {
@@ -225,13 +244,96 @@ export const userPQStore = defineStore('userPQ', () => {
       await em.value.logout();
     }
 
+    forgetSessionState();
+
+    console.log('[userStore] User logged out');
+  };
+
+  // Throws SessionFencedError once the session this was called in has ended:
+  // a switch, a logout or a sign-in since starts a new contacts session.
+  const sessionBinding = () => {
+    const account = currentUserHash.value;
+    const session = contactsSession;
+    return () => {
+      if (currentUserHash.value !== account || contactsSession !== session) {
+        throw new SessionFencedError('the identity changed while this ran; it no longer applies here');
+      }
+    };
+  };
+
+  const forgetSessionState = () => {
     currentUser.value = null;
     // The next account loads its own; until then this one's must not show,
     // and no edit still out may put any of it back.
     contactsMap.value = {};
     contactsSession = newContactsSession();
+  };
 
-    console.log('[userStore] User logged out');
+  // Acting as another identity of the person's set (task-subaccounts-client.md
+  // § Activating an identity) is the store's side of a sign-in to it, minus
+  // the passkey. A failed switch leaves the session where the manager left
+  // it: back in the master, or signed out.
+  const switchIdentity = async (run) => {
+    if (!em.value) throw new Error('Not signed in.');
+    forgetSessionState();
+    try {
+      afterSignIn(await run());
+    } catch (e) {
+      const active = em.value.activeIdentity;
+      if (active && em.value.isAuth) afterSignIn(active);
+      throw e;
+    } finally {
+      syncAuthState();
+    }
+    return currentUser.value;
+  };
+
+  /** `backup` is `{ identity, keys }` as exportBackup makes it. */
+  const activateIdentity = (backup) => switchIdentity(() => em.value.activateIdentity(backup));
+
+  const returnToMaster = () => switchIdentity(() => em.value.returnToMaster());
+
+  /** The master's persona `index`, opened with keys derived from the master's vault. */
+  const activatePersona = (index, name) => switchIdentity(() => em.value.activatePersona(index, name));
+
+  /** An account added to the master's keyring, opened with the keys the keyring holds for it. */
+  const activateKeyringAccount = (userHash) => switchIdentity(() => em.value.activateKeyringAccount(userHash));
+
+  /** Any identity of the master's set, at any depth, opened with keys found along the way. */
+  const activateSetIdentity = (userHash) => switchIdentity(() => em.value.activateSetIdentity(userHash));
+
+  /**
+   * Added account `userHash` of the set becomes the master on this device
+   * (task-subaccounts-client.md § Switching the master). Resolves to the
+   * manager's outcome: 'signed-in' as the new master, or 'sign-in-needed'
+   * when the change is made and the passkey has to open it once more.
+   */
+  /** @returns {Promise<{ status: 'signed-in' | 'sign-in-needed', error?: unknown }>} */
+  const makeMaster = async (userHash) => {
+    let outcome = null;
+    try {
+      await switchIdentity(async () => {
+        outcome = await em.value.makeMaster(userHash);
+        if (outcome.status !== 'signed-in') throw outcome.error;
+        return em.value.activeIdentity;
+      });
+    } catch (e) {
+      // Made, but not signed in: the passkey opens the new master at the next sign-in.
+      if (outcome?.status === 'sign-in-needed') return outcome;
+      throw e;
+    }
+    return outcome;
+  };
+
+
+
+  /** The active identity's writes not sent yet: what leaving it now leaves behind. */
+  const unsentWriteCount = async () => (em.value ? em.value.unsentWriteCount() : 0);
+
+  const dismissReturnedAfterReload = () => {
+    em.value?.dismissReturnedAfterReload();
+    returnedAfterReload.value = false;
+    identityBeforeReload.value = null;
   };
 
   // Device-lifetime material is wiped here and never in logout(): logout() is
@@ -316,8 +418,10 @@ export const userPQStore = defineStore('userPQ', () => {
   // registry from IndexedDB and reverted the name.
   const updateCurrentUserName = async (newName) => {
     if (!currentUser.value || !currentUserHash.value || !em.value) return false;
+    const stillCurrent = sessionBinding();
 
     await em.value.updateOwnUserCardName(newName);
+    stillCurrent();
     currentUser.value.name = newName;
 
     await refreshMyLocalUsers();
@@ -330,8 +434,12 @@ export const userPQStore = defineStore('userPQ', () => {
   // it waits for the device owner's approval. Throws when it can never get there.
   const updateCurrentUserProfile = async ({ name, notes }) => {
     if (!em.value || !currentUserHash.value) return null;
+    // Bound to the identity and session it began in (EncryptionManagerPQ
+    // fences the save the same way): nothing below reaches one switched to.
+    const stillCurrent = sessionBinding();
 
     const saved = await em.value.updateUserStorage({ name, notes });
+    stillCurrent();
 
     if (currentUser.value) {
       if (name !== undefined) currentUser.value.name = name;
@@ -614,6 +722,11 @@ export const userPQStore = defineStore('userPQ', () => {
     localDataReady,
     isAuthenticated,
     currentUserHash,
+    masterUserHash,
+    activeIsMaster,
+    leftIdentities,
+    returnedAfterReload,
+    identityBeforeReload,
     currentUser: currentUserFull,
     myLocalUsers,
     allNetworkUsers,
@@ -636,6 +749,14 @@ export const userPQStore = defineStore('userPQ', () => {
     login,
     logout,
     endSession,
+    activateIdentity,
+    returnToMaster,
+    activatePersona,
+    activateKeyringAccount,
+    activateSetIdentity,
+    makeMaster,
+    unsentWriteCount,
+    dismissReturnedAfterReload,
     deleteAccount,
     destroyAccount,
     updateCurrentUserName,

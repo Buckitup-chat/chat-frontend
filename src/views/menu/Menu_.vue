@@ -12,7 +12,12 @@
 		</nav>
 
 		<div class="_sub">
-			<h1 class="_title" v-if="menu">{{ menuRegistry[menu].title }}</h1>
+			<div class="_head" v-if="menu">
+				<h1 class="_title">{{ menuRegistry[menu].title }}</h1>
+				<!-- Who the app acts as, and the way to the identity switcher. -->
+				<IdentityMarker v-if="menu === 'contacts'" />
+			</div>
+			<IdentityReloadNotice v-if="menu === 'contacts'" />
 			<div class="_list" v-if="component">
 				<component :is="component"></component>
 			</div>
@@ -123,17 +128,26 @@
 	}
 }
 
-._title {
+._head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--space-3);
 	margin: 0 0 var(--space-4);
 	padding: 0 var(--space-1);
-	font-size: var(--text-xl);
-	line-height: var(--leading-xl);
-	font-weight: var(--weight-semibold);
-	color: var(--color-text);
 
 	@include media-breakpoint-up(md) {
 		padding: 0 var(--space-3);
 	}
+}
+
+._title {
+	margin: 0;
+	min-width: 0;
+	font-size: var(--text-xl);
+	line-height: var(--leading-xl);
+	font-weight: var(--weight-semibold);
+	color: var(--color-text);
 }
 
 ._list {
@@ -143,6 +157,8 @@
 
 <script setup>
 import TransferDock from '@/components/chat/TransferDock.vue';
+import IdentityMarker from '@/components/identity/IdentityMarker.vue';
+import IdentityReloadNotice from '@/components/identity/IdentityReloadNotice.vue';
 import { useNotesStore } from '@/store/notes.store';
 import { useBreakpoint } from '@/composables/useBreakpoint';
 import { shallowRef, defineAsyncComponent, inject, watch, computed } from 'vue';

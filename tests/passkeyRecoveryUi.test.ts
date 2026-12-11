@@ -57,6 +57,7 @@ interface Hoisted {
 	em: FakeManager;
 	user: FakeUser;
 	fetchVault: (wrapKey: Uint8Array) => Promise<BackupContents>;
+	fetchVaults: ((wrapKey: Uint8Array) => Promise<BackupContents[]>) | null;
 	readable: (wrapKey: Uint8Array) => Promise<void>;
 	communityBackup: unknown;
 }
@@ -67,7 +68,12 @@ vi.mock('@/libs/EncryptionManagerPQ', () => ({ EncryptionManagerPQ: { getInstanc
 vi.mock('@/store/userPQ.store', () => ({ userPQStore: () => H.user }));
 vi.mock('@/lib/recovery/vault', async () => {
 	const actual = await vi.importActual<typeof import('@/lib/recovery/vault')>('@/lib/recovery/vault');
-	return { ...actual, fetchVault: (key: Uint8Array) => H.fetchVault(key), assertVaultReadableAnonymously: (key: Uint8Array) => H.readable(key) };
+	return {
+		...actual,
+		// one account's copy unless a test gives the address several (H.fetchVaults)
+		fetchVaults: (key: Uint8Array) => (H.fetchVaults ? H.fetchVaults(key) : H.fetchVault(key).then((backup) => [backup])),
+		assertVaultReadableAnonymously: (key: Uint8Array) => H.readable(key),
+	};
 });
 vi.mock('@/lib/backupContents', async () => {
 	const actual = await vi.importActual<typeof import('@/lib/backupContents')>('@/lib/backupContents');
@@ -150,6 +156,7 @@ beforeEach(async () => {
 	H.em = fakeManager();
 	H.communityBackup = null;
 	H.readable = async () => {};
+	H.fetchVaults = null;
 	H.user = {
 		currentUserHash: 'u_alice',
 		exportBackup: async () => backupOf(H.em.current),
@@ -812,12 +819,19 @@ describe('the login screen button', () => {
 	let fired: { title: string }[];
 	let asked: string[];
 	let router: { replace: Mock };
-	const render = ({ answer = true } = {}) => {
+	// `choice`: what the person picks when asked which account to restore (null: dismissed).
+	const render = ({ answer = true, choice = undefined as string | null | undefined } = {}) => {
 		fired = [];
 		asked = [];
 		router = { replace: vi.fn() };
 		const provide = {
-			$swal: { fire: (o: { title: string }) => fired.push(o) },
+			$swal: {
+				fire: (o: { title: string; input?: string }) => {
+					fired.push(o);
+					if (o.input === 'radio') return Promise.resolve(choice ? { isConfirmed: true, value: choice } : { isConfirmed: false });
+					return Promise.resolve({});
+				},
+			},
 			$swalModal: ref({ open: async (o: { title: string }) => { asked.push(o.title); return answer; } }),
 			$mitt: { emit: () => {} },
 			$router: router,
@@ -886,6 +900,46 @@ describe('the login screen button', () => {
 		await vi.waitFor(() => expect(fired.map((f) => f.title)).toEqual([title]));
 		expect(H.fetchVault).not.toHaveBeenCalled();
 		expect(H.user.importBackup).not.toHaveBeenCalled();
+	});
+
+	describe('when the passkey keeps copies of two accounts', () => {
+		const BOB = { version: 1, identity: { user_hash: 'u_bob', name: 'Bob' }, keys: { sign_skey: 's' } };
+		const asks = () => fired.filter((f) => (f as { input?: string }).input === 'radio') as Array<{ title: string; text: string; inputOptions: Record<string, string> }>;
+
+		it.each([
+			['Alice first', 'u_alice', [BACKUP, BOB]],
+			['Alice first', 'u_bob', [BACKUP, BOB]],
+			['Bob first', 'u_alice', [BOB, BACKUP]],
+			['Bob first', 'u_bob', [BOB, BACKUP]],
+		])('%s, %s chosen: asks which, and restores that one', async (_, chosen, copies) => {
+			H.fetchVaults = async () => copies as unknown as BackupContents[];
+			const w = render({ choice: chosen });
+			await t(w, 'restore-with-passkey').trigger('click');
+			await vi.waitFor(() => expect(H.user.importBackup).toHaveBeenCalledTimes(1));
+			expect(H.user.importBackup.mock.calls[0][0].identity.user_hash).toBe(chosen);
+			const [ask] = asks();
+			expect(ask.title).toBe('Choose the account to restore');
+			expect(Object.keys(ask.inputOptions).sort()).toEqual(['u_alice', 'u_bob']);
+			expect(Object.values(ask.inputOptions).sort()).toEqual([expect.stringMatching(/^Alice · /), expect.stringMatching(/^Bob · /)]);
+			expect(fired.filter((f) => f !== ask)).toEqual([]);
+		});
+
+		it('dismissed: says none was chosen, and restores nothing', async () => {
+			H.fetchVaults = async () => [BACKUP, BOB] as unknown as BackupContents[];
+			const w = render({ choice: null });
+			await t(w, 'restore-with-passkey').trigger('click');
+			await vi.waitFor(() => expect(fired.map((f) => f.title)).toEqual(['Choose the account to restore', 'No account was chosen']));
+			expect(H.user.importBackup).not.toHaveBeenCalled();
+		});
+
+		it('with one copy, nothing is asked', async () => {
+			H.fetchVaults = async () => [BACKUP] as unknown as BackupContents[];
+			const w = render({ choice: 'u_bob' });
+			await t(w, 'restore-with-passkey').trigger('click');
+			await vi.waitFor(() => expect(H.user.importBackup).toHaveBeenCalledTimes(1));
+			expect(H.user.importBackup.mock.calls[0][0].identity.user_hash).toBe('u_alice');
+			expect(asks()).toEqual([]);
+		});
 	});
 
 	it('wipes the prepared lock seed when the import fails', async () => {

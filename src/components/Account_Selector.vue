@@ -29,7 +29,7 @@
 
 			<div class="_list">
 				<div class="_contact" @click="selectPQ(account)" v-for="account in $userPQ.myLocalUsers"
-					:class="{ _selected: account.user_hash === selected?.user_hash, _connected: account.user_hash === $userPQ.currentUser?.user_hash }">
+					:class="{ _selected: account.user_hash === selected?.user_hash, _connected: isOpen(account) }">
 					<Account_Item_PQ :account="account" />
 				</div>
 			</div>
@@ -37,18 +37,23 @@
 
 		<div class="d-flex w-100" v-if="selected">
 			<button type="button" class="btn btn-dark d-flex justify-content-center align-items-center w-100"
-				v-if="selected.user_hash === $userPQ.currentUser?.user_hash" @click="logout()">
+				v-if="isOpen(selected)" @click="logout()">
 				<i class="_icon_logout bg-white me-2"></i> Logout
 			</button>
 
 			<button type="button" class="btn btn-dark d-flex justify-content-center align-items-center w-100"
-				v-if="selected.user_hash !== $userPQ.currentUser?.user_hash" @click="signinPQ()">
+				v-if="isOpen(selected) && !isActive(selected)" data-test="account-return-master" @click="returnToMaster()">
+				<i class="_icon_signin bg-white me-2"></i> Return
+			</button>
+
+			<button type="button" class="btn btn-dark d-flex justify-content-center align-items-center w-100"
+				v-if="!isOpen(selected)" @click="signinPQ()">
 				<i class="_icon_signin bg-white me-2"></i> Sign in
 			</button>
 
 			<button type="button" class="btn btn-dark d-flex justify-content-center align-items-center ms-1"
 				@click="openBackupCenter()"
-				v-if="selected.user_hash === $userPQ.currentUser?.user_hash" v-tooltip="'Backup account data'">
+				v-if="isActive(selected)" v-tooltip="'Backup account data'">
 				<i class="_icon_backups bg-white px-2"></i>
 			</button>
 
@@ -163,10 +168,26 @@ onMounted(async () => {
 // 	signin();
 // };
 
+// The account the passkey opened is open while another identity of it is
+// active: returning to it needs no passkey.
+const isActive = (account) => !!account && account.user_hash === $userPQ.currentUser?.user_hash;
+const isOpen = (account) => isActive(account) || (!!account && account.user_hash === $userPQ.masterUserHash);
+
 const selectPQ = (account) => {
 	reset();
 	selected.value = account;
+	if (isOpen(account)) return;
 	signinPQ();
+};
+
+const returnToMaster = async () => {
+	try {
+		await $userPQ.returnToMaster();
+		$mitt.emit('modal::close');
+	} catch (error) {
+		console.error('return to master', error);
+		$swal.fire({ icon: 'error', title: 'Could not switch', text: error?.message ?? String(error) });
+	}
 };
 
 const reset = () => {

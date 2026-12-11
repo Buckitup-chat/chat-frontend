@@ -108,7 +108,15 @@ export interface ApprovalHold {
  * is the shape name; a derived identity's is `<signer>:<shape>`.
  */
 export const approvalScopeOf = (signer: DerivedSigner | undefined, shape: string): string =>
-	signer ? `${signer.kind === 'notes' ? 'notes' : `note-peer.${signer.noteId}`}:${shape}` : shape;
+	signer ? `${signerScope(signer)}:${shape}` : shape;
+
+const signerScope = (signer: DerivedSigner): string => {
+	switch (signer.kind) {
+		case 'notes': return 'notes';
+		case 'note-peer': return `note-peer.${signer.noteId}`;
+		case 'persona': return `persona.${signer.index}`;
+	}
+};
 
 /** Whether an approval scope is a derived identity's, not the account's. */
 export const isDerivedApprovalScope = (scope: string): boolean => scope.includes(':');
@@ -804,6 +812,9 @@ export async function markServerAccepted(id: string | null): Promise<boolean> {
 	const entry = result.entry;
 	if (entry.status === 'server_accepted_pending_reconcile' || entry.status === 'accepted') return true;
 	if (entry.status === 'quarantined' || entry.status === 'discarded') return false; // defensive: never reachable on the success path
+	// A probed held write may be taken by the account's sender instead of the
+	// probe: its hold ends here, and whoever shows or probes holds is told.
+	const wasHeld = !!entry.approvalHeld;
 	entry.status = 'server_accepted_pending_reconcile';
 	entry.serverAcceptedAt = Date.now();
 	delete entry.nextAttemptAt;
@@ -812,6 +823,7 @@ export async function markServerAccepted(id: string | null): Promise<boolean> {
 	delete entry.ownerHeld;
 	await sealFor(entry.userHash).set(id, JSON.stringify(entry));
 	notifyOutcomeChange(entry.userHash);
+	if (wasHeld) notifyApprovalHeldChange(entry.userHash);
 	return true;
 }
 

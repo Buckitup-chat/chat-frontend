@@ -52,6 +52,45 @@ export const assertVaultReadableAnonymously = async (wrapKey: Uint8Array): Promi
 };
 
 /**
+ * Every backup at the key's address that opens under the key, one per
+ * account, ordered by name and then user hash — never by the server's row
+ * order. One passkey can keep a copy of more than one account: after a master
+ * change on a device (task-subaccounts-client.md § Switching the master), each
+ * account may turn on recovery with the same passkey, and every copy lives at
+ * the one address its PRF gives. Which to restore is the person's choice
+ * (recoverWithPasskey). A copy that opens but is not a backup counts only
+ * when no other one is: then it is reported as fetchVault reports it.
+ */
+export const fetchVaults = async (wrapKey: Uint8Array): Promise<BackupContents[]> => {
+	const rows = await getPublicStorageRowsByUuid(deriveVaultLocator(wrapKey), AbortSignal.timeout(FETCH_TIMEOUT_MS));
+	if (!rows.length) throw new VaultLookupError('No backup is stored for this key.', 'absent');
+	const found = new Map<string, BackupContents>();
+	let notABackup: unknown = null;
+	for (const row of rows) {
+		if (!row.value_b64) continue;
+		let text: string;
+		try {
+			text = await openVault(row.value_b64, wrapKey);
+		} catch (e) {
+			if (e instanceof VaultEnvelopeError) continue;
+			throw e;
+		}
+		try {
+			const backup = parseBackupContents(JSON.parse(text));
+			if (!found.has(backup.identity.user_hash)) found.set(backup.identity.user_hash, backup);
+		} catch (e) {
+			notABackup ??= e;
+		}
+	}
+	if (found.size) {
+		return [...found.values()].sort((a, b) => String(a.identity.name ?? '').localeCompare(String(b.identity.name ?? ''))
+			|| (a.identity.user_hash < b.identity.user_hash ? -1 : a.identity.user_hash > b.identity.user_hash ? 1 : 0));
+	}
+	if (notABackup) throw new BackupMismatchError('The vault opened, but it is not an account backup.', { cause: notABackup });
+	throw new VaultLookupError('Something is stored at this address, but not under this key.', 'foreign');
+};
+
+/**
  * The vault, with nothing but the key. Every live row at the derived address
  * is tried, because anyone who learns the address can write a row there and
  * the seal is the only thing that tells the owner's apart. A transport

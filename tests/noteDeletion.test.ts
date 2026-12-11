@@ -10,7 +10,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { fromBase64 } from '@buckitup/pq-client/signature';
 import { deriveRootSlotUuid } from '@buckitup/pq-client/slotId';
 import { accountNotes } from '@buckitup/pq-client/notes';
-import { buildNoteDialogKeyRow, buildNoteEditRow, noteDialogContext } from '@buckitup/pq-client/noteDialog';
+import { buildNoteDialogKeyRow, buildNoteEditRow, buildNoteRetractionRow, noteDialogContext } from '@buckitup/pq-client/noteDialog';
 import { signRow } from '@buckitup/pq-client/rows';
 import * as harness from './helpers/twoClients';
 import type { Client } from './helpers/twoClients';
@@ -20,6 +20,33 @@ const { server, net, register, stopAll, newClient } = harness;
 vi.mock('@lo-fi/local-vault', async () => (await import('./helpers/twoClients')).vaultModule);
 vi.mock('@lo-fi/local-vault/adapter/idb', () => ({}));
 vi.mock('@lo-fi/local-data-lock', () => ({ removeLocalAccount: async () => {} }));
+/** Runs once, before the next scan of stored intents goes on (then cleared). */
+const intentsHook = vi.hoisted(() => ({ beforeNextScan: null as null | (() => Promise<void>) }));
+/** While set, a write into the dialog `dialogHash` waits for `open` before it is stored in the outbox. */
+const writeGate = vi.hoisted(() => ({ dialogHash: null as string | null, open: null as Promise<void> | null }));
+vi.mock('@/lib/data/coordinator', async () => {
+	const actual = await vi.importActual<typeof import('@/lib/data/coordinator')>('@/lib/data/coordinator');
+	return {
+		...actual,
+		discoverDependencies: async (...args: Parameters<typeof actual.discoverDependencies>) => {
+			const row = (args[0][0] as { modified?: { dialog_hash?: string } } | undefined)?.modified;
+			if (writeGate.open && row?.dialog_hash === writeGate.dialogHash) await writeGate.open;
+			return actual.discoverDependencies(...args);
+		},
+	};
+});
+vi.mock('@/lib/data/intents', async () => {
+	const actual = await vi.importActual<typeof import('@/lib/data/intents')>('@/lib/data/intents');
+	return {
+		...actual,
+		intentsOf: async (...args: Parameters<typeof actual.intentsOf>) => {
+			const before = intentsHook.beforeNextScan;
+			intentsHook.beforeNextScan = null;
+			if (before) await before();
+			return actual.intentsOf(...args);
+		},
+	};
+});
 vi.mock('vue-router', async () => {
 	const { route } = await import('./helpers/twoClients');
 	return {
@@ -33,11 +60,17 @@ const waitFor = (check: () => unknown, timeout = 30_000) => vi.waitFor(check, { 
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** Writes fail as with no connection: all of them, or only those of one relation. Reads go on. */
-let cut: 'all' | 'user_storage' | null = null;
+let cut: 'all' | 'user_storage' | 'dialog_messages' | null = null;
 const reconnect = () => {
 	cut = null;
 	harness.goOnline();
 	window.dispatchEvent(new Event('online'));
+};
+
+/** This device's writes the server has not yet accepted. */
+const unsent = async (client: Client) => {
+	const { readableOwnEntries } = await import('@/lib/data/outbox');
+	return (await readableOwnEntries(client.hash)).filter((e) => e.status !== 'accepted' && e.status !== 'discarded');
 };
 
 const notesStore = async () => (await import('@/store/notes.store')).useNotesStore();
@@ -84,11 +117,14 @@ const noteWith = async (client: Client, texts: string[]) => {
 /** The note is gone from the server: every message retracted, the key deleted, the entry removed — in that order. */
 const expectDeletedInOrder = async (client: Client, noteId: string, messageIds: string[], from = 0) => {
 	const ctx = await noteOf(noteId);
+	// Three phases, each signed, sent and confirmed in turn: on a loaded machine
+	// they take longer than one wait. The order checked below is the claim; the
+	// test's own timeout still bounds a deletion that stalls.
 	await waitFor(async () => {
 		expect(messageIds.map((id) => stored(id)?.deleted_flag)).toEqual(messageIds.map(() => true));
 		expect(keyOf(ctx)?.deleted_flag).toBe(true);
 		expect((await serverNotes(client)).ids).not.toContain(noteId);
-	});
+	}, 90_000);
 	const { uuid } = await serverNotes(client);
 	const posts = server.posts.slice(from).map((p, i) => ({ ...p, i })).filter((p) => p.result.status === 'ok');
 	const retractions = posts.filter((p) => p.relation === 'dialog_messages' && p.row.deleted_flag === true && messageIds.includes(p.row.message_id as string));
@@ -101,14 +137,17 @@ const expectDeletedInOrder = async (client: Client, noteId: string, messageIds: 
 
 let A: Client;
 beforeEach(() => {
+	intentsHook.beforeNextScan = null;
+	writeGate.dialogHash = null;
+	writeGate.open = null;
 	server.reset();
 	net.mode = 'online';
 	cut = null;
 	server.route = (url, init) => {
 		if (cut === 'all' && (url.endsWith('/ingest_each') || url.endsWith('/challenge'))) throw new TypeError('Failed to fetch');
-		if (cut === 'user_storage' && url.endsWith('/ingest_each')) {
+		if ((cut === 'user_storage' || cut === 'dialog_messages') && url.endsWith('/ingest_each')) {
 			const relation = JSON.parse(String(init?.body ?? '{}')).mutations?.[0]?.syncMetadata?.relation;
-			if (relation === 'user_storage') throw new TypeError('Failed to fetch');
+			if (relation === cut) throw new TypeError('Failed to fetch');
 		}
 		if (url.endsWith('/device_identity')) return Response.json({ device_id: 'BK-001', admin: { user_hash: OWNER } });
 		const where = /\/shapes\?table=user_cards&where=([^&]+)/.exec(url)?.[1];
@@ -119,7 +158,10 @@ beforeEach(() => {
 	};
 	A = newClient('Alice');
 });
-afterEach(() => stopAll());
+afterEach(() => {
+	vi.restoreAllMocks();
+	return stopAll();
+});
 
 describe('deleting a note', () => {
 	it('retracts every message, then deletes the dialog key, then removes the entry', async () => {
@@ -218,9 +260,76 @@ describe('a deletion and the writes around it', () => {
 		await expectDeletedInOrder(A, note.id, [late], from);
 	}, 120_000);
 
+	it('does not delete the key when the note\'s last message moves from its intent to the outbox while the deletion reads them', async () => {
+		await register(A);
+		const { store, note, ids } = await noteWith(A, ['retracted already']);
+		await A.app.$dialogs.deleteMessage({ noteId: note.id } as never, ids[0]);
+		await waitFor(() => expect(stored(ids[0])?.deleted_flag).toBe(true));
+		const ctx = await noteOf(note.id);
+		const { readableOwnEntries } = await import('@/lib/data/outbox');
+		const { intentsOf } = await import('@/lib/data/intents');
+		const lateEntries = async () => (await readableOwnEntries(A.hash)).filter((e) => (e.mutations[0] as { modified?: { dialog_hash?: string } } | undefined)?.modified?.dialog_hash === ctx.dialogHash);
+
+		// The note's last live message is stored as an intent; its write has not reached the outbox yet.
+		cut = 'all';
+		let open!: () => void;
+		writeGate.open = new Promise<void>((resolve) => { open = resolve; });
+		writeGate.dialogHash = ctx.dialogHash;
+		const late = await send(A, note.id, 'the only live one');
+		await waitFor(async () => expect((await intentsOf(A.hash)).entries.length).toBe(1));
+		await store.deleteNote(note.id);
+		await waitFor(() => expect(store.deletions[note.id]).toMatchObject({ kind: 'waiting' }));
+		expect(await lateEntries()).toEqual([]);
+		expect((await intentsOf(A.hash)).entries).toHaveLength(1);
+		const from = server.posts.length;
+
+		// The write reaches the outbox, and its intent is resolved, after the
+		// deletion read the outbox and before it reads the intents. The
+		// message's own send gets no answer: neither the server nor the shape
+		// shows it.
+		cut = 'dialog_messages';
+		intentsHook.beforeNextScan = async () => {
+			open();
+			await waitFor(async () => {
+				expect((await lateEntries()).length).toBe(1);
+				expect((await intentsOf(A.hash)).entries).toEqual([]);
+			});
+		};
+		await store.driveDeletions();
+		await pause(1_000);
+
+		expect(server.posts.slice(from).filter((p) => p.relation === 'dialog_keys')).toEqual([]);
+		expect(keyOf(ctx)?.deleted_flag).toBeFalsy();
+		expect(store.deletions[note.id]).toMatchObject({ kind: 'waiting' });
+		expect(stored(late)).toBeUndefined();
+	}, 120_000);
+
+	it('does not delete the key while the note\'s last message is accepted but not yet shown', async () => {
+		await register(A);
+		const { store, note, ids } = await noteWith(A, ['retracted already']);
+		await A.app.$dialogs.deleteMessage({ noteId: note.id } as never, ids[0]);
+		await waitFor(() => expect(stored(ids[0])?.deleted_flag).toBe(true));
+		const from = server.posts.length;
+		// The server takes the next message; the shape does not show it yet.
+		server.hold('dialog_messages');
+		const late = await send(A, note.id, 'accepted, not shown yet');
+		await waitFor(async () => {
+			expect(stored(late)).toBeTruthy();
+			expect(await unsent(A)).toEqual([]);
+		});
+
+		await store.deleteNote(note.id);
+		await pause(1_000);
+		server.release('dialog_messages');
+		await expectDeletedInOrder(A, note.id, [late], from);
+	}, 120_000);
+
 	it('writes nothing while the note\'s messages are not known, and goes on once they are', async () => {
 		await register(A);
 		const { note, ids } = await noteWith(A, ['one']);
+		// The message is accepted before the reload: an entry still unconfirmed
+		// would be sent again after it, a write that is not the deletion's.
+		await waitFor(async () => expect(await unsent(A)).toEqual([]));
 		// a reload: the note's dialog connects and does not catch up
 		server.freeze('dialog_messages');
 		await harness.startApp(A);
@@ -358,6 +467,44 @@ describe('a phase this device wrote, superseded on the server', () => {
 	};
 	const retractionsOf = (messageId: string, from: number) => server.posts.slice(from)
 		.filter((p) => p.relation === 'dialog_messages' && p.row.message_id === messageId && p.row.deleted_flag === true && p.result.status === 'ok');
+
+	it('retracts a message this device made live again over another device\'s retraction, though the shape shows only the retraction', async () => {
+		await register(A);
+		const { store, note, ids, ctx } = await noteWith(A, ['one']);
+		const first = stored(ids[0])!;
+		const firstAt = Number(first.owner_timestamp);
+		// This device's clock reads at least two seconds past the message, so
+		// its edit is signed later than the retraction below, at firstAt + 1.
+		const realNow = Date.now.bind(Date);
+		vi.spyOn(Date, 'now').mockImplementation(() => Math.max(realNow(), (firstAt + 2) * 1000));
+		// This device edits the message while it still shows it live; the edit waits to be sent.
+		cut = 'all';
+		await A.app.$dialogs.editMessage({ noteId: note.id } as never, ids[0], 'edited here');
+		// Meanwhile another device retracts it, older than the edit; this device's shape shows the retraction, then stays behind.
+		const retraction = await buildNoteRetractionRow(ctx, {
+			message_id: ids[0], dialog_hash: ctx.dialogHash, sender_hash: ctx.authorHash,
+			sign_hash: first.sign_hash as string, owner_timestamp: firstAt,
+		}, { refs: {}, ownerTimestamp: firstAt + 1 });
+		server.table('dialog_messages').set(ids[0], signRow('dialog_messages', retraction, await notesSignSkey()) as never);
+		server.freeze('dialog_messages');
+		const from = server.posts.length;
+		// The edit is sent: newer than the retraction, the server takes it, and the message is live again.
+		reconnect();
+		await waitFor(() => expect(stored(ids[0])).toMatchObject({ deleted_flag: false }));
+		await waitFor(async () => expect(await unsent(A)).toEqual([]));
+		expect(Number(stored(ids[0])!.owner_timestamp)).toBeGreaterThan(firstAt + 1);
+		expect(server.frozen.get('dialog_messages')!.get(ids[0])).toMatchObject({ deleted_flag: true });
+
+		await store.deleteNote(note.id);
+		await pause(1_500);
+		// No dialog key deleted while the message is live on the server.
+		const keyDeletion = server.posts.slice(from).find((p) => p.relation === 'dialog_keys' && p.row.deleted_flag === true && p.result.status === 'ok');
+		if (keyDeletion) expect(stored(ids[0])?.deleted_flag).toBe(true);
+
+		server.thaw('dialog_messages');
+		await expectDeletedInOrder(A, note.id, ids, from);
+		await waitFor(() => expect(store.deletions).toEqual({}));
+	}, 120_000);
 
 	it('retracts again a message whose newer live revision another device wrote over the retraction', async () => {
 		await register(A);

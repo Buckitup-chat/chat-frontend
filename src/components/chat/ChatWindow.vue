@@ -33,6 +33,13 @@
         <!-- Only a contact confirmed in person can be asked (pq_recovery_shares § Inviting). -->
         <button v-if="peerHash && capabilities.contact && canInvite" type="button" class="btn btn-light btn-sm rounded-pill me-2" title="Ask to be your guardian"
           :disabled="inviting" @click="emit('inviteGuardian')">🛡</button>
+        <!-- Who writes here: the identity the app acts as, and the way to the switcher. -->
+        <button v-if="actingAs" type="button" class="acting-as-btn" :class="{ _other: !actingAs.master }"
+          :aria-label="`You: ${actingAs.name}. Switch identity`" :title="`You: ${actingAs.name}`" data-test="chat-acting-as"
+          @click="emit('switchIdentity')">
+          <span class="acting-as-avatar"><Avatar :name="actingAs.userHash" variant="bauhaus" :size="28" /></span>
+          <span class="acting-as-label">You</span>
+        </button>
       </div>
     </div>
 
@@ -398,8 +405,14 @@
             <i class="_icon_attach"></i>
           </button>
         </template>
-        <input type="text" class="form-control me-2 rounded-pill px-3" v-model="newMessage"
-          placeholder="Type a message..." @paste="onPaste" />
+        <div class="composer-field me-2" :class="{ _identity: actingAs }">
+          <span v-if="actingAs" class="composer-avatar" :class="{ _other: !actingAs.master }" aria-hidden="true">
+            <Avatar :name="actingAs.userHash" variant="bauhaus" :size="28" />
+          </span>
+          <input type="text" class="form-control rounded-pill px-3" v-model="newMessage"
+            :placeholder="actingAs ? `Message as ${actingAs.name}…` : 'Type a message...'"
+            :aria-label="actingAs ? `Message as ${actingAs.name}` : 'Message'" data-test="chat-composer" @paste="onPaste" />
+        </div>
         <button type="submit"
           class="btn btn-primary rounded-circle d-flex align-items-center justify-content-center border-0"
           style="width: 40px; height: 40px; padding: 0; flex-shrink: 0;">
@@ -475,6 +488,11 @@ const defaultAvatar = '/img/profile.webp';
 const EMOJI_CHOICES = ['👍', '❤️', '😂', '😮', '😢', '🙏', '🔥', '💯', '👀', '🎉', '👏', '🤔', '😎', '🚀', '✨', '💪'];
 
 const props = defineProps({
+  /** The identity the app acts as ({ userHash, name, master }): shown in the header and the composer. */
+  actingAs: {
+    type: Object,
+    default: null,
+  },
   title: {
     type: String,
     required: true,
@@ -600,7 +618,7 @@ const props = defineProps({
   }
 });
 
-const emit = defineEmits(['sendMessage', 'toggleReaction', 'editMessage', 'acknowledgeMessage', 'showHistory', 'deleteMessage', 'sendFile', 'downloadFile', 'showImage', 'playVideo', 'playAudio', 'showFileState', 'discardMessage', 'createCheckpoint', 'checkpointInfo', 'showAvatar', 'inviteGuardian', 'answerInvite', 'giveBackShare']);
+const emit = defineEmits(['sendMessage', 'toggleReaction', 'editMessage', 'acknowledgeMessage', 'showHistory', 'deleteMessage', 'sendFile', 'downloadFile', 'showImage', 'playVideo', 'playAudio', 'showFileState', 'discardMessage', 'createCheckpoint', 'checkpointInfo', 'showAvatar', 'inviteGuardian', 'answerInvite', 'giveBackShare', 'switchIdentity']);
 
 const newMessage = ref('');
 const messagesContainer = ref(null);
@@ -1255,6 +1273,56 @@ watch(() => props.messages, () => {
 .drop-notice { margin: 0 4px 6px; font-size: 12px; color: #a15c00; }
 .note-tile i { width: 22px; height: 22px; }
 .attach-btn ._icon_attach { width: 1.5rem; height: 1.5rem; background-color: #5a5a5a; }
+
+/* the header's "You" button: the identity the app acts as */
+.acting-as-btn {
+  display: inline-flex;
+  flex: none;
+  flex-direction: column;
+  align-items: center;
+  width: 44px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+  line-height: var(--leading-xs);
+  cursor: pointer;
+
+  &._other { color: var(--color-accent-dark); }
+  &:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; border-radius: var(--radius-xs); }
+}
+
+.acting-as-avatar,
+.composer-avatar {
+  display: inline-flex;
+  flex: none;
+  border-radius: 50%;
+}
+
+.acting-as-avatar { margin-bottom: 4px; }
+
+/* A ring marks an identity that is not the main account. */
+.acting-as-btn._other .acting-as-avatar,
+.composer-avatar._other {
+  box-shadow: 0 0 0 2px var(--color-bg), 0 0 0 4px var(--color-accent);
+}
+
+.composer-field {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+
+  &._identity input { padding-left: 44px !important; }
+}
+
+.composer-avatar {
+  position: absolute;
+  top: 50%;
+  left: 8px;
+  transform: translateY(-50%);
+  pointer-events: none;
+}
 
 .chat-header {
   background-color: #ffffff;

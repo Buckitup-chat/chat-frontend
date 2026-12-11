@@ -34,13 +34,15 @@ export function useLinkRoom() {
 	/**
 	 * Join the room and wire the handlers. Resolves to the room, or null when
 	 * the screen was torn down while the join was in flight - in which case
-	 * nothing is left running and the caller has nothing to do.
+	 * nothing is left running and the caller has nothing to do. `origin`: the
+	 * relay the invite names (task-subaccounts-client.md § Device link across
+	 * servers); none means this app's own, as for every invite before it.
 	 */
-	const join = async (roomId, handlers) => {
+	const join = async (roomId, handlers, { origin } = {}) => {
 		const controller = (joining = new AbortController());
 		let joined;
 		try {
-			joined = await joinRoom(roomSocketUrl(API_URL), roomId, { signal: controller.signal });
+			joined = await joinRoom(roomSocketUrl(origin ?? API_URL), roomId, { signal: controller.signal });
 		} catch (e) {
 			if (!controller.signal.aborted) fail(`Could not reach the server: ${e.message}`);
 			return null;

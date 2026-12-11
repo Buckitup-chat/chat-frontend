@@ -499,4 +499,172 @@ describe('the people to chat with', () => {
 		const listed = userPQStore().allNetworkUsers.map((u: { user_hash: string }) => u.user_hash);
 		expect(listed).toEqual(expect.arrayContaining([ctx.authorHash, ctx.peerHash]));
 	}, 60_000);
+
+	it('leave out a deleted note\'s peer after a reload too: never listed, never a contact, never recovered', async () => {
+		await register(A);
+		const store = await notesStore();
+		const { note } = await store.create('Gone');
+		await A.app.$dialogs.sendMessage({ noteId: note.id } as never, 'publishes the note cards', () => {});
+		const { notes } = await notesOf();
+		const ctx = noteDialogContext(notes, note.id);
+		await waitFor(() => expect([ctx.authorHash, ctx.peerHash].every((h) => server.table('user_cards').has(h))).toBe(true));
+		await store.deleteNote(note.id);
+		await waitFor(() => expect(store.deletions).toEqual({}));
+		await waitFor(() => expect(server.table('dialog_keys').get(`${ctx.dialogHash}|${ctx.authorHash}`)?.deleted_flag).toBe(true));
+		expect(store.notes.map((n) => n.id)).not.toContain(note.id);
+
+		// a reload: nothing of this session's knowledge of the note is left
+		await harness.startApp(A);
+		await A.app.store.login(A.hash);
+		const reloaded = await notesStore();
+		await waitFor(() => expect(reloaded.recoveredState.kind).toBe('listed'));
+		// a finished deletion is no recovered note
+		expect(reloaded.recovered.map((n) => n.peerHash)).not.toContain(ctx.peerHash);
+		// its peer is known as the account's own identity, from the notes identity's verified (deleted) key row
+		const { isNoteIdentity } = await import('@/lib/data/noteDialogs');
+		await waitFor(() => expect(isNoteIdentity(ctx.peerHash)).toBe(true));
+
+		const users = await mountScreen((await import('@/components/UserList.vue')).default);
+		const { userPQStore } = await import('@/store/userPQ.store');
+		await waitFor(() => expect(userPQStore().allNetworkUsers.map((u: { user_hash: string }) => u.user_hash)).toContain(ctx.peerHash));
+		await flushPromises();
+		expect(users.html()).not.toContain(ctx.peerHash.slice(2, 20));
+
+		const posts = server.posts.length;
+		await expect(A.app.$dialogs.sendMessage(ctx.peerHash as never, 'to a deleted note as a contact', () => {})).rejects.toThrow(/not a contact/);
+		expect(server.posts.slice(posts)).toEqual([]);
+	}, 90_000);
+
+	it('take only key rows the notes identity verifiably signed: a forged one hides no contact', async () => {
+		const B = newClient('Bob');
+		await register(B);
+		await register(A);
+		const store = await notesStore();
+		await store.create('Real');
+		const { notes } = await notesOf();
+		// a row naming Bob as a peer of the notes identity, in their very dialog, but not signed by it
+		const { dialogHash } = await import('@buckitup/pq-client/dialogs');
+		const forged = {
+			dialog_hash: dialogHash(notes.identity.userHash, B.hash), sender_hash: notes.identity.userHash, peer_hash: B.hash,
+			peer_kem_wrap_key_b64: 'AAAA', peer_wrapped_msg_key_b64: 'AAAA', deleted_flag: true, owner_timestamp: 1_900_000_000, sign_b64: 'AAAA',
+		};
+		server.table('dialog_keys').set(`${forged.dialog_hash}|${forged.sender_hash}`, forged as never);
+		await harness.startApp(A);
+		await A.app.store.login(A.hash);
+		const reloaded = await notesStore();
+		await waitFor(() => expect(reloaded.recoveredState.kind).toBe('listed'));
+		const { isNoteIdentity } = await import('@/lib/data/noteDialogs');
+		expect(isNoteIdentity(notes.identity.userHash)).toBe(true);
+		expect(isNoteIdentity(B.hash)).toBe(false);
+	}, 90_000);
+});
+
+describe('a delivered receipt across a switch from a note to a contact\'s chat', () => {
+	/** Receipts anywhere on their way out — queued in the outbox, refused there, or posted — that name `messageId`. */
+	const receiptsFor = async (messageId: string) => {
+		const { pendingEntries, quarantinedEntries } = A.app.outbox;
+		type ReceiptMutation = { modified?: { message_id?: string }; changes?: { message_id?: string } };
+		const entries = [...await pendingEntries(A.hash), ...await quarantinedEntries(A.hash)]
+			.filter((e) => e.relation === 'dialog_message_receipts')
+			.flatMap((e) => (e.mutations as ReceiptMutation[]).map((m) => (m.modified ?? m.changes)?.message_id));
+		const posted = server.posts.filter((p) => String(p.relation) === 'dialog_message_receipts').map((p) => (p.row as { message_id?: string }).message_id);
+		return [...entries, ...posted].filter((id) => id === messageId);
+	};
+
+	/**
+	 * A's note with one message by the notes identity, and Bob, a contact
+	 * whose message to A waits in their dialog. The route is reactive, as the
+	 * app's is: a page reads the route that is current, not the one it opened on.
+	 */
+	const noteAndContact = async () => {
+		const B = newClient('Bob');
+		await register(B);
+		await register(A);
+		const fromBob = await (async () => {
+			await harness.startApp(B);
+			await B.app.store.login(B.hash);
+			const id = (await B.app.$dialogs.sendMessage(A.hash, 'hello A', () => {})) as unknown as string;
+			await waitFor(() => expect(server.table('dialog_messages').has(id)).toBe(true));
+			await harness.startApp(A);
+			await A.app.store.login(A.hash);
+			return id;
+		})();
+		const store = await notesStore();
+		const { note } = await store.create('Diary');
+		const noteMessage = (await A.app.$dialogs.sendMessage({ noteId: note.id } as never, 'a line of mine', () => {})) as unknown as string;
+		await waitFor(() => expect(server.table('dialog_messages').has(noteMessage)).toBe(true));
+		const { reactive } = await import('vue');
+		nav.route = reactive({ name: 'note', params: { noteId: note.id } as Record<string, string>, query: {} as Record<string, string> });
+		return { B, note, noteMessage, fromBob };
+	};
+
+	/** Leaves the note for Bob's chat as the app does: the route moves, and the note's page is replaced by a new one. */
+	const switchTo = async (noteChat: VueWrapper, B: Client) => {
+		nav.route.name = 'chat';
+		nav.route.params = { address: B.hash };
+		noteChat.unmount();
+		mounted.splice(mounted.indexOf(noteChat), 1);
+		return chatScreen();
+	};
+
+	it('a note\'s message verified after the switch sends no receipt, and the contact\'s still gets one', async () => {
+		const { B, noteMessage, fromBob } = await noteAndContact();
+		const $dialogs = A.app.$dialogs;
+		let release!: () => void;
+		const paused = new Promise<void>((resolve) => { release = resolve; });
+		let reached = false;
+		const admit = $dialogs.admitMessageRow.bind($dialogs);
+		vi.spyOn($dialogs, 'admitMessageRow').mockImplementation(async (row: { message_id: string }, ...rest: unknown[]) => {
+			if (row.message_id === noteMessage) {
+				reached = true;
+				await paused;
+			}
+			return (admit as (...a: unknown[]) => unknown)(row, ...rest);
+		});
+
+		const noteChat = await chatScreen();
+		await waitFor(() => expect(reached).toBe(true));
+		await switchTo(noteChat, B);
+		release();
+
+		// the contact's chat sends its own receipt, as any chat does
+		await waitFor(async () => expect(server.posts.some((p) => String(p.relation) === 'dialog_message_receipts' && (p.row as { message_id?: string }).message_id === fromBob)).toBe(true));
+		await new Promise((resolve) => setTimeout(resolve, 1_000));
+		expect(await receiptsFor(noteMessage)).toEqual([]);
+	}, 90_000);
+
+	it('a note\'s message the gate admits later, during the switch, sends no receipt either', async () => {
+		const { B, note, noteMessage } = await noteAndContact();
+		const $dialogs = A.app.$dialogs;
+		// the note's message waits on the gate at first; a second one's verification is paused
+		let admittedLater = false;
+		const isAdmitted = $dialogs.isRowAdmitted.bind($dialogs) as (dialogHash: string, row: unknown) => boolean;
+		vi.spyOn($dialogs, 'isRowAdmitted').mockImplementation(((dialogHash: string, row: { message_id?: string }) =>
+			(row?.message_id === noteMessage ? admittedLater : isAdmitted(dialogHash, row))) as never);
+		let release!: () => void;
+		const paused = new Promise<void>((resolve) => { release = resolve; });
+		let second = '';
+		let reached = false;
+		const admit = $dialogs.admitMessageRow.bind($dialogs);
+		vi.spyOn($dialogs, 'admitMessageRow').mockImplementation(async (row: { message_id: string }, ...rest: unknown[]) => {
+			if (row.message_id === noteMessage) return { status: 'waiting' };
+			if (row.message_id === second) {
+				reached = true;
+				await paused;
+			}
+			return (admit as (...a: unknown[]) => unknown)(row, ...rest);
+		});
+
+		const noteChat = await chatScreen();
+		await waitFor(() => expect(noteChat.findAll('.message-wrapper').length).toBe(1));
+		second = (await $dialogs.sendMessage({ noteId: note.id } as never, 'and another', () => {})) as unknown as string;
+		await waitFor(() => expect(reached).toBe(true));
+		await switchTo(noteChat, B);
+		admittedLater = true;
+		release();
+
+		await new Promise((resolve) => setTimeout(resolve, 1_500));
+		expect(await receiptsFor(noteMessage)).toEqual([]);
+		expect(await receiptsFor(second)).toEqual([]);
+	}, 90_000);
 });

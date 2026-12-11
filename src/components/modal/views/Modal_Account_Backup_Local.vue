@@ -1,6 +1,9 @@
 <template>
 	<div>
-		<div class="text-secondary mb-3 mt-3">Save backup file on your device, make sure to set secured password.</div>
+		<div v-if="exportOf" class="text-secondary mb-3 mt-3" data-test="backup-export-of">
+			Save a backup file of <strong>{{ inputData.name }}</strong>, an account added to yours. It restores that account on its own.
+		</div>
+		<div v-else class="text-secondary mb-3 mt-3">Save backup file on your device, make sure to set secured password.</div>
 
 		<div class="mb-3">
 			<div class="form-check form-switch mb-2">
@@ -47,11 +50,23 @@ import { useLocalBackupExport } from '@/composables/useLocalBackupExport';
 import { inject } from 'vue';
 import errorMessage from '@/utils/errorMessage';
 
+const props = defineProps({ inputData: { type: Object, default: () => ({}) } });
+
 const $swal = inject('$swal');
 const $mitt = inject('$mitt');
 
+// `exportOf`: an added account of the master, exported from its keyring entry (before detaching it, say).
+// The set's store is loaded only then: the active account's own export does not need it.
+const exportOf = props.inputData?.exportOf;
+const source = exportOf
+	? {
+		name: props.inputData?.name ?? '',
+		load: async () => (await import('@/store/identitySet.store')).useIdentitySetStore().exportAccount(exportOf),
+	}
+	: null;
+
 const { protect, showPassword, password, dirty, processing, passwordErrors, exportToFile } =
-	useLocalBackupExport();
+	useLocalBackupExport({ source });
 
 const backup = async () => {
 	try {

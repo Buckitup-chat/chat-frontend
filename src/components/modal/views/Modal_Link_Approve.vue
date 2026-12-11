@@ -85,6 +85,8 @@ import QrScanner from 'qr-scanner';
 import { userPQStore } from '@/store/userPQ.store';
 import { useLinkRoom } from '@/composables/useLinkRoom';
 import { splitSas } from '@/lib/deviceLink/sas';
+import { appServer } from '@/lib/keyring/keyring';
+import { useKeyringStore } from '@/store/keyring.store';
 import {
 	parseInvite, acceptOffer, sealPayload, signCommand, verifyCommand,
 	encodeBytes, decodeBytes, DeviceLinkError,
@@ -98,6 +100,7 @@ const DIGIT_ATTEMPTS = 3;
 const OFFER_TIMEOUT_MS = 90_000;
 
 const $userPQ = userPQStore();
+const keyring = useKeyringStore();
 const $mitt = inject('$mitt');
 
 const { stage, error, session, join, send, fail, teardown, setCleanup } = useLinkRoom();
@@ -146,23 +149,27 @@ const begin = async (text) => {
 	let parsed;
 	try {
 		parsed = parseInvite(text);
-	} catch {
+	} catch (e) {
 		// A stray code in front of the camera is not a failure of the link;
-		// say so where the person is and keep scanning.
-		inputError.value = 'That is not a device-link code.';
+		// say so where the person is and keep scanning. A code that names a
+		// server this app will not reach is refused before anything is joined.
+		inputError.value = /origin/i.test(e?.message ?? '')
+			? 'This code names a server that is not an HTTPS address; nothing was sent.'
+			: 'That is not a device-link code.';
 		return;
 	}
 	invite = parsed;
 	inputError.value = '';
 	stage.value = 'connecting';
 	await stopScan();
+	// The relay the code names, when it names one: the app that showed it may be on another server.
 	const room = await join(invite.room, {
 		onMessage,
 		onClose: () => {
 			// Once the new device has said done, the socket has nothing left to carry.
 			if (stage.value !== 'done') fail(DROPPED);
 		},
-	});
+	}, { origin: invite.origin });
 	if (!room) return;
 	// A stale QR names a room nobody is in any more; without this the screen
 	// would say "Reaching…" for ever.
@@ -213,17 +220,28 @@ const checkDigits = () => {
 const approve = async () => {
 	// Stage first: the buttons leave the DOM, so a second tap has nothing to hit.
 	stage.value = 'sending';
+	// Everything after an await belongs to the session this send began in. The
+	// link may end meanwhile — the socket drops, the new device stops it, the
+	// person starts over — and fail() has spoken for that; a later link has a
+	// session, a room, a stage of its own, and this send touches none of them.
 	const current = session.value;
+	const ours = () => session.value === current;
 	try {
 		const backup = await $userPQ.exportBackup();
-		const sealed = await sealPayload(current.key, JSON.stringify(backup));
-		// The socket may have dropped during the export; fail() has already
-		// spoken for that case and torn the session down.
-		if (session.value !== current) return;
+		if (!ours()) return;
+		// The account's own server travels sealed with it, apart from the relay
+		// the two devices meet on: an app on another server keeps it with the
+		// account (its keyring entry's `server`). An account added here from
+		// elsewhere keeps the server it came from; any other lives on this one.
+		const server = keyring.byHash(backup.identity?.user_hash)?.server || appServer();
+		const sealed = await sealPayload(current.key, JSON.stringify({ ...backup, server }));
+		if (!ours()) return;
 		send(signCommand(current, { kind: 'backup', sealed }));
 	} catch (e) {
+		// A send of a link that has ended fails for nobody: no abort, no stage, no error.
+		if (!ours()) return;
 		console.error('device link send failed', e);
-		if (session.value === current) send(signCommand(current, { kind: 'abort' }));
+		send(signCommand(current, { kind: 'abort' }));
 		fail(e instanceof DeviceLinkError ? e.message : 'The account could not be sent from this device.');
 	}
 };

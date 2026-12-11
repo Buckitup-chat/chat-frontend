@@ -1,6 +1,7 @@
 import { contractFor, entityKeyOf, OWNER_FIELD } from './writeContracts';
 import { awaitShapeVisibility, collectionForRelation, scopeForRelation } from './barrier';
 import { markSignedRows } from './noteDialogs';
+import type { DerivedSigner } from './sessionIdentities';
 import { markUnconfirmed, clearUnconfirmed, isUnconfirmed } from './staleBase';
 import { recordAccepted } from './acceptedSnapshot';
 import { getOwnObservedTails } from './ownObservedTails';
@@ -187,12 +188,13 @@ export async function confirmScope(scope: string): Promise<void> {
 export async function reconcileAccepted(
 	mutations: unknown[],
 	result: unknown = null,
-	// `derived`: the rows are signed by an identity derived from the account (their outbox entry's signer);
+	// `derived`: the rows are signed by an identity derived from the account (their outbox entry's
+	// `signer`; a note's identity when it is not given);
 	// `account`: that account, whose store keeps their accepted snapshot.
-	opts: { recordAcceptedSnapshot?: boolean; derived?: boolean; account?: string } = {}
+	opts: { recordAcceptedSnapshot?: boolean; derived?: boolean; signer?: DerivedSigner; account?: string } = {}
 ): Promise<void> {
 	// Such rows are a note's: its dialog is read as a note's, a reload's replay included (noteDialogs.ts).
-	markSignedRows(mutations, opts.derived);
+	markSignedRows(mutations, opts.derived ? (opts.signer ?? { kind: 'notes' }) : undefined);
 	const sendResult = result as SendResult | null;
 	const first = mutations[0] as MutationShape | undefined;
 	const relation = first?.syncMetadata?.relation;
