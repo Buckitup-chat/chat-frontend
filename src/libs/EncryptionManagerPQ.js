@@ -23,6 +23,7 @@ import {
 import { walkSet, wipeSource } from '@/lib/identitySet/identitySet';
 import { MASTER_SWITCH_PREFIX, MasterSwitchRefusedError, isMasterSwitchMarker, leftoverVault } from '@/lib/identitySet/masterSwitch';
 import { readShapeOnce } from '@/lib/data/shapeRead';
+import { createRecoveryScheduler, onIntentWaiting, onServerAnswered } from '@/lib/data/intentRetry';
 import {
   storeUserCardIntentUnderLock, storeCardIntentUnderLock, withCardLock, decideCardConstruction, acceptedCardTimestamp,
   BootstrapCardRejectedError, CardAuthoringBlockedError, freshestOwnCard,
@@ -1363,6 +1364,11 @@ export class EncryptionManagerPQ extends EventTarget {
   #outboxVisibleListener = null;
   #outboxWakeUnsubscribe = null;
   #outboxChangeUnsubscribe = null;
+  /** Paces intent recovery for the account whose outbox drains (lib/data/intentRetry). */
+  #intentRecovery = null;
+  #intentRecoveryUser = null;
+  #serverAnsweredUnsubscribe = null;
+  #intentWaitingUnsubscribe = null;
 
   #signingKeyOf(userHash) {
     return async () => {
@@ -1373,20 +1379,23 @@ export class EncryptionManagerPQ extends EventTarget {
     };
   }
 
+  /** Recovery runs through the account's scheduler, created by #startOutboxDrain. */
   #recoverIntents(userHash) {
+    if (this.#intentRecoveryUser === userHash) this.#intentRecovery?.trigger();
+  }
+
+  /** One recovery pass for the account; resolves to what it left waiting. */
+  async #runRecoveryPass(userHash) {
     const signingKey = this.#signingKeyOf(userHash);
-    Promise.all([
+    const [{ materializeMessageIntent }, { materializeStorageIntent }] = await Promise.all([
       import('@/lib/data/messageIntent'),
       import('@/lib/data/storageIntent'),
-    ]).then(([{ materializeMessageIntent }, { materializeStorageIntent }]) =>
-      recoverIntents(userHash, signingKey, {
-        materializeMessage: materializeMessageIntent,
-        materializeStorage: materializeStorageIntent,
-        applyContactAccess: async (entry) => this.#afterContactAccess(userHash, await applyContactAccessIntent(entry, this.#contactAccessSession(userHash))),
-      })
-    ).catch((e) =>
-      console.warn('[EncryptionManagerPQ] intent recovery failed:', e)
-    );
+    ]);
+    return recoverIntents(userHash, signingKey, {
+      materializeMessage: materializeMessageIntent,
+      materializeStorage: materializeStorageIntent,
+      applyContactAccess: async (entry) => this.#afterContactAccess(userHash, await applyContactAccessIntent(entry, this.#contactAccessSession(userHash))),
+    });
   }
 
   #startOutboxDrain() {
@@ -1400,6 +1409,15 @@ export class EncryptionManagerPQ extends EventTarget {
       if (this.#currentUserHash === userHash) startNotesAccess();
     }).catch((e) => console.warn('[EncryptionManagerPQ] notes access not started:', e));
     startLeaderElection(userHash, () => drainPendingWrites(userHash, signSkey));
+
+    // An intent left waiting is retried on a timer and whenever the server
+    // answers, not only on 'online' or a visible tab (lib/data/intentRetry).
+    this.#intentRecovery = createRecoveryScheduler(() => this.#runRecoveryPass(userHash));
+    this.#intentRecoveryUser = userHash;
+    this.#serverAnsweredUnsubscribe = onServerAnswered(() => this.#intentRecovery?.serverAnswered());
+    this.#intentWaitingUnsubscribe = onIntentWaiting((waitingUserHash, opts) => {
+      if (waitingUserHash === userHash) this.#intentRecovery?.intentWaiting(opts);
+    });
 
     this.#recoverIntents(userHash);
     drainPendingWrites(userHash, signSkey);
@@ -1446,6 +1464,13 @@ export class EncryptionManagerPQ extends EventTarget {
     this.#outboxWakeUnsubscribe = null;
     this.#outboxChangeUnsubscribe?.();
     this.#outboxChangeUnsubscribe = null;
+    this.#serverAnsweredUnsubscribe?.();
+    this.#serverAnsweredUnsubscribe = null;
+    this.#intentWaitingUnsubscribe?.();
+    this.#intentWaitingUnsubscribe = null;
+    this.#intentRecovery?.stop();
+    this.#intentRecovery = null;
+    this.#intentRecoveryUser = null;
     clearTimeout(this.#contactAccessRetry);
     this.#contactAccessRetry = null;
   }
