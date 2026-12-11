@@ -63,6 +63,7 @@ export const userPQStore = defineStore('userPQ', () => {
   const masterUserHash = ref(null);
   const leftIdentities = ref([]);
   const returnedAfterReload = ref(false);
+  const identityBeforeReload = ref(null);
   const activeIsMaster = computed(() => !!currentUserHash.value && currentUserHash.value === masterUserHash.value);
   const syncAuthState = () => {
     isAuthenticated.value = em.value?.isAuth ?? false;
@@ -70,6 +71,7 @@ export const userPQStore = defineStore('userPQ', () => {
     masterUserHash.value = em.value?.masterUserHash ?? null;
     leftIdentities.value = em.value?.leftIdentities?.() ?? [];
     returnedAfterReload.value = em.value?.returnedAfterReload ?? false;
+    identityBeforeReload.value = em.value?.identityBeforeReload ?? null;
   };
   // The manager is a process-wide singleton but this store's closure is
   // per-instance: without teardown every HMR reload of this file leaves an
@@ -201,6 +203,7 @@ export const userPQStore = defineStore('userPQ', () => {
   const afterSignIn = (identity) => {
     currentUser.value = identity;
     returnedAfterReload.value = em.value?.returnedAfterReload ?? false;
+    identityBeforeReload.value = em.value?.identityBeforeReload ?? null;
     // A switch while these load makes them another identity's.
     const owner = identity.user_hash;
     const session = contactsSession;
@@ -330,6 +333,7 @@ export const userPQStore = defineStore('userPQ', () => {
   const dismissReturnedAfterReload = () => {
     em.value?.dismissReturnedAfterReload();
     returnedAfterReload.value = false;
+    identityBeforeReload.value = null;
   };
 
   // Device-lifetime material is wiped here and never in logout(): logout() is
@@ -722,6 +726,7 @@ export const userPQStore = defineStore('userPQ', () => {
     activeIsMaster,
     leftIdentities,
     returnedAfterReload,
+    identityBeforeReload,
     currentUser: currentUserFull,
     myLocalUsers,
     allNetworkUsers,

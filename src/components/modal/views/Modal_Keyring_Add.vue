@@ -7,9 +7,8 @@
 
 		<div class="_divider mt-3">From a backup file</div>
 		<div class="_input_block w-100 px-3 mt-2">
-			<label for="keyring-server" class="form-label">Its server</label>
+			<label for="keyring-server" class="form-label">Original server (optional)</label>
 			<input id="keyring-server" v-model="server" class="form-control" :placeholder="here" data-test="keyring-server" />
-			<div class="ui-small ui-secondary mt-1">Leave empty when the account is on this server ({{ here }}).</div>
 		</div>
 		<div class="row justify-content-center gx-2 mt-3">
 			<div class="col-md-20">
@@ -90,7 +89,7 @@ const added = (name: string, noGuardianKeys?: boolean) => {
 		title: 'Account added',
 		text: noGuardianKeys
 			? `${name} is added. Its backup has no guardian keys, so it cannot act as a guardian from here; add it again from a newer backup for that.`
-			: `${name} is added. Switch to it from the account menu.`,
+			: `${name} is added. Switch to it from Contacts.`,
 	});
 };
 

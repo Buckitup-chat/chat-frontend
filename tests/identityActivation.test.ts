@@ -372,8 +372,10 @@ describe('while another identity is active', () => {
 		expect(store.leftIdentities).toEqual([]);
 	});
 
-	it('comes back as the master after a reload, and says so', async () => {
+	it('comes back as the master after a reload, and says which identity it left', async () => {
 		await A.app.store.activateIdentity(backupS);
+		// only the two public hashes are kept for the reload, nothing of the identity's card or keys
+		expect(JSON.parse(sessionStorage.getItem('bkp:identity-active') ?? 'null')).toEqual({ master: A.hash, identity: S.hash });
 		// a reload: the app starts again in this tab, and the sign-in is the master's
 		await startApp(A);
 		await A.app.store.logout();
@@ -381,11 +383,16 @@ describe('while another identity is active', () => {
 		expect(A.app.store.currentUserHash).toBe(A.hash);
 		expect(A.app.store.activeIsMaster).toBe(true);
 		expect(A.app.store.returnedAfterReload).toBe(true);
+		expect(A.app.store.identityBeforeReload).toBe(S.hash);
+
+		A.app.store.dismissReturnedAfterReload();
+		expect(A.app.store.identityBeforeReload).toBeNull();
 
 		// a later sign-in in the same tab is an ordinary one
 		await A.app.store.logout();
 		await A.app.store.login(A.hash);
 		expect(A.app.store.returnedAfterReload).toBe(false);
+		expect(A.app.store.identityBeforeReload).toBeNull();
 	});
 });
 

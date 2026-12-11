@@ -107,19 +107,24 @@ const withRestoreLock = (run) => {
 class VaultKeyError extends Error {}
 
 // Set in this tab while an identity other than the master is active: a
-// reload always comes back as the master, and says so (task-subaccounts-client.md § UI).
+// reload always comes back as the master, and says so, naming the identity
+// it left (task-subaccounts-client.md § UI). Only the two public user hashes
+// are kept: no name, no key, and only for this tab's session.
 const IDENTITY_ACTIVE_KEY = 'bkp:identity-active';
-const markIdentityActive = (master) => {
-  try { sessionStorage.setItem(IDENTITY_ACTIVE_KEY, master); } catch { /* no session storage here */ }
+const markIdentityActive = (master, identity) => {
+  try { sessionStorage.setItem(IDENTITY_ACTIVE_KEY, JSON.stringify({ master, identity })); } catch { /* no session storage here */ }
 };
 const forgetIdentityActive = () => {
   try { sessionStorage.removeItem(IDENTITY_ACTIVE_KEY); } catch { /* no session storage here */ }
 };
+/** @returns {{ master: string, identity: string | null } | null} */
 const takeIdentityActive = () => {
   try {
-    const master = sessionStorage.getItem(IDENTITY_ACTIVE_KEY);
+    const raw = sessionStorage.getItem(IDENTITY_ACTIVE_KEY);
     sessionStorage.removeItem(IDENTITY_ACTIVE_KEY);
-    return master;
+    const mark = raw ? JSON.parse(raw) : null;
+    if (typeof mark?.master !== 'string') return null;
+    return { master: mark.master, identity: typeof mark.identity === 'string' ? mark.identity : null };
   } catch {
     return null;
   }
@@ -363,14 +368,21 @@ export class EncryptionManagerPQ extends EventTarget {
   }
 
   #returnedAfterReload = false;
+  #identityBeforeReload = null;
 
   /** Whether this sign-in came back as the master after a reload left another identity active. */
   get returnedAfterReload() {
     return this.#returnedAfterReload;
   }
 
+  /** The user hash of the identity that reload left, while returnedAfterReload holds. */
+  get identityBeforeReload() {
+    return this.#returnedAfterReload ? this.#identityBeforeReload : null;
+  }
+
   dismissReturnedAfterReload() {
     this.#returnedAfterReload = false;
+    this.#identityBeforeReload = null;
   }
 
   /** A copy of the active identity's card, or null while none is open. */
@@ -881,7 +893,9 @@ export class EncryptionManagerPQ extends EventTarget {
       throw e;
     }
     this.#activateSession(userHash, identity);
-    this.#returnedAfterReload = takeIdentityActive() === userHash;
+    const mark = takeIdentityActive();
+    this.#returnedAfterReload = mark?.master === userHash;
+    this.#identityBeforeReload = this.#returnedAfterReload && mark.identity !== userHash ? mark.identity : null;
     this.#loginPasskeyFlags = recovery.flags;
     this.#renewPasskeyRecoveryAfterLogin(recovery);
     return identity;
@@ -1114,6 +1128,7 @@ export class EncryptionManagerPQ extends EventTarget {
     this.#currentUserHash = userHash;
     this.#leftIdentities.delete(userHash);
     this.#returnedAfterReload = false;
+    this.#identityBeforeReload = null;
     this.#sessionEnded?.abort();
     this.#sessionEnded = new AbortController();
 
@@ -1568,7 +1583,7 @@ export class EncryptionManagerPQ extends EventTarget {
       throw e;
     }
     this.#activateSession(userHash, card);
-    markIdentityActive(master);
+    markIdentityActive(master, userHash);
     return { ...card };
   }
 

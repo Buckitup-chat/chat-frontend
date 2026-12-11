@@ -28,6 +28,9 @@
 				<component :is="Component" :key="route.path" />
 			</router-view>
 		</div>
+
+		<!-- Outside the menu: on a phone the menu is moved off screen while a chat is open. -->
+		<IdentitySwitcherDialog />
 	</div>
 
 	<div v-if="!$userPQ.currentUser" class="_login">
@@ -175,6 +178,7 @@ import RecoverScreen from '@/components/recovery/restore/RecoverScreen.vue';
 import RecoveryFinaleBanner from '@/components/RecoveryFinaleBanner.vue';
 import { useRecoveryRestoreStore } from '@/store/recoveryRestore.store';
 import Menu from '@/views/menu/Menu_.vue';
+import IdentitySwitcherDialog from '@/components/identity/IdentitySwitcherDialog.vue';
 import Modal from '@/components/modal/Modal_.vue';
 import Swal from '@/components/swal/Swal_.vue';
 import { ref, provide, watch, onMounted } from 'vue';

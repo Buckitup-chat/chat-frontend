@@ -1,6 +1,4 @@
 <template>
-	<IdentitySwitcher />
-
 	<!-- On a phone the profile card is the Identity item; a desktop lists it as a row of its own. -->
 	<router-link v-if="$breakpoint.lt('md')" :to="{ name: 'account_info' }" class="_profile ui-card" @click="closeMenu()">
 		<div class="_avatar">
@@ -33,7 +31,6 @@
 import { computed, inject, onMounted } from 'vue';
 import Avatar from 'vue-boring-avatars';
 import UiRow from '@/components/ui/UiRow.vue';
-import IdentitySwitcher from '@/components/IdentitySwitcher.vue';
 import { useMenu } from '@/composables/useMenu';
 import { useBreakpoint } from '@/composables/useBreakpoint';
 import { userPQStore } from '@/store/userPQ.store';
