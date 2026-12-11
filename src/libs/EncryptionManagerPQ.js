@@ -609,10 +609,10 @@ export class EncryptionManagerPQ extends EventTarget {
       throw new MasterSwitchRefusedError('persona', 'A persona cannot be the master: it is derived from its account and has no backups of its own.');
     }
     if (!found) throw new MasterSwitchRefusedError('not-found', 'This account is not in your set now, or cannot be read. Try again when you are online.');
+    const check = checkAccount({ identity: found.entry.card, keys: found.entry.keys });
+    if (!check.ok) throw new MasterSwitchRefusedError('damaged', `This account cannot be the master: ${check.reason}`);
     const newCard = cardOf(found.entry.card);
     const newKeys = keysOf(found.entry.keys);
-    const check = checkAccount({ identity: newCard, keys: newKeys });
-    if (!check.ok) throw new MasterSwitchRefusedError('damaged', `This account cannot be the master: ${check.reason}`);
     const oldBackup = await this.exportBackup(this.#activeIdentityCard());
     masterCurrent();
 
@@ -2031,10 +2031,10 @@ export class EncryptionManagerPQ extends EventTarget {
   // `session`: the master's open session the addition belongs to (#masterPersonaSession),
   // pinned by the caller before anything it awaited.
   #addToKeyring({ identity, keys }, { server = '', label = '' }, { owner, assertCurrent }) {
+    const check = checkAccount({ identity: identity ?? {}, keys: keys ?? {} });
+    if (!check.ok) return Promise.reject(new KeyringRefusedError('damaged', `This account cannot be added: ${check.reason}`));
     const card = cardOf(identity ?? {});
     const accountKeys = keysOf(keys ?? {});
-    const check = checkAccount({ identity: card, keys: accountKeys });
-    if (!check.ok) return Promise.reject(new KeyringRefusedError('damaged', `This account cannot be added: ${check.reason}`));
     if (card.user_hash === owner) return Promise.reject(new KeyringRefusedError('master', 'This is the account your passkey opens: it cannot be added to itself.'));
     let origin;
     try {

@@ -47,6 +47,7 @@ describe('an account\'s card and keys', () => {
 		['no contact key', { keys: { ...bob.keys, contact_skey: '' } }, /no contact_skey/],
 		['no crypt certificate on its card', { identity: { ...bob.identity, crypt_cert: '' } }, /no crypt_cert/],
 		['a malformed guardian seed', { keys: { ...bob.keys, meta_seed: 'not hex' } }, /guardian seed/],
+		['a non-string guardian seed', { keys: { ...bob.keys, meta_seed: 123 } }, /guardian seed/],
 		// certificates: each signed with the account's key over its own public key (SDK cardKeyFields)
 		['a crypt certificate signed by another account', { identity: { ...bob.identity, crypt_cert: carolCryptCertOverBob } }, /crypt certificate/],
 		['a contact certificate signed by another account', { identity: { ...bob.identity, contact_cert: carolContactCertOverBob } }, /contact certificate/],
@@ -94,6 +95,13 @@ describe('the keyring as read', () => {
 		const { entries, views } = readKeyring({ entries: { [String(bob.identity.user_hash)]: { ...entry(bob), card: forged } } });
 		expect(entries.size).toBe(0);
 		expect(views).toEqual([expect.objectContaining({ userHash: bob.identity.user_hash, damaged: expect.stringMatching(/contact certificate/) })]);
+	});
+
+	it('does not erase a malformed guardian seed before checking a stored entry', () => {
+		const malformed = { ...entry(bob), keys: { ...bob.keys, meta_seed: 123 } };
+		const { entries, views } = readKeyring({ entries: { [String(bob.identity.user_hash)]: malformed } });
+		expect(entries.size).toBe(0);
+		expect(views[0].damaged).toMatch(/guardian seed/);
 	});
 
 	it('reads a detached entry, as a copy not yet written back holds it (null), as gone, not damaged', () => {
