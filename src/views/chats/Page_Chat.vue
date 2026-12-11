@@ -2,12 +2,12 @@
     <div class="h-100 w-100">
         <ChatWindow ref="chatWindowRef" :title="chatName" :avatarUrl="avatarUrl" :avatarHash="avatarHash" :messages="displayMessages"
             :showAuthorName="false" :my-hash="selfHash" :peer-hash="peerHash" :reactions="displayReactions"
-            :capabilities="capabilities" :avatar-icon="isNote ? 'notes' : ''" :draft-key="draftKey"
+            :capabilities="capabilities" :avatar-icon="isNote ? 'notes' : ''" :draft-key="draftKey" :acting-as="actingAs"
             :version-counts="versionCountByMsgId"
             :downloads="downloadsByKey" :images="imagesByKey"
             :availability="availabilityByKey" :videos="videosByKey" :audios="audiosByKey" :refused="refusedFiles"
             :kept="keptFiles.kept.value" :keeping="keptFiles.keeping.value" :kept-by-message="keptFiles.keptByMessage.value"
-            @show-history="handleShowHistory" @delete-message="handleDeleteMessage"
+            @show-history="handleShowHistory" @delete-message="handleDeleteMessage" @switch-identity="openSwitcher"
             @send-file="handleSendFile" @download-file="handleDownloadFile" @show-file-state="handleShowFileState" @discard-message="(id) => $dialogs.discardFailedItem(id)"
             @show-image="handleShowImage" @play-video="handlePlayVideo" @play-audio="handlePlayAudio"
             :avatar-src="$avatars.photoUrl" @show-avatar="openGallery"
@@ -61,6 +61,7 @@
 import { ref, computed, watch, inject, nextTick, onBeforeUnmount } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import ChatWindow from '@/components/chat/ChatWindow.vue';
+import { useActingAs } from '@/composables/useIdentitySwitcher';
 import { userPQStore } from '@/store/userPQ.store';
 import { useDialogsStore } from '@/store/dialogs.store';
 import { useTransfersStore } from '@/store/transfers.store';
@@ -93,6 +94,7 @@ import { useRecoveryShares } from '@/composables/useRecoveryShares';
 import { useNotesStore } from '@/store/notes.store';
 import { CONTACT_DIALOG, noteDialog } from '@/lib/data/dialogCapabilities';
 import { promptNoteName, confirmNoteDeletion } from '@/lib/notes/notePrompts';
+const { actingAs, openSwitcher } = useActingAs();
 
 const $route = useRoute();
 const $router = useRouter();

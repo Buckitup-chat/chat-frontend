@@ -1,7 +1,7 @@
 <template>
     <div class="w-100 h-100">
         <ChatWindow :title="roomName" :avatarHash="avatarHash" :messages="messages" :showAuthorName="true"
-            @sendMessage="handleSendMessage" />
+            :acting-as="actingAs" @sendMessage="handleSendMessage" @switch-identity="openSwitcher" />
     </div>
 </template>
 
@@ -13,6 +13,8 @@
 import { ref, computed } from 'vue';
 import { useRoute } from 'vue-router';
 import ChatWindow from '@/components/chat/ChatWindow.vue';
+import { useActingAs } from '@/composables/useIdentitySwitcher';
+const { actingAs, openSwitcher } = useActingAs();
 
 const $route = useRoute();
 
