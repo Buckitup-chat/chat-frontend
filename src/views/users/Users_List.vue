@@ -9,8 +9,8 @@
 			</div>
 		</div>
 		<div class="_list">
-			<div class="_contact" @click="select(contact.address)" v-for="contact in filteredList" :class="{ _selected: isSelected(contact.address) }">
-				<Account_Item_PQ :account="contact" class="w-100" />
+			<div class="_contact" @click="select(contact.address)" v-for="contact in filteredList" :key="contact.address" :class="{ _selected: isSelected(contact.address) }">
+				<Account_Item_PQ :account="contact" verify class="w-100" />
 			</div>
 		</div>
 	</div>

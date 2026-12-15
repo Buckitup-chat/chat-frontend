@@ -3,6 +3,7 @@ import 'fake-indexeddb/auto';
 import { IDBFactory } from 'fake-indexeddb';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mount } from '@vue/test-utils';
+import { effectScope, watch, watchEffect } from 'vue';
 import { createPinia, setActivePinia } from 'pinia';
 import { sha3_512 } from '@noble/hashes/sha3';
 import { bytesToHex } from '@noble/hashes/utils';
@@ -118,6 +119,10 @@ const createServer = (initial: string[]) => {
 	return s;
 };
 
+vi.mock('@buckitup/pq-client/verifyCard', async (actual) => {
+	const real = await actual<typeof import('@buckitup/pq-client/verifyCard')>();
+	return { ...real, verifyUserCard: vi.fn(real.verifyUserCard) };
+});
 vi.mock('@/libs/EncryptionManagerPQ', () => ({
 	EncryptionManagerPQ: {
 		getInstance: () => ({
@@ -201,7 +206,7 @@ describe('user_cards offline reload: ShapeStream onError → ready → resolved 
 		await vi.waitFor(() => expect(names(store)).toEqual(['Alice', 'Dave']));
 	});
 
-	it('tampered, deleted and this-session-touched cached cards are neither listed nor resolvable', async () => {
+	it('tampered, deleted and this-session-touched cached cards are neither shown nor resolvable', async () => {
 		const deletedCarol = makeCard(3, 'Carol', { deleted_flag: true });
 		await writeCachedCards([ALICE, { ...BOB, name: 'Mallory' } , deletedCarol, DAVE]);
 		const { store, readCache } = await boot(['http400', 'hold']);
@@ -210,10 +215,12 @@ describe('user_cards offline reload: ShapeStream onError → ready → resolved 
 		await store.initialize();
 		await vi.waitFor(() => expect(store.userCardsFallback).toBe(true));
 
-		expect(names(store)).toEqual(['Alice']);
+		// Listed unchecked (a list row shows no name until checked: see below); read by hash, it is checked and refused.
+		expect(names(store)).toEqual(['Alice', 'Mallory']);
 		expect(store.getUserByHash(BOB.user_hash)).toBeUndefined();
 		expect(store.getUserByHash(CAROL.user_hash)).toBeUndefined();
 		expect(store.getUserByHash(DAVE.user_hash)).toBeUndefined();
+		await vi.waitFor(() => expect(names(store)).toEqual(['Alice']));
 	});
 
 	it('an empty cache ends hydration honestly instead of claiming an empty network list', async () => {
@@ -243,6 +250,64 @@ describe('user_cards offline reload: network error (never reaches onError, prelo
 		await server.recover([ALICE, CAROL]);
 		await vi.waitFor(() => expect(names(store)).toEqual(['Alice', 'Carol']));
 		expect(store.userCardsFallback).toBe(false);
+	});
+});
+
+describe('the directory is checked card by card, when a card is used', () => {
+	const verifyCalls = async () => vi.mocked((await import('@buckitup/pq-client/verifyCard')).verifyUserCard).mock.calls.length;
+
+	it('startup verifies no card; a card read by hash is verified once per content', async () => {
+		const { store } = await boot(['hold'], [ALICE, BOB]);
+		vi.mocked((await import('@buckitup/pq-client/verifyCard')).verifyUserCard).mockClear();
+		await store.initialize();
+		await server.recover([ALICE, BOB, CAROL]);
+		await vi.waitFor(() => expect(store.userCardsFallback).toBe(false));
+		await vi.waitFor(() => expect(names(store)).toEqual(['Alice', 'Bob', 'Carol']));
+		expect(await verifyCalls()).toBe(0);
+
+		expect(store.getUserByHash(ALICE.user_hash)).toBe(store.allNetworkUsers[0]);
+		expect(store.getUserByHash(ALICE.user_hash)?.name).toBe('Alice');
+		// A row on screen asks for its check: the lookup's verdict is reused, for a view's copy of the same card too.
+		store.checkCardsSoon(ALICE.user_hash);
+		await vi.waitFor(() => expect(store.cardShown({ ...(store.allNetworkUsers[0] as UserCardRow), address: ALICE.user_hash })).toBe(true));
+		expect(store.cardShown({ ...BOB })).toBe(false);
+		expect(await verifyCalls()).toBe(1);
+	});
+
+	it('a contact whose card fails leaves the list once, and the contact keeps no card fields', async () => {
+		const forged = { ...BOB, name: 'Mallory' };
+		const { store } = await boot(['http400', 'hold'], [ALICE, forged]);
+		await store.initialize();
+		await vi.waitFor(() => expect(names(store)).toEqual(['Alice', 'Mallory']));
+		store.contactsMap = { [BOB.user_hash]: { user_hash: BOB.user_hash, name: 'Bob' } };
+		let published = 0;
+		const scope = effectScope();
+		scope.run(() => {
+			watch(() => store.allNetworkUsers, () => { published++; });
+			watchEffect(() => { void store.contacts; }); // a view showing the contacts
+		});
+
+		await vi.waitFor(() => expect(names(store)).toEqual(['Alice']));
+		await new Promise((r) => setTimeout(r, 50));
+		scope.stop();
+		expect(published).toBe(1);
+		expect(store.contacts[0]).not.toHaveProperty('sign_pkey');
+	});
+
+	it('a list row shows the name once its card is checked; a forged card shows no name and leaves the list', async () => {
+		const { store } = await boot(['http400', 'hold'], [ALICE, { ...BOB, name: 'Mallory' }]);
+		await store.initialize();
+		await vi.waitFor(() => expect(names(store)).toEqual(['Alice', 'Mallory']));
+
+		const UserList = (await import('@/components/UserList.vue')).default;
+		const w = mount(UserList, { props: { selected: [] } });
+		expect(w.text()).not.toContain('Alice');
+		expect(w.text()).not.toContain('Mallory');
+
+		await vi.waitFor(() => expect(w.findAll('._user')).toHaveLength(1));
+		expect(w.text()).toContain('Alice');
+		expect(w.text()).not.toContain('Mallory');
+		w.unmount();
 	});
 });
 

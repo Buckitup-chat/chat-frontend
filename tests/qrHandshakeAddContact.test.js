@@ -65,6 +65,7 @@ beforeEach(() => {
 		currentUserHash: 'u_' + '1'.repeat(128),
 		contactsMap: {},
 		allNetworkUsers: [{ user_hash: A, name: 'Ann', contact_pkey: 'pkA' }],
+		getUserByHash(h) { return this.allNetworkUsers.find((u) => u.user_hash === h); },
 		saveContact: vi.fn(async () => { throw new Error('The contacts slot on the server cannot be read; nothing was written'); }),
 		confirmContact: vi.fn(async () => { throw new Error('Saved on this device, but the server did not take it'); }),
 	};

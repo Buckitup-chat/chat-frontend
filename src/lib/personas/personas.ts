@@ -1,6 +1,6 @@
 // Application card read for the SDK's reusable persona rules.
 import { readShapeOnce } from '@/lib/data/shapeRead';
-import { verifyUserCard } from '@buckitup/pq-client/verifyCard';
+import { cardVerification } from '@/lib/data/userCardsLink';
 import type { UserCardRow } from '@buckitup/pq-client/types';
 
 export {
@@ -24,5 +24,5 @@ export async function readServerCard(userHash: string): Promise<import('@buckitu
 	}
 	const row = rows.find((r) => r.user_hash === userHash);
 	if (!row) return { kind: 'absent' };
-	return { kind: 'found', row, verified: verifyUserCard(row).status === 'verified' };
+	return { kind: 'found', row, verified: cardVerification(row).status === 'verified' };
 }

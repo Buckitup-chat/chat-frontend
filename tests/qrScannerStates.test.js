@@ -41,6 +41,7 @@ const storeOf = (id, extra = {}) => ({
 	currentUserHash: id.userHash,
 	currentUser: { contact_pkey: id.card.contact_pkey },
 	allNetworkUsers: [],
+	getUserByHash(h) { return this.allNetworkUsers.find((u) => u.user_hash === h); },
 	signContactChallenge: async (T) => toHex(await handshakeIdentity(id).signOptical(T)),
 	signHandshakePQ: async (M) => ml_dsa87.sign(M, id.signSkey),
 	signedOwnCard: async () => id.card,
