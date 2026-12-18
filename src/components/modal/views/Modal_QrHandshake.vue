@@ -425,7 +425,7 @@ const addManually = async () => {
 		return;
 	}
 
-	const networkUser = $userPQ.allNetworkUsers.find(u => u.user_hash === userHash);
+	const networkUser = $userPQ.getUserByHash(userHash);
 
 	contact.value = {
 		user_hash: userHash,

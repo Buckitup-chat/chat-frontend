@@ -10,7 +10,8 @@
     </div>
     <div class="_info">
       <div class="d-flex">
-        <div class="_name" v-if="acc.name">
+        <div class="_name _checking" v-if="checking">…</div>
+        <div class="_name" v-else-if="acc.name">
           <span v-if="acc.highlightedName" v-html="acc.highlightedName"></span>
 
           <span v-else>{{ acc.name }}</span>
@@ -69,6 +70,10 @@
     flex-grow: 1; // Allows it to expand within the container
     min-width: 0; // Ensures text truncation works
 
+    ._name._checking {
+      color: var(--color-text-muted);
+    }
+
     ._name {
       font-weight: 500;
       font-size: 0.9rem;
@@ -104,17 +109,19 @@ import { userPQStore } from '@/store/userPQ.store';
 
 
 import Avatar from 'vue-boring-avatars';
-import { computed, ref, onMounted, onBeforeUnmount } from 'vue';
+import { computed, ref, onMounted, onBeforeUnmount, watchEffect } from 'vue';
 import { useAvatarsStore } from '@/store/avatars.store';
 
 const defaultAvatar = '/img/profile.webp';
 const $userPQ = userPQStore();
 const $avatars = useAvatarsStore();
 
-const { account, icon } = defineProps({
+const { account, icon, verify } = defineProps({
   account: { type: Object },
   /** An icon name (icons.scss) shown instead of a person's picture. */
   icon: { type: String, default: '' },
+  /** A directory card: its name shows once the card is verified, checked when on screen. */
+  verify: { type: Boolean, default: false },
 });
 
 const acc = computed(() => account);
@@ -133,6 +140,10 @@ onMounted(() => {
   observer.observe(root.value);
 });
 onBeforeUnmount(() => observer?.disconnect());
+const checking = computed(() => verify && !$userPQ.cardShown(acc.value));
+watchEffect(() => {
+  if (checking.value && onScreen.value && acc.value?.user_hash) $userPQ.checkCardsSoon(acc.value.user_hash);
+});
 
 // A local account keeps its picture as a data URL. A list of network cards
 // carries no photos: a contact's comes from the cache its dialog left next to

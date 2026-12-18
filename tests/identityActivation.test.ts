@@ -87,6 +87,31 @@ const holdVaultRead = (client: Client, key: string): Hold => {
 	return hold;
 };
 
+/** Commits the next intent to IndexedDB, then holds completion of its write. */
+const holdNextIntentWrite = async (): Promise<Hold> => {
+	const intents = await import('@/lib/data/intents');
+	const { IndexedDbStore } = await import('@/lib/data/indexedDbStore');
+	const real = new IndexedDbStore('buckitup-intents');
+	const hold = holdOf();
+	let armed = true;
+	intents._setRawIntentStorageForTests({
+		get: (key) => real.get(key),
+		set: async (key, value) => {
+			const held = armed && key.startsWith('intent-');
+			if (held) armed = false;
+			await real.set(key, value);
+			if (held) {
+				hold.arrive();
+				await hold.wait();
+			}
+		},
+		delete: (key) => real.delete(key),
+		clear: () => real.clear(),
+		keys: () => real.keys(),
+	});
+	return hold;
+};
+
 /**
  * Holds every scan of this device's intent store until `release`: a switch
  * counting the unsent writes of the identity it leaves waits there.
@@ -418,13 +443,17 @@ describe('an operation overlapping a switch', () => {
 		const { store } = A.app;
 		const manager = await em();
 		const alicesPkey = (await manager.exportVaultKeys()).sign_pkey;
-		// the save waits on the account record, whose shape is still connecting
-		server.freeze('user_storage');
+		// The save has stored Alice's intent but has yet to plan or sign it.
+		const intentWrite = await holdNextIntentWrite();
 		const saving = settledOf(store.updateCurrentUserProfile({ name: 'Alice renamed', notes: 'by Alice' }));
-		await new Promise((resolve) => setTimeout(resolve, 100));
-		await store.activateIdentity(backupS);
-		const fromSwitch = server.proofs.length;
-		server.thaw('user_storage');
+		let fromSwitch: number;
+		try {
+			await vi.waitFor(() => expect(intentWrite.reached()).toBe(true), HELD);
+			await store.activateIdentity(backupS);
+			fromSwitch = server.proofs.length;
+		} finally {
+			intentWrite.release();
+		}
 
 		const { error } = await saving;
 		expect(fencedName(error)).toBe('SessionFencedError');

@@ -216,7 +216,7 @@ export const useRecoveryBackupStore = defineStore('recoveryBackup', () => {
 			const { getVerifiedSignPkey } = await import('@/lib/data/cardRegistry');
 			const signPkeyB64 = await getVerifiedSignPkey(userHash);
 			if (!signPkeyB64) return null;
-			const name = $userPQ.contactsMap?.[userHash]?.name ?? $userPQ.allNetworkUsers?.find((u) => u.user_hash === userHash)?.name ?? '';
+			const name = $userPQ.contactsMap?.[userHash]?.name ?? $userPQ.getUserByHash?.(userHash)?.name ?? '';
 			return { userHash, signPkeyB64, name, deletedFlag: false };
 		},
 	});

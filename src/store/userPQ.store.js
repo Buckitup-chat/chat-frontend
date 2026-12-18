@@ -1,14 +1,15 @@
 import { defineStore } from 'pinia';
-import { ref, shallowRef, computed, watch, onScopeDispose } from 'vue';
+import { ref, shallowRef, shallowReactive, computed, watch, onScopeDispose } from 'vue';
 import { EncryptionManagerPQ } from '@/libs/EncryptionManagerPQ';
 import { getUserCardsCollection } from '@/lib/data/collections';
 import { preloadWithRetry } from '@/lib/data/attach';
-import { onUserCardsStreamError, whenUserCardsLive, userCardsWithCache, verifiedCards } from '@/lib/data/userCardsLink';
+import { onUserCardsStreamError, whenUserCardsLive, userCardsWithCache, cardVerdict, checkCard } from '@/lib/data/userCardsLink';
 import { mergeContactEdit } from '@/lib/data/storageIntent';
 import { initialAccessDecision, verifyContactConfirmation } from '@buckitup/pq-client/contactAccess';
 import { PrfUnsupportedError, forgetUnusablePasskey } from '@buckitup/pq-client/vaultLock';
 import { assertBackupConsistent } from '@/lib/backupContents';
 import { SessionFencedError } from '@/lib/data/sessionGuard';
+import { yieldToPage } from '@/lib/yieldToPage';
 
 // Plaintext secrets earlier builds left in localStorage (reapPlaintextKeys).
 const TESTBED_KEYS = ['testbed.guardians', 'testbed.backups'];
@@ -33,16 +34,20 @@ export const userPQStore = defineStore('userPQ', () => {
 
   const currentUser = ref(null);
   const myLocalUsers = ref([]);
+  // The directory: every card the server lists, minus deleted ones and ones
+  // a check rejected. Rows are NOT verified as a whole (hundreds of ML-DSA
+  // checks froze the page): show a row's name only once cardShown(row), and
+  // read a card by getUserByHash, which verifies it.
   const allNetworkUsers = shallowRef([]);
+  let listed = new Map(); // user_hash -> row of allNetworkUsers
   // CollectionSubscription (has .unsubscribe()), not a plain function
   let cardsSub = null;
 
   const contactsMap = ref({});
   const contacts = computed(() => {
     return Object.values(contactsMap.value).map(contact => {
-      const networkUser = allNetworkUsers.value.find(u => u.user_hash === contact.user_hash);
       return {
-        ...networkUser,
+        ...networkUser(contact.user_hash, { now: false }),
         ...contact,
         address: contact.user_hash,
         publicKey: contact.user_hash,
@@ -111,9 +116,63 @@ export const userPQStore = defineStore('userPQ', () => {
     initNetworkUsers();
   };
 
-  const readCards = (rows) => verifiedCards(rows)
-    .filter((r) => !r.deleted_flag)
-    .sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+  const publishCards = (rows) => {
+    allNetworkUsers.value = rows
+      .filter((r) => r && typeof r.user_hash === 'string' && !r.deleted_flag && cardVerdict(r) !== false)
+      .sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+    listed = new Map(allNetworkUsers.value.map((r) => [r.user_hash, r]));
+  };
+
+  // Verdicts reach the views per card: user_hash -> how many checks passed.
+  const passedChecks = shallowReactive(new Map());
+  /** The row's name can be shown: this content passed its check. */
+  const cardShown = (row) => !!row && !!passedChecks.get(row.user_hash) && cardVerdict(row) === true;
+
+  // Rows on screen and contacts ask for their check; it runs in slices
+  // between which the page handles input, so a long list never blocks it.
+  const pendingChecks = new Set();
+  let checksRunning = false;
+  const CHECK_SLICE_MS = 12;
+  const runCardChecks = () => {
+    const until = performance.now() + CHECK_SLICE_MS;
+    const rejected = new Set();
+    try {
+      for (const userHash of pendingChecks) {
+        pendingChecks.delete(userHash);
+        const row = listed.get(userHash);
+        if (!row) continue;
+        if (checkCard(row)) passedChecks.set(userHash, (passedChecks.get(userHash) ?? 0) + 1);
+        else rejected.add(userHash);
+        if (performance.now() >= until) break;
+      }
+      if (rejected.size) {
+        allNetworkUsers.value = allNetworkUsers.value.filter((r) => !rejected.has(r.user_hash));
+        for (const userHash of rejected) listed.delete(userHash);
+      }
+    } finally {
+      if (pendingChecks.size) void yieldToPage().then(runCardChecks);
+      else checksRunning = false;
+    }
+  };
+  const checkCardsSoon = (userHash) => {
+    pendingChecks.add(userHash);
+    if (checksRunning) return;
+    checksRunning = true;
+    void yieldToPage().then(runCardChecks);
+  };
+
+  // The directory's card if it passed its check; undefined if it is absent
+  // or fails (and then it leaves the list). `now`: check it at once (one
+  // lookup); otherwise a card not checked yet is queued, and callers
+  // recompute when its verdict lands (many contacts, one render).
+  const networkUser = (userHash, { now = true } = {}) => {
+    void allNetworkUsers.value; // recompute callers when the directory changes
+    const row = listed.get(userHash);
+    if (!row) return undefined;
+    if (now ? checkCard(row) : cardShown(row)) return row;
+    checkCardsSoon(userHash);
+    return undefined;
+  };
 
   // Local startup is one-shot; attaching to the network shape is not.
   // `isInitialized` only means "local vault is ready" — it must not gate the
@@ -136,7 +195,7 @@ export const userPQStore = defineStore('userPQ', () => {
         if (fallbackShown || networkAttached.value) return;
         if (!rows.length && !evenIfEmpty) return;
         fallbackShown = true;
-        allNetworkUsers.value = readCards(rows);
+        publishCards(rows);
         showingCachedCards.value = true;
       });
     };
@@ -148,10 +207,10 @@ export const userPQStore = defineStore('userPQ', () => {
 
     await live;
     stopErrorWatch();
-    allNetworkUsers.value = readCards(coll.toArray);
+    publishCards(coll.toArray);
     if (!cardsSub) {
       cardsSub = coll.subscribeChanges(() => {
-        allNetworkUsers.value = readCards(coll.toArray);
+        publishCards(coll.toArray);
       });
     }
     networkAttached.value = true;
@@ -409,7 +468,7 @@ export const userPQStore = defineStore('userPQ', () => {
 
   const refreshNetworkUsers = async () => {
     if (!networkAttached.value) return;
-    allNetworkUsers.value = readCards(getUserCardsCollection().toArray);
+    publishCards(getUserCardsCollection().toArray);
   };
 
   // One logical operation: persist the local vault registry AND publish the
@@ -634,7 +693,7 @@ export const userPQStore = defineStore('userPQ', () => {
   };
 
   const getUserByHash = (userHash) => {
-    return allNetworkUsers.value.find(u => u.user_hash === userHash) ||
+    return networkUser(userHash) ||
       myLocalUsers.value.find(u => u.user_hash === userHash);
   };
 
@@ -730,6 +789,8 @@ export const userPQStore = defineStore('userPQ', () => {
     currentUser: currentUserFull,
     myLocalUsers,
     allNetworkUsers,
+    cardShown,
+    checkCardsSoon,
     userCardsFallback,
     isOnline,
 

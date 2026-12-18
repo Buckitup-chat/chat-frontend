@@ -19,6 +19,7 @@ import { getCachedChunk, pinCachedChunks, pinChunk, putCachedChunk, requestPersi
 import { bearerFor, openSession } from './readSession';
 import { assertChunkBytes, FileVerificationError, isRefusedFile, readChunkRows, readVerifiedFile } from './fileIntegrity';
 import type { SignPkeyResolver } from './rowVerification';
+import { yieldToPage } from '@/lib/yieldToPage';
 
 declare const ELECTRIC_API_URL: string; // the chunk endpoints below are not shapes
 
@@ -268,17 +269,6 @@ export const downloadFile = async (opts: {
 
 /** Rows verified between two yields: each signature check holds the main thread for milliseconds. */
 const VERIFY_BATCH = 8;
-
-/** Lets the page handle input; a message, unlike a chain of timers, is not throttled in a hidden tab. */
-const yieldToPage = (): Promise<void> =>
-	new Promise((resolve) => {
-		const { port1, port2 } = new MessageChannel();
-		port1.onmessage = () => {
-			port1.close();
-			resolve();
-		};
-		port2.postMessage(null);
-	});
 
 /**
  * Pins every chunk of a file for `owner` (keptFiles.ts), fetching the ones

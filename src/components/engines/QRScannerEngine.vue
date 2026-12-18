@@ -203,7 +203,7 @@ const identity = () => {
 
 const nameOf = (result) => {
 	if (result.card?.name) return result.card.name;
-	const known = $userPQ.allNetworkUsers.find((u) => u.user_hash === result.peerHash);
+	const known = $userPQ.getUserByHash(result.peerHash);
 	return known?.name || 'Unknown user';
 };
 

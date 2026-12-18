@@ -11,7 +11,7 @@ import { toBytes } from '@buckitup/pq-client/signature';
 import { wireBool } from '@buckitup/pq-client/rows';
 import { markSignedRows } from './noteDialogs';
 import type { DerivedSigner } from './sessionIdentities';
-import { verifyUserCard } from '@buckitup/pq-client/verifyCard';
+import { cardVerification } from './userCardsLink';
 import type { UserCardRow } from '@buckitup/pq-client/types';
 
 export interface MutationLike {
@@ -115,7 +115,7 @@ export async function derivedRowAppliedOnServer(mutation: MutationLike, signer: 
 	markSignedRows([mutation], signer);
 	const relation = mutation.syncMetadata?.relation;
 	if (relation === 'user_cards') {
-		return rowStandsOnServer(mutation, (remote) => verifyUserCard(remote as UserCardRow).status === 'verified');
+		return rowStandsOnServer(mutation, (remote) => cardVerification(remote as UserCardRow).status === 'verified');
 	}
 	if (relation === 'dialog_keys' && isLiveKeyInsert(mutation)) {
 		return rowStandsOnServer(mutation, async (remote, row) => {

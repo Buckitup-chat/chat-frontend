@@ -118,8 +118,8 @@ watch(() => $route?.params?.address, (now, before) => { if (before && !now) scan
       <div v-if="$slots.pinned && !search" class="_user _pinned" :class="{ _selected: pinnedSelected }">
         <slot name="pinned"></slot>
       </div>
-      <div class="_user" @click="select(user.user_hash)" v-for="user in filtered" :class="{ _selected: isSelected(user.user_hash) }">
-        <Account_Item_PQ :account="user" class="w-100" />
+      <div class="_user" @click="select(user.user_hash)" v-for="user in filtered" :key="user.user_hash" :class="{ _selected: isSelected(user.user_hash) }">
+        <Account_Item_PQ :account="user" verify class="w-100" />
         <!-- Screen 11: the dialog a transfer is going to is marked. -->
         <span v-if="$transfers.transferPeers.has(user.user_hash)" class="_transfer_dot" title="Transfer in progress">
           <span class="_transfer_dot_mark"></span>transfer
