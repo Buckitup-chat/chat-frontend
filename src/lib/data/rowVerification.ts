@@ -1,4 +1,4 @@
-import { verifyUserCard } from '@buckitup/pq-client/verifyCard';
+import { cardVerification } from './userCardsLink';
 import { verifyRow, SIGN_HASH_PREFIX } from '@buckitup/pq-client/rows';
 import { VaultLockedError } from './keyCustody';
 import { OWNER_FIELD } from './writeContracts';
@@ -46,7 +46,7 @@ export const authorOf = (relation: string, row: Record<string, unknown>): string
 };
 
 const verifyCardRow = (row: Record<string, unknown>): RowVerification => {
-	const verdict = verifyUserCard(row as unknown as UserCardRow);
+	const verdict = cardVerification(row as unknown as UserCardRow);
 	if (verdict.status === 'verified') return VERIFIED;
 	return invalid(verdict.reason);
 };

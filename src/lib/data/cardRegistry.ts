@@ -4,13 +4,14 @@
 // collection, runs the full trust bootstrap (lib/pq/verifyCard), and caches
 // what passed. A verified card is valid for every observer — user_hash IS the
 // key's digest, so the binding cannot differ per account — which makes the
-// positive cache global and account-switch-safe. Failures are never cached:
-// an absent or not-yet-replicated card may arrive on the next sync tick.
+// positive cache global and account-switch-safe. Absence is never cached:
+// a not-yet-replicated card may arrive on the next sync tick; a failed check
+// holds only for that content (userCardsLink.cardVerification).
 
-import { verifyUserCard } from '@buckitup/pq-client/verifyCard';
 import { getUserCardsCollection } from './collections';
 import { isTouched } from './readCache';
 import { readCachedCard } from './userCardsCache';
+import { cardVerification, resetCardVerdicts } from './userCardsLink';
 import { settled } from './shapeLink';
 import type { UserCardRow } from '@buckitup/pq-client/types';
 
@@ -33,7 +34,7 @@ export const getVerifiedSignPkey = async (userHash: string): Promise<string | nu
 	const row = liveRow ?? cachedRow ?? undefined;
 	if (!row) return null;
 
-	const verdict = verifyUserCard(row);
+	const verdict = cardVerification(row);
 	if (verdict.status !== 'verified') {
 		// Loud on purpose: an unverifiable card silently parks every message
 		// from that author in the gate, which surfaces to the user as
@@ -55,6 +56,7 @@ export const getVerifiedSignPkey = async (userHash: string): Promise<string | nu
 export const resetCardRegistry = () => {
 	verified.clear();
 	rejected.clear();
+	resetCardVerdicts();
 };
 
 /** Calls `listener` once, on the next change to the replicated user_cards; the result cancels it. */

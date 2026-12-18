@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { markDialogKeyPublishedHere } from './helpers/dialogKeyPublished';
 import { setActivePinia, createPinia } from 'pinia';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { toBase64 } from '@buckitup/pq-client/signature';
@@ -59,7 +59,7 @@ const { pinActiveSession } = await import('@/lib/data/sessionGuard');
 const { resolveStorageBase, materializeStorageIntent, BaseUnavailableError } = await import('@/lib/data/storageIntent');
 const { ensureOwnDialogKeyPublished } = await import('@/lib/data/messageIntent');
 const { decideCardConstruction } = await import('@/lib/data/userCardIntent');
-const { verifiedCards } = await import('@/lib/data/userCardsLink');
+const { checkCard, cardVerdict } = await import('@/lib/data/userCardsLink');
 const { useDialogsStore } = await import('@/store/dialogs.store');
 const { dialogHash: computeDialogHash, deriveSenderMsgKey, wrapSenderMsgKey, encryptContent } = await import('@buckitup/pq-client/dialogs');
 const { encodeContent } = await import('@buckitup/pq-client/content');
@@ -355,7 +355,22 @@ describe('user_cards: only verified cards are identities', () => {
 		const badSig = { ...me.card, name: 'mallory' };
 		const badHash = resignedCard(me, { user_hash: 'u_' + 'a'.repeat(128) });
 		const badCert = resignedCard(me, { crypt_cert: peer.card.crypt_cert });
-		expect(verifiedCards([me.card, badSig, badHash, badCert, peer.card] as never)).toEqual([me.card, peer.card]);
+		expect([me.card, badSig, badHash, badCert, peer.card].filter((c) => checkCard(c as never))).toEqual([me.card, peer.card]);
+	});
+
+	it('a verdict holds for one content: a copy shares it, a change in place or a forged copy does not', () => {
+		const cached = { ...peer.card };
+		const live = resignedCard(peer, { name: 'Peer renamed' });
+		expect(checkCard(cached as never)).toBe(true);
+		expect(checkCard(live as never)).toBe(true);
+		// The cached row and its live successor are both known: a list still showing the cached one keeps its verdict.
+		expect(cardVerdict({ ...cached, address: 'x' } as never)).toBe(true);
+		expect(cardVerdict(live as never)).toBe(true);
+		const forged = { ...live, name: 'mallory' };
+		expect(cardVerdict(forged as never)).toBeUndefined();
+		expect(checkCard(forged as never)).toBe(false);
+		live.name = 'changed in place';
+		expect(cardVerdict(live as never)).toBeUndefined();
 	});
 
 	it('the account\'s own unverified shape card is neither a card nor its absence', async () => {
@@ -368,7 +383,14 @@ describe('user_cards: only verified cards are identities', () => {
 
 	it('identity consumers read only verified cards', () => {
 		const source = (path: string) => readFileSync(join(process.cwd(), path), 'utf8');
-		expect(source('src/store/userPQ.store.js')).toMatch(/const readCards = \(rows\) => verifiedCards\(rows\)/);
+		// The directory list is not verified as a whole; a card read by hash is, and a list row shows its name only once checked.
+		const store = source('src/store/userPQ.store.js');
+		expect(store).toMatch(/const networkUser = [\s\S]*?if \(now \? checkCard\(row\) : cardShown\(row\)\) return row;/);
+		expect(store).toMatch(/return networkUser\(userHash\) \|\|/);
+		expect(store).toMatch(/\.\.\.networkUser\(contact\.user_hash, \{ now: false \}\)/);
+		const sources = (dir: string): string[] => readdirSync(join(process.cwd(), dir), { withFileTypes: true })
+			.flatMap((e) => e.isDirectory() ? sources(join(dir, e.name)) : /\.(vue|js|ts)$/.test(e.name) ? [join(dir, e.name)] : []);
+		for (const file of sources('src')) expect(source(file), file).not.toMatch(/allNetworkUsers\??(\.value)?\.find\(/);
 		// A card a handshake peer sends is checked against the identity and key the codes showed, and never enters the store.
 		expect(readFileSync(join(createRequire(import.meta.url).resolve('@buckitup/pq-client/package.json'), '..', 'dist', 'handshake.js'), 'utf8')).toMatch(/contactKeyVouch\(card, bound\.userHash, toBase64\(bound\.contactPkey\)\)/);
 		expect(source('src/components/engines/QRScannerEngine.vue')).not.toMatch(/allNetworkUsers\.(value\.)?push|allNetworkUsers(\.value)? =/);

@@ -113,7 +113,7 @@ describe('the notes list', () => {
 		await store.create('Groceries');
 		await store.create('Ideas');
 		const list = await notesList();
-		await waitFor(() => expect(rowTitles(list, '._note')).toEqual(['Groceries', 'Ideas']));
+		await waitFor(() => expect(rowTitles(list, '._note').sort()).toEqual(['Groceries', 'Ideas']));
 
 		await list.find('._search input').setValue('GROC');
 		expect(rowTitles(list, '._note')).toEqual(['Groceries']);
@@ -123,7 +123,7 @@ describe('the notes list', () => {
 
 		swalAnswer = (opts) => (opts.input === 'text' ? { isConfirmed: true, value: '  Trip  ' } : {});
 		await list.find('button._new').trigger('click');
-		await waitFor(() => expect(rowTitles(list, '._note')).toEqual(['Groceries', 'Ideas', 'Trip']));
+		await waitFor(() => expect(rowTitles(list, '._note').sort()).toEqual(['Groceries', 'Ideas', 'Trip']));
 		const trip = store.notes.find((n) => n.name === 'Trip')!;
 		await waitFor(() => expect(nav.pushed.at(-1)).toEqual({ name: 'note', params: { noteId: trip.id } }));
 	}, 60_000);

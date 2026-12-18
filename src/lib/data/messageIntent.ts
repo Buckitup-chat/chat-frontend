@@ -5,7 +5,7 @@ import { getVerifiedSignPkey } from './cardRegistry';
 import { readDialogRow } from './dialogCache';
 import { readCachedCard } from './userCardsCache';
 import { settled } from './shapeLink';
-import { verifyUserCard } from '@buckitup/pq-client/verifyCard';
+import { cardVerification } from './userCardsLink';
 import { enqueueIntent } from './intents';
 import {
 	intentEntityKey, signAndDispatchIntent,
@@ -153,7 +153,7 @@ async function ensureOwnDialogKeyPublishedUnguarded(
 	assertSessionUnchanged(token, 'ensureOwnDialogKeyPublished:afterPeerCardPreload');
 	const cachedPeerCard = cardsState.state === 'failed' && !cards.get(peerHash) ? await readCachedCard(peerHash) : null;
 	const peerCard = [cards.get(peerHash) as UserCardRow | undefined, cachedPeerCard]
-		.find((card) => card && verifyUserCard(card).status === 'verified') ?? null;
+		.find((card) => card && cardVerification(card).status === 'verified') ?? null;
 	if (!peerCard || !peerCard.crypt_pkey) {
 		throw new Error('Peer crypt_pkey not found');
 	}
