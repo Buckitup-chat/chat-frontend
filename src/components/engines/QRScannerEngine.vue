@@ -8,8 +8,9 @@
 				<div class="_qrh_caption">Your code · {{ myName }}</div>
 				<div class="_qrh_caption _muted" v-if="scanning && hint">{{ hint }}</div>
 			</div>
-			<!-- Off screen rather than display: none while idle: qr-scanner keeps its video element. -->
-			<div class="_qrh_camera" :class="{ _hidden: !scanning }">
+			<!-- Off screen rather than display: none while idle: qr-scanner keeps its video element.
+			     Hidden once the camera stops: after reading the other phone, while the channel opens. -->
+			<div class="_qrh_camera" :class="{ _hidden: !scanning || cameraStopped }">
 				<video ref="qrScannerRef" muted playsinline></video>
 				<div class="_qrh_overlay" v-if="cameraStarting">Starting the camera…</div>
 				<div class="_qrh_caption _on_dark">{{ computer ? "Webcam · show the other phone's code" : 'Point at the code on the other phone' }}</div>
@@ -88,6 +89,8 @@ const stage = ref('idle');
 const outcome = ref(null);
 const cameraError = ref(null);
 const cameraStarting = ref(false);
+/** The camera is off for this session: nothing is left to read. */
+const cameraStopped = ref(false);
 const shown = computed(() => scanning.value || !!outcome.value);
 const myName = computed(() => $userPQ.currentUser?.name || 'you');
 // A computer holds its webcam up to the phone, not screen to screen.
@@ -171,6 +174,7 @@ const clearCode = () => {
 
 const stopCamera = () => {
 	qrScanner?.stop();
+	cameraStopped.value = true;
 };
 
 const setScanning = (value) => {
@@ -236,6 +240,7 @@ const startSession = async () => {
 	engine = null;
 	outcome.value = null;
 	cameraError.value = null;
+	cameraStopped.value = false;
 	stage.value = 'idle';
 	lastScan = { text: '', at: 0 };
 	clearCode();

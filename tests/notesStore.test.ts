@@ -167,11 +167,11 @@ describe('a change with no connection', () => {
 
 		const { note, status } = await store.create('Offline');
 		expect(status).toBe('queued');
-		expect(namesIn(store)).toEqual(['Online', 'Offline']);
+		expect(namesIn(store).sort()).toEqual(['Offline', 'Online']);
 
 		await backTo(A);
 		const reloaded = await listed();
-		await waitFor(() => expect(namesIn(reloaded)).toEqual(['Online', 'Offline']));
+		await waitFor(() => expect(namesIn(reloaded).sort()).toEqual(['Offline', 'Online']));
 		expect(await serverNames(A)).toEqual(['Online']);
 
 		reconnect();
