@@ -1135,15 +1135,22 @@ describe('storage access toggle on the contact page', () => {
 		page = { wrapper, fire };
 		return page;
 	};
-	const status = (p: Page) => p.wrapper.find('[data-test="storage-access-status"]').text();
+	const status = (p: Page) => p.wrapper.get('[data-test="storage-access-state"]').text();
+	const pending = (p: Page) => p.wrapper.find('[data-test="storage-access-pending"]');
 	const notice = (p: Page) => p.wrapper.find('[data-test="storage-access-notice"]');
 	const toggle = (p: Page) => p.wrapper.find('[data-test="storage-access-toggle"]');
 	const switchTo = async (p: Page, on: boolean) => {
 		await toggle(p).setValue(on);
 		await flushPromises();
 	};
-	const expectStatus = (p: Page, text: string, timeout = 15_000) =>
-		vi.waitFor(() => expect(status(p)).toBe(`Status: ${text}`), { timeout });
+	const expectStatus = (p: Page, text: string, timeout = 15_000) => vi.waitFor(() => {
+		expect(status(p)).toBe(text);
+		expect(pending(p).exists()).toBe(false);
+	}, { timeout });
+	const expectRevoking = (p: Page, text = 'Granted') => vi.waitFor(() => {
+		expect(status(p)).toBe(text);
+		expect(pending(p).text()).toBe('Revoking…');
+	}, { timeout: 15_000 });
 
 	const ownerWithConfirmedBob = async () => {
 		await register(Bob);
@@ -1159,6 +1166,8 @@ describe('storage access toggle on the contact page', () => {
 		const granted = [READ, WRITE].map((kind) => ({ ...vouchOf(kind, Owner.hash, Bob.hash)! }));
 		const p = await openContactPage(Bob, [true]);
 		await expectStatus(p, 'Granted');
+		const { appServer } = await import('@/lib/keyring/keyring');
+		expect(p.wrapper.get('[data-test="storage-access-host"]').text()).toBe(new URL(appServer()).host);
 		expect((toggle(p).element as HTMLInputElement).checked).toBe(true);
 
 		await switchTo(p, false);
@@ -1193,7 +1202,8 @@ describe('storage access toggle on the contact page', () => {
 		await settle();
 		expect(vouches.posts.length).toBe(before);
 		expect(flags()).toEqual([false, false]);
-		expect(status(p)).toBe('Status: Granted');
+		expect(status(p)).toBe('Granted');
+		expect(pending(p).exists()).toBe(false);
 		expect((toggle(p).element as HTMLInputElement).checked).toBe(true);
 		const { intentsOf } = await import('@/lib/data/intents');
 		expect((await intentsOf(Owner.hash)).entries.filter((e) => (e.intent as { kind?: string }).kind === 'contact-access')).toEqual([]);
@@ -1208,7 +1218,8 @@ describe('storage access toggle on the contact page', () => {
 		await switchTo(p, false);
 		await vi.waitFor(() => expect(flags()).toEqual([true, true]), { timeout: 10_000 });
 		await settle();
-		expect(status(p)).toBe('Status: Granted · Revoking…');
+		expect(status(p)).toBe('Granted');
+		expect(pending(p).text()).toBe('Revoking…');
 		expect((toggle(p).element as HTMLInputElement).disabled).toBe(true);
 
 		vouches.frozen = null;
@@ -1224,7 +1235,7 @@ describe('storage access toggle on the contact page', () => {
 		await expectStatus(p, 'Granted');
 
 		await switchTo(p, false);
-		await expectStatus(p, 'Granted · Revoking…');
+		await expectRevoking(p);
 		expect(flags()).toEqual([false, false]);
 		// The submitting UI precedes durable enqueue. Reload only once this
 		// request is stored, so the test exercises recovery of a saved intent.
@@ -1239,7 +1250,7 @@ describe('storage access toggle on the contact page', () => {
 		await startApp(Owner);
 		await signIn(Owner);
 		p = await openContactPage(Bob);
-		await expectStatus(p, 'Granted · Revoking…');
+		await expectRevoking(p);
 
 		down = false;
 		await expectStatus(p, 'Revoked', 45_000);
@@ -1255,9 +1266,10 @@ describe('storage access toggle on the contact page', () => {
 
 		await switchTo(p, false);
 		await vi.waitFor(() => expect(flags()).toEqual([true, false]), { timeout: 10_000 });
-		await expectStatus(p, 'Partial: write only · Revoking…');
+		await expectRevoking(p, 'Partial: write only');
 		await settle(6_000);
-		expect(status(p)).toBe('Status: Partial: write only · Revoking…');
+		expect(status(p)).toBe('Partial: write only');
+		expect(pending(p).text()).toBe('Revoking…');
 
 		writeDown = false;
 		await expectStatus(p, 'Revoked', 45_000);
@@ -1303,7 +1315,7 @@ describe('storage access toggle on the contact page', () => {
 
 		vouches.shapeDown = true;
 		await switchTo(p, true);
-		await vi.waitFor(() => expect(status(p)).toContain('Granting…'), { timeout: 10_000 });
+		await vi.waitFor(() => expect(pending(p).text()).toBe('Granting…'), { timeout: 10_000 });
 		deviceIdentity = identityFor(accountOf(Owner), undefined, OTHER_DEVICE);
 		vouches.shapeDown = false;
 		await vi.waitFor(async () => {
@@ -1358,7 +1370,7 @@ describe('storage access toggle on the contact page', () => {
 		await switchTo(p, true);
 		await settle();
 		expect(vouches.posts).toEqual([]);
-		expect(status(p)).toBe('Status: Not granted');
+		expect(status(p)).toBe('Not granted');
 	}, 120_000);
 
 	it('an explicit revoke survives edits, hiding, reopening, a new sign-in and a repeated QR confirmation', async () => {

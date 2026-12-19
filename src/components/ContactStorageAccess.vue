@@ -23,7 +23,7 @@
 		</div>
 		<div class="_status" data-test="storage-access-status">
 			<span class="_dot" :class="`_${tone}`" aria-hidden="true"></span>
-			<span>{{ confirmedLabel }}<template v-if="hostShown"> · {{ host }}</template></span>
+			<span><span data-test="storage-access-state">{{ confirmedLabel }}</span><template v-if="hostShown"> · <span data-test="storage-access-host">{{ host }}</span></template></span>
 			<template v-if="pending">
 				· <span data-test="storage-access-pending">{{ pending.granted ? 'Granting…' : 'Revoking…' }}</span>
 			</template>
