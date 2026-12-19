@@ -84,6 +84,25 @@ beforeEach(() => {
 describe('the login page', () => {
 	const render = () => mount(Page_Login, { global: { provide: { $mitt: mitt, $swal: swal, $encryptionManager: { getVaults: async () => [] } } } });
 
+	it('keeps sign-in and recovery available without a built-in authenticator', async () => {
+		globalThis.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable = async () => false;
+		H.user.myLocalUsers = [{ user_hash: TEMP }];
+		H.restore.temporary = null;
+		const w = render();
+		await flushPromises();
+
+		expect(w.text()).toContain('Connect existing account');
+		expect(w.findAll('button').map((button) => button.text())).toEqual(expect.arrayContaining([
+			'Create new account',
+			'Import from local backup',
+			'Sync with other device',
+			'Recover with friends',
+		]));
+		expect(w.find('[data-test="restore-with-passkey"]').exists()).toBe(true);
+		await w.get('[data-test="restore-from-phrase"]').trigger('click');
+		expect(mitt.emit).toHaveBeenCalledWith('modal::open', { id: 'account_restore_phrase' });
+	});
+
 	it('offers Recover with friends after Sync with other device', async () => {
 		H.restore.temporary = null;
 		const w = render();
