@@ -106,6 +106,13 @@ beforeEach(async () => {
 	net.mode = 'online';
 	server.route = (url) => {
 		if (url.endsWith('/device_identity')) return Response.json({ device_id: 'BK-001', admin: { user_hash: OWNER } });
+		// a one-shot read of storage rows by address, as the set walk reads another account's slots
+		const storage = /\/shapes\?table=user_storage&where=([^&]+)/.exec(url)?.[1];
+		if (storage) {
+			const uuid = /uuid='([^']+)'/.exec(decodeURIComponent(storage))?.[1];
+			const rows = [...server.table('user_storage').values()].filter((r) => r.uuid === uuid);
+			return Response.json([...rows.map((r) => ({ key: `${r.user_hash}|${r.uuid}`, value: r, headers: { operation: 'insert' } })), { headers: { control: 'up-to-date' } }]);
+		}
 		const where = /\/shapes\?table=user_cards&where=([^&]+)/.exec(url)?.[1];
 		if (!where) return undefined;
 		const hash = /user_hash='([^']+)'/.exec(decodeURIComponent(where))?.[1];
@@ -229,6 +236,18 @@ describe('adding an account by device link', () => {
 		['a payload that is no backup', async () => '{"hello":1}', /incomplete/],
 		['a server that is not one', async () => ({ ...copy(backupB), server: 'javascript:alert(1)' }), /server/],
 		['the master itself', async () => copy(await A.app.store.exportBackup()), /cannot be added to itself/],
+		['an account the master reaches through another one', async () => {
+			// Bob holds Carol; Alice holds Bob
+			const { backup: backupC } = await backupOf('Carol');
+			const keyring = async () => (await import('@/store/keyring.store')).useKeyringStore();
+			await startApp(B);
+			await B.app.store.login(B.hash);
+			await (await keyring()).addFromBackup(copy(backupC));
+			await startApp(A);
+			await A.app.store.login(A.hash);
+			await (await keyring()).addFromBackup(copy(backupB));
+			return copy(backupC);
+		}, /already in your set/],
 	])('refuses %s: the sender hears abort, nothing is added, the room is closed', async (_, payloadOf, reason) => {
 		const payload = await payloadOf();
 		const before = (await keyringAccounts()).length;

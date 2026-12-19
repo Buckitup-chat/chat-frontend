@@ -43,12 +43,17 @@
 					{{ masterName }} and switch to it from there.
 				</p>
 
+				<!-- The open identity's own words; it goes, with them, when another identity opens. -->
+				<RecoveryPhraseCard :key="$userPQ.currentUserHash" />
+
 				<!-- The other side of it: pieces of contacts' backups this account keeps. -->
 				<SharesIKeepCard />
 
 				<div class="ui-card _restore">
 					<UiRow title="Restore an account" sub="From a backup file." icon="restore" bare button
 						@select="openModal('account_restore_local')" />
+					<UiRow title="Restore from recovery phrase" sub="From the 24 words of an account." icon="restore" bare button
+						data-test="restore-from-phrase" @select="openModal('account_restore_phrase')" />
 				</div>
 			</div>
 		</template>
@@ -168,6 +173,7 @@ import UiRow from '@/components/ui/UiRow.vue';
 import CommunityBackupCard from '@/components/recovery/backup/CommunityBackupCard.vue';
 import SharesIKeepCard from '@/components/recovery/SharesIKeepCard.vue';
 import PasskeyRecoveryCard from '@/components/recovery/PasskeyRecoveryCard.vue';
+import RecoveryPhraseCard from '@/components/recovery/RecoveryPhraseCard.vue';
 import { healthView, isLiveBackup } from '@/components/recovery/backup/backupFlow';
 import { useRecoveryBackupStore } from '@/store/recoveryBackup.store';
 import { userPQStore } from '@/store/userPQ.store';

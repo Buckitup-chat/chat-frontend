@@ -55,6 +55,19 @@ export interface OutboxEntry {
 	 * is planned again rather than delivered (ingest.ts).
 	 */
 	notesOps?: unknown[];
+	/**
+	 * A keyring write: the patch its row was planned from, kept so that a row
+	 * built on an older revision than the server's is planned again rather
+	 * than delivered over it (ingest.ts).
+	 */
+	jsonPatch?: Record<string, unknown>;
+	/**
+	 * A keyring write no request has carried yet: set when it is stored, and
+	 * removed, read back, before its first request can leave
+	 * (markEntryDispatching). Absent — removed, or a record stored before it
+	 * existed — the row may have reached the server.
+	 */
+	unsent?: true;
 	relation: string;
 	mutations: unknown[];
 	createdAt: number;
@@ -745,6 +758,8 @@ export interface EnqueueOptions {
 	fileIds?: string[];
 	signer?: DerivedSigner;
 	notesOps?: unknown[];
+	jsonPatch?: Record<string, unknown>;
+	unsent?: boolean;
 }
 
 export async function enqueue(mutations: unknown[], userHash: string, opts: EnqueueOptions = {}): Promise<string | null> {
@@ -775,6 +790,8 @@ export async function enqueue(mutations: unknown[], userHash: string, opts: Enqu
 			...(opts.fileIds?.length ? { fileIds: opts.fileIds } : {}),
 			...(opts.signer ? { signer: opts.signer } : {}),
 			...(opts.notesOps?.length ? { notesOps: opts.notesOps } : {}),
+			...(opts.jsonPatch ? { jsonPatch: opts.jsonPatch } : {}),
+			...(opts.unsent ? { unsent: true as const } : {}),
 		};
 		if (entry.discoveryBlocked) delete entry.dependsOn;
 		if (opts.observeAttempt) preRegisteredAttempts.set(entry.id, observeAttempt(userHash, entry.id));
@@ -1505,6 +1522,29 @@ export async function requeueEntry(id: string): Promise<void> {
 }
 
 
+/**
+ * Records, before a request carries entry `id`, that one may have: its
+ * `unsent` mark is removed and read back so. True when the entry has no such
+ * mark (left as it is) or the removal reads back; false when it cannot be
+ * confirmed, and then no request may carry it this attempt.
+ */
+export async function markEntryDispatching(id: string): Promise<boolean> {
+	try {
+		return await withRecordLock(id, async () => {
+			const result = await readEntry(id);
+			if (result.kind !== 'entry') return false;
+			if (!result.entry.unsent) return true;
+			const entry = { ...result.entry };
+			delete entry.unsent;
+			await sealFor(entry.userHash).set(id, JSON.stringify(entry));
+			const back = await readEntry(id);
+			return back.kind === 'entry' && !back.entry.unsent;
+		});
+	} catch {
+		return false;
+	}
+}
+
 export async function discardEntry(id: string): Promise<void> {
 	const discarded = await withRecordLock(id, async () => {
 		const result = await readEntry(id);
@@ -1547,6 +1587,10 @@ const dependencyViewOf = (scan: OutboxScan): DependencyView => ({
 
 const dependencyState = (dependent: OutboxEntry, depId: string, view: DependencyView): DependencyState => {
 	const dep = view.byId.get(depId);
+	// A keyring write the server refused for good holds back no later keyring
+	// write: that one goes only once planned on the server's latest revision,
+	// or is planned again there first (ingest.ts, requirePatchRowCurrent).
+	if (dep?.status === 'quarantined' && dep.jsonPatch && dependent.jsonPatch) return 'resolved';
 	if (dep) return (dep.status === 'accepted' || dep.status === 'server_accepted_pending_reconcile') ? 'resolved' : 'pending';
 	if (view.corrupt.has(depId)) return 'corrupt';
 	if (view.unavailable.has(depId)) return 'unavailable';

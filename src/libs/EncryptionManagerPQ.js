@@ -9,24 +9,33 @@ import { ml_kem1024 } from '@noble/post-quantum/ml-kem.js';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils';
 import { arrayToBase64, decodeHexOrBase64 } from './enigma';
-import { drainPendingWrites, resumePendingWrites, stopDrainLoop, deliverStoredWrite, IngestError, DurabilityError, sendMutationsAndAwaitShape } from '@/lib/data/ingest';
-import { accountPersonas, derivePersona, wipePersona } from '@buckitup/pq-client/personas';
+import { drainPendingWrites, resumePendingWrites, stopDrainLoop, deliverStoredWrite, holdWrites, IngestError, DurabilityError, sendMutationsAndAwaitShape } from '@/lib/data/ingest';
+import { verifyUserCard } from '@buckitup/pq-client/verifyCard';
+import { clearCardRefusal, setCardRefusal } from '@/lib/data/cardRefusal';
+import {
+  PERSONA_VERSIONS, accountPersonas, accountPersonasV2, derivePersona, derivePersonaV2, wipePersona, wipePersonaV2,
+} from '@buckitup/pq-client/personas';
+import {
+  INSERT_ONLY, KEYRING_DETACHED, PERSONA_MIGRATION, keyringRestorePatch, movedPersonaEnded, personaVersionOf, planKeyringCopyRestore, planKeyringSnapshotRestore,
+  readKeyringDetached,
+} from '@buckitup/pq-client/keyring';
 import { toBytes } from '@buckitup/pq-client/signature';
 import { rowMutation } from '@buckitup/pq-client/rows';
 import { nextOwnerTimestamp } from '@/lib/data/time';
 import {
-  PERSONAS_SLOT, PersonaReadUnavailableError, entriesOf, lowestFreeIndex, personasPatch, readServerCard, scanPersonaCards,
+  PERSONAS_SLOT, PersonaReadUnavailableError, entriesOf, lowestFreeIndex, personasPatch, readServerCard, scanPersonaCardsByVersion,
 } from '@/lib/personas/personas';
 import {
-  KEYRING_SLOT, KeyringRefusedError, cardOf, checkAccount, keyringPatch, keysOf, readKeyring, serverOrigin,
+  KEYRING_SLOT, KeyringRefusedError, cardOf, checkAccount, describeKeyringDamage, keyringPatch, keysOf, personaMigrationPatch, readKeyring, serverOrigin,
 } from '@/lib/keyring/keyring';
-import { walkSet, wipeSource } from '@/lib/identitySet/identitySet';
+import { listAccountPersonas, walkSet, wipeSource } from '@/lib/identitySet/identitySet';
+import { keyringRecordOf, personaKeyringEntry, placeOf } from '@/lib/personas/personaMigration';
 import { MASTER_SWITCH_PREFIX, MasterSwitchRefusedError, isMasterSwitchMarker, leftoverVault } from '@/lib/identitySet/masterSwitch';
 import { readShapeOnce } from '@/lib/data/shapeRead';
 import { createRecoveryScheduler, onIntentWaiting, onServerAnswered } from '@/lib/data/intentRetry';
 import {
   storeUserCardIntentUnderLock, storeCardIntentUnderLock, withCardLock, decideCardConstruction, acceptedCardTimestamp,
-  BootstrapCardRejectedError, CardAuthoringBlockedError, freshestOwnCard,
+  BootstrapCardRejectedError, CardAuthoringBlockedError, freshestOwnCard, readServerCardVerdict,
 } from '@/lib/data/userCardIntent';
 import { VaultLockedError } from '@/lib/data/keyCustody';
 import { holdSessionIdentities, isDerivedSigner, releaseSessionIdentities } from '@/lib/data/sessionIdentities';
@@ -38,8 +47,8 @@ import { NOTES_SLOT } from '@buckitup/pq-client/notesList';
 const SLOT_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 import { markNoteDialog, markNoteIdentity } from '@/lib/data/noteDialogs';
 import { signedUserCard, wipeIdentity } from '@buckitup/pq-client/derivedIdentity';
-import { generateIdentityKeys, cardKeyFields } from '@buckitup/pq-client/identity';
-import { writeIdentityKeys } from '@buckitup/pq-client/vault';
+import { cardKeyFields, contactSkeyBytes } from '@buckitup/pq-client/identity';
+import { accountSeedFromHex, accountSeedToPhrase } from '@buckitup/pq-client/accountSeed';
 import { deriveStorageKey, openJson, sealJson } from '@buckitup/pq-client/storage';
 import {
   startLeaderElection, stopLeaderElection, currentSessionUserHash, onOutboxWake, onOutboxChange, awaitServerAccepted, awaitDeliveryVerdict,
@@ -51,7 +60,7 @@ import { requestContactAccess, applyContactAccessIntent } from '@/lib/data/conta
 // Loaded with the session, not with this module: it pulls in the write and read paths.
 const notesAccess = () => import('@/lib/notes/notesAccess');
 import { classifySlotPrior, contactsPriorOf } from '@buckitup/pq-client/contactAccess';
-import { getStorageRow, getKnownStorageRow, putStorageRow, putStorageJsonPatch, saveStorageJsonPatch, saveStorageNotesOps, upsertStorageJsonPatch, upsertStorageRow } from '@/lib/data/userStorage';
+import { getStorageRow, getKnownStorageRow, getStorageSyncStatus, putStorageRow, putStorageJsonPatch, saveStorageJsonPatch, saveStorageNotesOps, upsertStorageJsonPatch, upsertStorageRow } from '@/lib/data/userStorage';
 import { getLiveServerState, getLiveServerStateWithin, entityKeyFor } from '@/lib/data/userStorageBase';
 import { getAccepted } from '@/lib/data/acceptedSnapshot';
 import { verifyReplicatedRow } from '@/lib/data/rowVerification';
@@ -59,11 +68,12 @@ import { getVerifiedSignPkey } from '@/lib/data/cardRegistry';
 import { SessionFencedError, pinActiveSession, assertSessionUnchanged } from '@/lib/data/sessionGuard';
 import { wireBool } from '@buckitup/pq-client/schema';
 import { obtainGalleryMapping, initialGalleryMapping } from '@/lib/avatars/galleryMapping';
-import { setStorageJsonCodec, NOTES_LIVE_WAIT_MS } from '@/lib/data/storageIntent';
+import { setStorageJsonCodec, NOTES_LIVE_WAIT_MS, mergeJsonPatch, stripPatchDirectives } from '@/lib/data/storageIntent';
 import { kvGet, kvSet, kvDelete } from '@/lib/data/localStore';
 import { publishVault, assertVaultReadableAnonymously } from '@/lib/recovery/vault';
 import { PASSKEY_RECOVERY_SLOT, recoverySalt, renewPasskeyRecoveryAtLogin } from '@/lib/recovery/passkeyRecovery';
 import { assertBackupConsistent } from '@/lib/backupContents';
+import { readVaultAccountSeed, writeNewVaultAccount, writeSeededVaultAccount, VaultOccupiedError } from '@/lib/accountSeedVault';
 import { newMetaSeed } from '@/lib/recovery/guardianInvite';
 import { getUserStorageCollection, resetUserStorageCollection } from '@/lib/data/collections';
 import { isLiveNow, whenLive } from '@/lib/data/shapeLink';
@@ -149,6 +159,9 @@ const sameBinary = (a, b) => {
 // keeps answering with someone else's cards ends the creation.
 const MAX_PERSONA_CLAIMS = 16;
 
+/** The derived signer of persona `index` of derivation `version`: an unversioned one is v1. */
+const personaSigner = (index, version) => (version === 2 ? { kind: 'persona', index, version: 2 } : { kind: 'persona', index });
+
 export class PersonaCardPendingError extends Error {
   constructor() {
     super('This persona\'s card is not on the server yet, so it cannot be opened. It goes out by itself once the server has an owner.');
@@ -168,10 +181,109 @@ const identityKeysOf = ({ identity, keys }) => {
     signSkey: base64Bytes(keys.sign_skey),
     cryptSkey: base64Bytes(keys.crypt_skey),
     evmSkey: keys.evm_skey,
-    contactSkey: keys.contact_skey,
+    // The session signs with the contact key as hex; a checked payload (or a
+    // keyring entry stored as it came) may spell it in base64, read as the SDK reads it.
+    contactSkey: bytesToHex(contactSkeyBytes(keys.contact_skey)),
     metaSeed: typeof keys.meta_seed === 'string' && keys.meta_seed ? keys.meta_seed : null,
+    // checkAccount has proved a present seed derives every one of these keys
+    accountSeed: keys.account_seed === undefined ? null : keys.account_seed.toLowerCase(),
   };
 };
+
+/** The open identity was made without a seed, so it has no recovery phrase. */
+export class RecoveryPhraseUnavailableError extends Error {
+  constructor() {
+    super('This account was created without a recovery phrase.');
+    this.name = 'RecoveryPhraseUnavailableError';
+  }
+}
+
+/** This device's sign-in is not a PRF passkey, so it cannot be checked again on demand. */
+export class PasskeyCheckUnavailableError extends Error {
+  constructor() {
+    super('The recovery phrase is shown only after a passkey check, and this device signs in without a passkey that can be checked again.');
+    this.name = 'PasskeyCheckUnavailableError';
+  }
+}
+
+/**
+ * A backup that would change how this device's vault holds the account: its
+ * recovery seed added to keys kept without one, or a seedless copy whose keys
+ * are not the ones the stored seed derives. Nothing was written.
+ */
+export class AccountSeedConflictError extends Error {
+  constructor(cause) {
+    super('This account is already on this device in another form. Remove it from this device, then restore the backup.', cause ? { cause } : undefined);
+    this.name = 'AccountSeedConflictError';
+  }
+}
+
+/**
+ * Whether `stored` and `given` (each bytes, or text `decode` reads) are the
+ * same key: compared as bytes, so two spellings of one key agree. Both absent
+ * agree; one absent, or text that does not decode, never does.
+ */
+/** The master's vault entry holding a copy of its keyring record (#writeKeyringCopy). */
+const KEYRING_COPY = 'keyring_copy';
+// A keyring patch applied to `record` as the server applies it — its keyed
+// maps entry by entry, its insert-only guards checked against `record` — with
+// the directives stripped.
+const applyKeyringPatch = (record, patch) => stripPatchDirectives(mergeJsonPatch(record ?? {}, patch));
+/**
+ * The keyring copies of earlier masters of this device, carried from vault to
+ * vault by each change of master (#carryKeyringCopies): `{ [owner]: record }`,
+ * one per owner. Never read as the current master's: a change of master that
+ * makes one of these owners the master again makes its record that vault's
+ * KEYRING_COPY.
+ */
+const KEYRING_COPIES_RETAINED = 'keyring_copies_retained';
+/** The restored master's vault entry holding a backup file's keyring snapshot until it is merged (#mergeKeyringSnapshot). */
+const KEYRING_SNAPSHOT = 'keyring_snapshot';
+/** The master's vault entry holding what this server said of its added accounts' cards (#recordCardProof). */
+const KEYRING_CARDS = 'keyring_cards';
+/**
+ * The pending snapshots (KEYRING_SNAPSHOT) and card proofs (KEYRING_CARDS) of
+ * earlier masters of this device, carried as KEYRING_COPIES_RETAINED is
+ * (#carryKeyringCopies): `{ [owner]: record }`, each record as its owner's
+ * vault held it. Never read as the current master's.
+ */
+const KEYRING_SNAPSHOTS_RETAINED = 'keyring_snapshots_retained';
+const KEYRING_CARDS_RETAINED = 'keyring_cards_retained';
+/** Why an added account this server confirmed before does not open now (activateKeyringAccount). */
+const CARD_REFUSAL_TEXT = {
+  missing: 'This account cannot be opened: the server no longer has its card.',
+  deleted: 'This account cannot be opened: its card was deleted on the server.',
+  invalid: 'This account cannot be opened: its card on the server does not match the account.',
+};
+/** How often an added account opened offline asks the server for its card again, besides 'online' events. */
+const CARD_RECHECK_MS = 30_000;
+
+/** Whether card row `row` carries the same public keys, byte for byte, as card `card`. */
+const sameCardKeys = (row, card) => row?.user_hash === card?.user_hash
+  && sameKeyBytes(row.sign_pkey, card.sign_pkey, base64Bytes)
+  && sameKeyBytes(row.crypt_pkey, card.crypt_pkey, base64Bytes)
+  && sameKeyBytes(row.contact_pkey, card.contact_pkey, base64Bytes);
+
+const sameKeyBytes = (stored, given, decode) => {
+  if (stored == null || given == null) return stored == null && given == null;
+  try {
+    const a = stored instanceof Uint8Array ? stored : decode(stored);
+    const b = given instanceof Uint8Array ? given : decode(given);
+    return a.length === b.length && a.every((byte, i) => byte === b[i]);
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * A checked backup's hex keys in the spelling the SDK writes into a vault:
+ * lowercase hex, the contact key decoded as the SDK reads it (hex or base64).
+ */
+const canonicalHexKeys = (keys) => ({
+  evm_skey: keys.evm_skey.toLowerCase(),
+  contact_skey: bytesToHex(contactSkeyBytes(keys.contact_skey)),
+  meta_seed: keys.meta_seed ? keys.meta_seed.toLowerCase() : keys.meta_seed,
+});
 
 /** What an account's vault holds that must be gone once it is destroyed (destroyUserVault). */
 export class AccountAlreadyHereError extends Error {
@@ -263,6 +375,10 @@ export class EncryptionManagerPQ extends EventTarget {
   // The guardian meta seed (pq_recovery_shares § Inviting, The keys), hex,
   // once read or made: guardianMetaSeed.
   #metaSeed = null;
+  // The open identity's account seed (account/v1), hex, when it has one:
+  // checked against its keys before it is adopted with them, and exported
+  // with them (exportVaultKeys). Null for an account created without one.
+  #accountSeed = null;
 
   constructor() {
     super();
@@ -564,19 +680,22 @@ export class EncryptionManagerPQ extends EventTarget {
   }
 
   /**
-   * Makes added account `userHash` of the person's set the master on this
+   * Makes added account `userHash` of the person's set — a persona kept in a
+   * keyring with its keys, v1 or v2, too — the master on this
    * device (task-subaccounts-client.md § Switching the master): the account
    * this device's passkey opens from now on. Other devices keep their own
    * master; nothing on the server says which account is a device's master.
    *
    * Each step is durable before the next begins:
    * 1. the old master goes into the new master's keyring, written as the new
-   *    master and read back from the server's copy: keyrings are followed one
-   *    way only, and this is the new master's path back to the old one;
+   *    master and read back from the server's copy as a standalone entry with
+   *    its full keys: keyrings are followed one way only, and this is the new
+   *    master's path back to the old one;
    * 2. a record of the change (MASTER_SWITCH_PREFIX) is written;
    * 3. the new master's vault is made under the same passkey — one prompt, a
    *    new salt on the same credential — its keys written, then opened again
-   *    from what is stored and checked;
+   *    from what is stored and checked, and the keyring copies the old vault
+   *    retains carried into it and read back (#carryKeyringCopies);
    * 4. the registry's card for the old master becomes the new master's: the commit;
    * 5. the new master is signed in with the vault just made, the old vault
    *    is cleared and the record removed.
@@ -617,12 +736,22 @@ export class EncryptionManagerPQ extends EventTarget {
     const { owner, assertCurrent: masterCurrent } = this.#masterPersonaSession('master change');
     const walk = await this.#walkMasterSet(owner, masterCurrent, userHash);
     const found = walk.found;
+    // A persona only listed, its keys in no keyring, has nothing to make a vault of.
     if (found?.kind === 'persona') {
       if (found.owner !== walk.master) wipeSource(found.owner);
-      throw new MasterSwitchRefusedError('persona', 'A persona cannot be the master: it is derived from its account and has no backups of its own.');
+      throw new MasterSwitchRefusedError('persona', 'This persona cannot be the master until its keys are kept in your keyring. Open your account again to move it there, then try again.');
     }
-    if (!found) throw new MasterSwitchRefusedError('not-found', 'This account is not in your set now, or cannot be read. Try again when you are online.');
-    const check = checkAccount({ identity: found.entry.card, keys: found.entry.keys });
+    if (!found) {
+      // Listed through a damaged entry only: one whose keys, or whose persona index, do not check out.
+      const damaged = walk.nodes.find((node) => node.userHash === userHash && node.damaged);
+      if (damaged) throw new MasterSwitchRefusedError('damaged', `This account cannot be the master: ${damaged.damaged}`);
+      throw new MasterSwitchRefusedError('not-found', 'This account is not in your set now, or cannot be read. Try again when you are online.');
+    }
+    // A keyring entry, a persona's of either version included: the walk opened
+    // it only with its lineage verified (its index derives its user_hash under
+    // its owner's keys), and its keys must check out against its card. Its
+    // owner's entry, lineage and all, stays as it is.
+    const check = this.#masterKeysCheckOut(found.entry);
     if (!check.ok) throw new MasterSwitchRefusedError('damaged', `This account cannot be the master: ${check.reason}`);
     const newCard = cardOf(found.entry.card);
     const newKeys = keysOf(found.entry.keys);
@@ -632,7 +761,8 @@ export class EncryptionManagerPQ extends EventTarget {
     // 1. The new master's path back to the old one, confirmed on the server.
     await this.#activateIdentity(newCard, newKeys);
     try {
-      await this.#keepInKeyring(oldBackup, oldCard.name, { owner: userHash, assertCurrent: this.#sessionFence('master change') });
+      const retained = await this.#retainedKeyringEntry(oldVault, userHash, oldMaster);
+      await this.#keepInKeyring(oldBackup, oldCard.name, { owner: userHash, assertCurrent: this.#sessionFence('master change'), retained });
     } finally {
       if (this.#currentUserHash === userHash) await this.#returnToMaster();
     }
@@ -662,6 +792,7 @@ export class EncryptionManagerPQ extends EventTarget {
       if (JSON.stringify(storedLock) !== JSON.stringify(newLock)) throw new Error('The new vault\'s lock was not stored as it was made.');
       newVault = (await createPrfVaultWithSeed({ lock: storedLock, seed: seed.slice(), vaultId: newVaultId })).vault;
       await this.#checkAccountVault(newVault, newRegistryCard, newKeys);
+      await this.#carryKeyringCopies(oldVault, oldMaster, newVault, userHash);
       await this.#rawStore.set(`pq-vault-owner-${newVaultId}`, userHash);
       if (!current()) throw new SessionFencedError('The account changed while its new vault was made.');
       const cards = this.#localUserCards.map((card) => (card.user_hash === oldMaster ? newRegistryCard : card));
@@ -698,60 +829,176 @@ export class EncryptionManagerPQ extends EventTarget {
     return outcome;
   }
 
-  // Account `backup` held in the keyring of the account `session` is open as,
-  // with the same keys, as the server's own copy of the slot shows: added
-  // when it is not there, left as it is when it is.
-  async #keepInKeyring(backup, label, { owner, assertCurrent }) {
+  // Account `backup` held in the keyring of `owner`, the account the session
+  // is open as, with the same keys, as the server's own copy of the slot
+  // shows. An entry already there is kept as it is when its full keys are
+  // these and any persona lineage it carries derives its user_hash under
+  // `owner`'s keys (#ownerKeyring); one that is there but does not check out
+  // is never replaced, and the change is refused; so is it when a detach of
+  // the account is known — in the server's slot, or in this device's copy of
+  // it (a null entry or a tombstone) — which is never written over, and when
+  // either cannot be read. When the server's slot proves no entry and no
+  // detach of it, `retained` — `owner`'s entry for the account as the keyring
+  // copy this vault retains of `owner` holds it — is written, lineage and
+  // all, if it checks out under `owner`'s keys as a keyring entry, carries a
+  // persona lineage that derives its user_hash, and holds exactly the
+  // account's keys. Otherwise a standalone entry of the account's own
+  // validated keys is written: the change's own way back, so not refused as
+  // one of `owner`'s personas, as an addition to the keyring is. Either write
+  // is insert-only, checked again where it lands against an entry and a
+  // tombstone of the account, and is read back from the server.
+  async #keepInKeyring(backup, label, { owner, assertCurrent, retained = null }) {
     const target = backup.identity.user_hash;
-    const held = async () => {
-      const entry = await this.#serverKeyringEntry(owner, target, assertCurrent);
-      return !!entry && ['sign_skey', 'crypt_skey', 'evm_skey', 'contact_skey'].every((name) => entry.keys[name] === backup.keys[name])
-        && (!backup.keys.meta_seed || entry.keys.meta_seed === backup.keys.meta_seed);
-    };
-    if (await held()) return;
     const offline = (cause) => new MasterSwitchRefusedError('offline', 'Your account could not be added to the other account on the server, so nothing was changed. Try again when you are online.', { cause });
+    const conflict = (reason) => new MasterSwitchRefusedError('conflict', `The other account already holds yours, but its entry does not check out (${reason}), so nothing was changed.`);
+    // Compared as the bytes they spell, each field decoded as the SDK reads it
+    // (a valid entry may spell hex in capitals, or the contact key in base64);
+    // a field that does not decode never matches.
+    const sameKeys = ({ keys }) => sameKeyBytes(keys.sign_skey, backup.keys.sign_skey, base64Bytes)
+      && sameKeyBytes(keys.crypt_skey, backup.keys.crypt_skey, base64Bytes)
+      && sameKeyBytes(keys.evm_skey, backup.keys.evm_skey, hexToBytes)
+      && sameKeyBytes(keys.contact_skey, backup.keys.contact_skey, contactSkeyBytes)
+      && (!backup.keys.meta_seed || sameKeyBytes(keys.meta_seed ?? null, backup.keys.meta_seed, hexToBytes))
+      && (!backup.keys.account_seed || sameKeyBytes(keys.account_seed ?? null, backup.keys.account_seed, hexToBytes));
+    let detached = false;
+    let slotMissing = false;
+    const held = async () => {
+      const found = await this.#serverKeyringEntry(owner, target, assertCurrent);
+      detached = found.kind === 'absent' && !!found.detached;
+      slotMissing = found.kind === 'absent' && !!found.slotMissing;
+      if (found.kind === 'damaged') throw conflict(found.reason);
+      if (found.kind === 'found' && !sameKeys(found.entry)) throw conflict('its keys are not your account\'s');
+      return found.kind;
+    };
+    const before = await held();
+    if (before === 'found') return;
+    if (before === 'unavailable') throw offline(new Error('the server\'s keyring cannot be read'));
+    // A detach of the old master in the new master's keyring is kept: the change does not write over it.
+    const detachedRefusal = () => new MasterSwitchRefusedError('detached', 'The other account has detached yours, so it cannot be your way back. Nothing was changed. Add your account to it again first, then try again.');
+    if (detached) throw detachedRefusal();
+    // This device's view of the slot, read as the keyring is listed: its own
+    // row while unsent, never one the server refused for good (#readProvenSlotJson).
+    let onDevice;
     try {
-      const added = await this.#addToKeyring(backup, { label }, { owner, assertCurrent });
-      if (added.slot !== 'synced') throw offline(new Error(`the keyring write is ${added.slot}`));
+      const slot = await this.#readProvenSlotJson(KEYRING_SLOT, owner, assertCurrent);
+      if (slot.kind === 'unavailable') throw new Error(slot.reason);
+      onDevice = slot.kind === 'found' ? slot.value : null;
     } catch (e) {
-      if (e instanceof KeyringRefusedError && e.code === 'unavailable') throw offline(e);
-      // already in this device's copy of the slot: what counts is the server's
-      if (!(e instanceof KeyringRefusedError && e.code === 'duplicate')) throw e;
+      throw offline(e);
     }
-    if (!(await held())) throw offline(new Error('the server\'s keyring does not hold the account'));
+    assertCurrent();
+    if (onDevice?.entries?.[target] === null || readKeyringDetached(onDevice).has(target)) throw detachedRefusal();
+
+    // A replacement row starts empty on the server. Restore what this device
+    // can still verify explicitly, so the insert keeps the other identities
+    // and detach records even though the old row is no longer a signing base.
+    const repair = slotMissing && onDevice
+      ? planKeyringCopyRestore(null, onDevice, this.#ownerKeyring(owner, onDevice).entries)
+      : null;
+    const restoredEntry = repair?.restore[target];
+    if (restoredEntry && !sameKeys(restoredEntry)) throw conflict('its keys are not your account\'s');
+    let entry = restoredEntry ?? this.#checkedRetainedEntry(owner, target, retained, sameKeys);
+    if (!entry) {
+      const check = checkAccount({ identity: backup.identity, keys: backup.keys });
+      if (!check.ok) throw new MasterSwitchRefusedError('damaged', `Your account cannot be added to the other account: ${check.reason}`);
+      const card = cardOf(backup.identity);
+      entry = {
+        label: String(label ?? '').trim() || card.name || 'Added account',
+        server: serverOrigin(''),
+        card,
+        keys: keysOf(backup.keys),
+        added_at: Math.floor(Date.now() / 1000),
+      };
+    }
+    // Written only where the base it lands on holds no entry of the account and no tombstone of it.
+    const wayBack = { ...keyringPatch({ [target]: entry }), [INSERT_ONLY]: { entries: { [target]: { [KEYRING_DETACHED]: target } } } };
+    const patch = restoredEntry ? repair.patch : mergeJsonPatch(repair?.patch ?? null, wayBack);
+    const saved = await this.saveSlotJson(KEYRING_SLOT, patch);
+    assertCurrent();
+    if (saved.status !== 'synced') throw offline(new Error(`the keyring write is ${saved.status}`));
+    const after = await held();
+    if (after === 'found') {
+      if (!entry.persona) {
+        // What the server says of its card now, for opening it offline later.
+        await this.#confirmKeyringCard(owner, target, entry.card).catch((e) => console.warn('[keyring] the account\'s card was not checked:', e?.name ?? 'error'));
+        assertCurrent();
+      }
+      return;
+    }
+    if (detached) throw detachedRefusal();
+    throw offline(new Error('the server\'s keyring does not hold the account'));
   }
 
   // The keyring entry for `userHash` in `owner`'s slot as the server holds
-  // it, never this device's copy; null when it is not there or cannot be read.
+  // it, never this device's copy, read with `owner`'s persona lineage
+  // checked: `found` with the entry, `damaged` with why when the slot holds
+  // one that does not check out, `absent`, or `unavailable`.
   async #serverKeyringEntry(owner, userHash, assertCurrent) {
     const address = await this.#provenSlotAddress(KEYRING_SLOT, owner, assertCurrent);
-    if (address.kind !== 'named') return null;
+    if (address.kind === 'none') return { kind: 'absent', slotMissing: true };
+    if (address.kind !== 'named') return { kind: 'unavailable' };
     const slot = await this.#provenSlotRow(owner, address.uuid, assertCurrent, { serverOnly: true });
-    if (slot.state === 'unavailable' || slot.state === 'absent') return null;
+    if (slot.state === 'unavailable') return { kind: 'unavailable' };
+    if (slot.state === 'absent') return { kind: 'absent', slotMissing: true };
     const value = await this.#decryptJson(slot.row.value_b64);
     assertCurrent();
-    return readKeyring(value).entries.get(userHash) ?? null;
+    const keyring = this.#ownerKeyring(owner, value);
+    const entry = keyring.entries.get(userHash);
+    if (entry) return { kind: 'found', entry };
+    const view = keyring.views.find((v) => v.userHash === userHash);
+    if (view) return { kind: 'damaged', reason: view.damaged ?? 'it is damaged' };
+    return { kind: 'absent', detached: value?.entries?.[userHash] === null || readKeyringDetached(value).has(userHash) };
+  }
+
+  // `owner`'s entry for `userHash` in the keyring copy `vault` retains of
+  // `owner` (KEYRING_COPIES_RETAINED), as stored; null when there is none.
+  async #retainedKeyringEntry(vault, owner, userHash) {
+    try {
+      const retained = JSON.parse((await vault.get(KEYRING_COPIES_RETAINED)) ?? 'null');
+      const entry = retained?.[owner]?.entries?.[userHash];
+      return entry && typeof entry === 'object' && !Array.isArray(entry) ? entry : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // `retained` as stored, when it is a valid entry of `owner`'s keyring for
+  // `userHash` (card, keys and persona lineage checked under `owner`'s keys,
+  // #ownerKeyring), carries a persona lineage, and `sameKeys` holds for it.
+  #checkedRetainedEntry(owner, userHash, retained, sameKeys) {
+    if (!retained) return null;
+    const entry = this.#ownerKeyring(owner, { entries: { [userHash]: retained } }).entries.get(userHash);
+    return entry?.persona && sameKeys(entry) ? retained : null;
   }
 
   // An account's keys, as an import writes them, in `vault`. The arrays are
   // the vault's once set (it may keep the very array), so they are not wiped here.
+  // A seeded account is written by the SDK from its seed, which a checked
+  // backup proves derives exactly these keys.
   async #writeAccountKeys(vault, keys) {
+    if (keys.account_seed !== undefined) return writeSeededVaultAccount(vault, keys.account_seed);
+    const canonical = canonicalHexKeys(keys);
     await vault.set('sign_skey', base64Bytes(keys.sign_skey));
     await vault.set('crypt_skey', base64Bytes(keys.crypt_skey));
-    await vault.set('evm_skey', keys.evm_skey);
-    await vault.set('contact_skey', keys.contact_skey);
-    if (keys.meta_seed) await vault.set('meta_seed', keys.meta_seed);
+    await vault.set('evm_skey', canonical.evm_skey);
+    await vault.set('contact_skey', canonical.contact_skey);
+    if (canonical.meta_seed) await vault.set('meta_seed', canonical.meta_seed);
   }
 
   // `vault` holds the keys of `card`'s account, exactly `keys`; throws otherwise.
+  // The keys are compared as the bytes they spell, each decoded as the SDK
+  // reads that field: a checked backup may spell hex in capitals, or the
+  // contact key in base64, where the vault keeps the SDK's lowercase hex.
   async #checkAccountVault(vault, card, keys) {
     const stored = await this.#readVaultKeys(vault);
     try {
       const same = stored.signSkey instanceof Uint8Array && this.#signKeyMatchesIdentity(stored.signSkey, card)
-        && arrayToBase64(stored.signSkey) === keys.sign_skey
-        && stored.cryptSkey instanceof Uint8Array && arrayToBase64(stored.cryptSkey) === keys.crypt_skey
-        && stored.evmSkey === keys.evm_skey && stored.contactSkey === keys.contact_skey
-        && ((await vault.get('meta_seed')) ?? null) === (keys.meta_seed ?? null);
+        && sameKeyBytes(stored.signSkey, keys.sign_skey, base64Bytes)
+        && stored.cryptSkey instanceof Uint8Array && sameKeyBytes(stored.cryptSkey, keys.crypt_skey, base64Bytes)
+        && sameKeyBytes(stored.evmSkey, keys.evm_skey, hexToBytes)
+        && sameKeyBytes(stored.contactSkey, keys.contact_skey, contactSkeyBytes)
+        && sameKeyBytes((await vault.get('meta_seed')) ?? null, keys.meta_seed ?? null, hexToBytes)
+        && sameKeyBytes(stored.accountSeed, keys.account_seed ?? null, hexToBytes);
       if (!same) throw new Error('The new vault did not keep the account\'s keys.');
     } finally {
       stored.signSkey?.fill?.(0);
@@ -791,16 +1038,11 @@ export class EncryptionManagerPQ extends EventTarget {
     return this.#localUserCards.find(i => i.user_hash === userHash);
   }
 
+  // A new account derives every key from its seed (account/v1), the EVM key
+  // and the guardian meta seed included; the seed is kept with them and
+  // reaches every device the way they do.
   async #writeNewAccount(userVault, name) {
-    const keys = generateIdentityKeys();
-    const evmPrivKey = secp.utils.randomPrivateKey();
-    const { user_hash: userHash, ...cardKeys } = cardKeyFields(keys);
-
-    await writeIdentityKeys(userVault, keys);
-    await userVault.set(`evm_skey`, bytesToHex(evmPrivKey));
-    // The guardian meta seed is an account key like the others: made here, it
-    // reaches every device the way they do (pq_recovery_shares § Inviting).
-    await userVault.set(`meta_seed`, bytesToHex(newMetaSeed()));
+    const { user_hash: userHash, ...cardKeys } = await writeNewVaultAccount(userVault);
 
     const identity = {
       user_hash: userHash,
@@ -1099,25 +1341,40 @@ export class EncryptionManagerPQ extends EventTarget {
   }
 
   // The account keys a vault holds, as the session keeps them: copies, which
-  // leaving the identity wipes.
+  // leaving the identity wipes. The seed, when the vault has one, is the one
+  // the SDK checked against these keys; a seed that does not derive them
+  // refuses the vault.
   async #readVaultKeys(vault) {
-    return {
+    const keys = {
       signSkey: this.#normalizeKey(await vault.get('sign_skey')),
       cryptSkey: this.#normalizeKey(await vault.get('crypt_skey')),
       evmSkey: await vault.get('evm_skey'),
       contactSkey: await vault.get('contact_skey'),
       metaSeed: null,
+      accountSeed: null,
     };
+    // A signing key that does not load leaves nothing to check the seed
+    // against; every caller refuses such a vault with its own error.
+    if (!(keys.signSkey instanceof Uint8Array)) return keys;
+    try {
+      keys.accountSeed = await readVaultAccountSeed(vault);
+    } catch (e) {
+      keys.signSkey?.fill?.(0);
+      keys.cryptSkey?.fill?.(0);
+      throw e;
+    }
+    return keys;
   }
 
   // `userHash`'s keys become the session's, opened for its bootstrap: the
   // stores seal for it from here, and #activateSession makes it the session.
-  #adoptKeys(userHash, { signSkey, cryptSkey, evmSkey, contactSkey, metaSeed }) {
+  #adoptKeys(userHash, { signSkey, cryptSkey, evmSkey, contactSkey, metaSeed, accountSeed = null }) {
     this.#signSkey = signSkey;
     this.#cryptSkey = cryptSkey;
     this.#evmSkey = evmSkey;
     this.#contactSkey = contactSkey;
     this.#metaSeed = metaSeed;
+    this.#accountSeed = accountSeed;
     if (!(this.#cryptSkey instanceof Uint8Array)) {
       console.warn('Crypt key not found in vault, storage slots will not open');
     }
@@ -1126,6 +1383,8 @@ export class EncryptionManagerPQ extends EventTarget {
 
   #activateSession(userHash, identity) {
     this.#bootstrapUserHash = null;
+    this.#identityCard = Promise.resolve({ state: 'none' });
+    this.#identityCardNow = { userHash, state: 'none' };
     this.#currentUserHash = userHash;
     this.#leftIdentities.delete(userHash);
     this.#returnedAfterReload = false;
@@ -1155,6 +1414,12 @@ export class EncryptionManagerPQ extends EventTarget {
     // Writes queued before a reload/crash can replay now that the signing key
     // is available again. Background: a slow drain must not delay login.
     this.#startOutboxDrain();
+    // Background as well, in this order on the account's persona queue: the
+    // keyring copy in the vault is reconciled with the server's keyring, then
+    // the identity's v1 personas move into its keyring.
+    this.#startKeyringCopy();
+    this.#startKeyringSnapshot();
+    this.#startPersonaMigration();
   }
 
   #dropNotes() {
@@ -1185,8 +1450,8 @@ export class EncryptionManagerPQ extends EventTarget {
   #derivedSigner(userHash, signer) {
     if (signer.kind === 'persona') {
       return {
-        userHash: this.#personaUserHash(userHash, signer.index),
-        signingKey: async () => this.#withPersona(userHash, signer.index, (persona) => persona.signSkey.slice()),
+        userHash: this.#personaUserHash(userHash, signer.index, signer.version ?? 1),
+        signingKey: async () => this.#withPersona(userHash, signer.index, (persona) => persona.signSkey.slice(), signer.version ?? 1),
       };
     }
     const notes = this.#openNotes(userHash);
@@ -1292,7 +1557,7 @@ export class EncryptionManagerPQ extends EventTarget {
     // A copy: the card stays the identity it was made for, whatever becomes of the caller's object.
     /** @type {import('@/lib/data/sessionIdentities').DerivedSigner} */
     const signer = given.kind === 'notes' ? { kind: 'notes' }
-      : given.kind === 'persona' ? { kind: 'persona', index: given.index }
+      : given.kind === 'persona' ? personaSigner(given.index, given.version)
         : { kind: 'note-peer', noteId: given.noteId };
     const account = this.#currentUserHash;
     return {
@@ -1301,7 +1566,7 @@ export class EncryptionManagerPQ extends EventTarget {
       // Signed when asked, and only while its account is open.
       row: (ownerTimestamp) => {
         if (signer.kind === 'persona') {
-          return this.#withPersona(account, signer.index, (persona) => signedUserCard({ ...persona, cardName: name }, ownerTimestamp, name));
+          return this.#withPersona(account, signer.index, (persona) => signedUserCard({ ...persona, cardName: name }, ownerTimestamp, name), signer.version ?? 1);
         }
         const open = this.#openNotes(account);
         if (signer.kind === 'notes') return signedUserCard(open.identity, ownerTimestamp);
@@ -1341,6 +1606,7 @@ export class EncryptionManagerPQ extends EventTarget {
     this.#evmSkey = null;
     this.#contactSkey = null;
     this.#metaSeed = null;
+    this.#accountSeed = null;
     this.#lockCurrentVault();
     this.#bootstrapUserHash = null;
     this.#dropNotes();
@@ -1501,6 +1767,7 @@ export class EncryptionManagerPQ extends EventTarget {
     this.#sessionEnded?.abort();
     this.#sessionEnded = null;
     this.#stopOutboxDrain();
+    holdWrites(null);
     this.#dropNotes();
     setStorageJsonCodec(null);
     this.#wipeSessionKeys();
@@ -1528,6 +1795,7 @@ export class EncryptionManagerPQ extends EventTarget {
     this.#evmSkey = null;
     this.#contactSkey = null;
     this.#metaSeed = null;
+    this.#accountSeed = null;
   }
 
   // ---------- identities of the person's set ----------
@@ -1558,7 +1826,12 @@ export class EncryptionManagerPQ extends EventTarget {
     return next;
   }
 
-  async #activateIdentity(given, keys) {
+  // `offline`: an added account of the master `offline.owner`, which may open
+  // without the live card check when that check cannot be completed and
+  // `offline.proven()` finds a card this server confirmed (#provenOfflineCard).
+  // Nothing is then published or marked accepted, and the identity's writes
+  // are held until the check passes once the server answers (#checkCardOnReconnect).
+  async #activateIdentity(given, keys, { offline = null } = {}) {
     const vault = this.#currentVault;
     const master = this.#masterUserHash;
     if (!vault || !master || !this.isAuth) throw new Error('Sign in to your account before switching identities.');
@@ -1585,9 +1858,16 @@ export class EncryptionManagerPQ extends EventTarget {
       startLeaderElection(userHash, () => {});
       // The card check of sign-in: an identity new to this server publishes
       // its card here before anything is written as it.
-      const published = await this.#passBootstrapCard(userHash, { mode: 'sign-in', card, deferDelivery: true });
+      let published;
+      try {
+        published = await this.#passBootstrapCard(userHash, { mode: 'sign-in', card, deferDelivery: true });
+      } catch (e) {
+        if (!offline || !(e instanceof CardAuthoringBlockedError) || e.reason !== 'shape_unavailable' || !(await offline.proven())) throw e;
+        published = 'offline';
+      }
       if (!ours()) throw new SessionFencedError('The account was closed or signed in again while the identity was opening.');
       if (published === 'deferred') throw new LoginDeferredError(userHash);
+      if (published === 'offline') holdWrites(userHash);
     } catch (e) {
       if (this.#bootstrapUserHash === userHash) {
         stopDrainLoop();
@@ -1609,6 +1889,7 @@ export class EncryptionManagerPQ extends EventTarget {
     }
     this.#activateSession(userHash, card);
     markIdentityActive(master, userHash);
+    if (offline) this.#checkCardOnReconnect(userHash, card, offline.owner);
     return { ...card };
   }
 
@@ -1685,17 +1966,20 @@ export class EncryptionManagerPQ extends EventTarget {
 
   // ---------- personas (task-subaccounts-client.md § Personas) ----------
   //
-  // Derived from the master's keys and an index, and listed in its
-  // `personas` slot. No persona key is kept: each use derives what it needs
-  // and wipes it. The slot is written, and a new persona's card published,
-  // only while the master is the active identity.
+  // Derived from the master's keys and an index. A v1 persona is listed in
+  // the master's `personas` slot (or moved into its keyring); a v2 persona,
+  // which has a seed of its own, is kept in its keyring with its full keys.
+  // Both share one index space. No persona key is kept in the session: each
+  // use derives what it needs and wipes it. The slot and keyring are written,
+  // and a new persona's card published, only while the master is active.
 
-  // The personas of `account`, the open session's, derived from its keys.
-  #withPersonaFamily(account, use) {
+  // The personas of `account`, the open session's, of derivation `version`, derived from its keys.
+  #withPersonaFamily(account, use, version = 1) {
     if (!account || this.#currentUserHash !== account || !(this.#signSkey instanceof Uint8Array) || !(this.#cryptSkey instanceof Uint8Array)) {
       throw new VaultLockedError('a persona needs its account open on this device');
     }
-    const family = accountPersonas({ signSkey: this.#signSkey, cryptSkey: this.#cryptSkey });
+    const parent = { signSkey: this.#signSkey, cryptSkey: this.#cryptSkey };
+    const family = version === 2 ? accountPersonasV2(parent) : accountPersonas(parent);
     try {
       return use(family);
     } finally {
@@ -1703,19 +1987,20 @@ export class EncryptionManagerPQ extends EventTarget {
     }
   }
 
-  #personaUserHash(account, index) {
-    return this.#withPersonaFamily(account, (family) => family.userHash(index));
+  #personaUserHash(account, index, version = 1) {
+    return this.#withPersonaFamily(account, (family) => family.userHash(index), version);
   }
 
-  #withPersona(account, index, use) {
+  #withPersona(account, index, use, version = 1) {
     return this.#withPersonaFamily(account, (family) => {
       const persona = family.persona(index);
       try {
         return use(persona);
       } finally {
-        wipePersona(persona);
+        if (version === 2) wipePersonaV2(persona);
+        else wipePersona(persona);
       }
-    });
+    }, version);
   }
 
   // The master's open session for a persona operation, and its fence.
@@ -1738,10 +2023,10 @@ export class EncryptionManagerPQ extends EventTarget {
     return next;
   }
 
-  /** The user_hash of the open master's persona `index`. */
-  personaUserHash(index) {
+  /** The user_hash of the open master's persona `index` of derivation `version` (v1 when not given). */
+  personaUserHash(index, version = 1) {
     const { owner } = this.#masterPersonaSession('persona');
-    return this.#personaUserHash(owner, index);
+    return this.#personaUserHash(owner, index, version === 2 ? 2 : 1);
   }
 
   /**
@@ -1765,7 +2050,12 @@ export class EncryptionManagerPQ extends EventTarget {
       throw new Error(`The ${name} slot cannot be read (${address.reason ?? 'it does not decrypt'}); nothing was changed`, { cause: address.error });
     }
     if (address.kind === 'none') return { kind: 'absent' };
-    const slot = await this.#provenSlotRow(owner, address.uuid, assertCurrent);
+    // A keyring row of this device's that the server refused for good holds
+    // an entry no server revision has: it is read as the server's revision,
+    // never listed or opened (its outbox entry keeps the refusal).
+    const refused = name === KEYRING_SLOT && (await this.#keyringRowState(owner, address.uuid)) === 'refused';
+    assertCurrent();
+    const slot = await this.#provenSlotRow(owner, address.uuid, assertCurrent, { serverOnly: refused });
     if (slot.state === 'unavailable') return { kind: 'unavailable', reason: `the ${name} slot: ${slot.reason}` };
     if (slot.state === 'absent') return { kind: 'absent' };
     const value = await this.#decryptJson(slot.row.value_b64);
@@ -1774,13 +2064,14 @@ export class EncryptionManagerPQ extends EventTarget {
   }
 
   /**
-   * Creates a persona named `name`: at the lowest index free in both the
-   * slot and the server's cards, its card published through the owner check
-   * derived cards pass, then its entry saved in the slot. Online only. A
-   * creation stopped part way is finished by the next call, which then
-   * returns that persona (`resumed`) instead of making another. Resolves with
-   * `card`: 'published', or 'awaiting' while it waits in the outbox (for the
-   * server's owner, say).
+   * Creates a persona named `name`: a persona v2, at the lowest index free in
+   * the slot, the keyring and the server's cards of both versions, its card
+   * published through the owner check derived cards pass, then kept in the
+   * keyring with its full keys and seed. Online only. A creation stopped part
+   * way is finished by the next call, with the version, index and identity it
+   * began with (an unversioned one is v1), which then returns that persona
+   * (`resumed`) instead of making another. Resolves with `card`: 'published',
+   * or 'awaiting' while it waits in the outbox (for the server's owner, say).
    */
   createPersona(name) {
     const label = String(name ?? '').trim();
@@ -1797,43 +2088,49 @@ export class EncryptionManagerPQ extends EventTarget {
     const pending = (await kvGet(this.#pendingPersonaKey(owner))) ?? null;
     assertCurrent();
     if (pending) return { ...(await this.#runPersonaCreation(owner, pending, assertCurrent)), resumed: true };
-    const start = { name, created_at: Math.floor(Date.now() / 1000) };
+    const start = { name, created_at: Math.floor(Date.now() / 1000), version: 2 };
     return { ...(await this.#runPersonaCreation(owner, start, assertCurrent)), resumed: false };
   }
 
   // Runs a creation until the server's verified card shows whose its index
   // is. Its marker stays until then: a creation that waits in the outbox, for
   // the server's owner say, or that stops part way, is taken up again by the
-  // next creation or list read. Only a card shown to be this creation's makes
-  // a slot entry; an index another device claimed stays that device's
-  // persona, and this creation goes on, under its own name, at a free index.
+  // next creation or list read, with its own version (a marker without one is
+  // a v1 creation's). Only a card shown to be this creation's makes an entry:
+  // a v1 one in the slot, a v2 one in the keyring. An index another device
+  // claimed stays that device's persona, and this creation goes on, under its
+  // own name, at a free index.
   async #runPersonaCreation(owner, start, assertCurrent) {
     const pendingKey = this.#pendingPersonaKey(owner);
-    const slot = await this.readPersonasSlot();
-    assertCurrent();
-    if (slot.kind === 'unavailable') throw new PersonaReadUnavailableError('the personas list', slot.reason);
-    const skipped = new Set(slot.kind === 'found' ? slot.entries.keys() : []);
-    const userHashOf = (index) => this.#personaUserHash(owner, index);
+    const version = start.version === 2 ? 2 : 1;
+    const listing = await this.#personaListing(owner, assertCurrent);
+    if (listing.kind === 'unavailable') throw new PersonaReadUnavailableError('the personas list', listing.reason);
+    // One index space: an index the slot lists or the keyring holds stays taken,
+    // and one with a card of either version on the server is not free.
+    const skipped = new Set([...listing.personas.keys(), ...listing.reserved]);
+    const userHashesOf = (index) => PERSONA_VERSIONS.map((v) => this.#personaUserHash(owner, index, v));
     let pending = start.row ? start : null;
     for (let attempt = 0; attempt < MAX_PERSONA_CLAIMS; attempt++) {
       if (!pending) {
-        const index = await lowestFreeIndex(skipped, userHashOf, readServerCard);
+        const index = await lowestFreeIndex(skipped, userHashesOf, readServerCard);
         assertCurrent();
-        const row = this.derivedCard({ kind: 'persona', index }, { name: start.name }).row(nextOwnerTimestamp());
-        pending = { index, name: start.name, created_at: start.created_at, row };
+        const row = this.derivedCard(personaSigner(index, version), { name: start.name }).row(nextOwnerTimestamp());
+        pending = { index, ...(version === 2 ? { version } : {}), name: start.name, created_at: start.created_at, row };
         // Replaces a marker for an index lost to another device: until here, that one stood.
         await kvSet(pendingKey, pending, owner);
         assertCurrent();
       }
-      const claim = await this.#claimPersonaCard(owner, pending, assertCurrent);
-      const made = { index: pending.index, userHash: pending.row.user_hash, name: pending.name, created_at: pending.created_at };
+      // Listed under another identity: another device's, or the other version's.
+      const listedOther = listing.personas.get(pending.index);
+      const claim = await this.#claimPersonaCard(owner, pending, version, assertCurrent, !!listedOther && listedOther.userHash !== pending.row.user_hash);
+      const made = { index: pending.index, version, userHash: pending.row.user_hash, name: pending.name, created_at: pending.created_at };
       if (claim === 'taken') {
         skipped.add(pending.index);
         pending = null;
         continue;
       }
       if (claim === 'awaiting') return { ...made, card: 'awaiting', slot: 'pending' };
-      const saved = await this.saveSlotJson(PERSONAS_SLOT, personasPatch({ [made.index]: { name: made.name, created_at: made.created_at } }));
+      const saved = await this.#keepNewPersona(owner, pending, version, assertCurrent);
       assertCurrent();
       await kvDelete(pendingKey);
       return { ...made, card: 'published', slot: saved.status };
@@ -1841,12 +2138,51 @@ export class EncryptionManagerPQ extends EventTarget {
     throw new Error('No free persona index could be claimed; try again.');
   }
 
+  // A new persona's keyring entry, once its card is the server's: its full
+  // keys (a v2 one's seed among them), checked against that card, under its
+  // lineage of `version`. Added only where the keyring has no entry for it
+  // and has not recorded its index, so a resumed creation never overwrites or
+  // brings back what another write left. A v1 one — a creation begun before
+  // v2, resumed — is recorded as moved with it (#keepV1Personas): the legacy
+  // slot is never written.
+  async #keepNewPersona(owner, pending, version, assertCurrent) {
+    const entry = this.#withPersona(owner, pending.index, (persona) => personaKeyringEntry(
+      persona, pending.index, { name: pending.name, created_at: pending.created_at }, { row: pending.row, verified: true }, version,
+    ), version);
+    if (!entry) throw new Error('The new persona\'s card does not carry its keys; nothing was kept.');
+    if (version === 1) return this.#keepV1Personas({ [pending.row.user_hash]: entry }, assertCurrent);
+    const saved = await this.saveSlotJson(KEYRING_SLOT, personaMigrationPatch({ [pending.row.user_hash]: entry }));
+    assertCurrent();
+    return saved;
+  }
+
+  // v1 persona entries (a resumed v1 creation, v1 personas recovered from
+  // their cards) written to the keyring and recorded as moved, in one write:
+  // each entry only where the base it lands on has no entry under its
+  // user_hash (a detached one's null included), no tombstone of it, and no
+  // recorded move of its index; its move recorded with it. A v1 index's
+  // record names the v1 user_hash it derives, so recording it over a present
+  // entry or a recorded detach says what those already say.
+  async #keepV1Personas(entries, assertCurrent) {
+    const moved = {};
+    const guards = {};
+    for (const [userHash, entry] of Object.entries(entries)) {
+      moved[entry.persona.index] = userHash;
+      guards[userHash] = { [PERSONA_MIGRATION]: String(entry.persona.index), [KEYRING_DETACHED]: userHash };
+    }
+    const saved = await this.saveSlotJson(KEYRING_SLOT, { ...keyringPatch(entries, moved), [INSERT_ONLY]: { entries: guards } });
+    assertCurrent();
+    return saved;
+  }
+
   // Whether the card the pending creation signed is the server's: 'ours'
   // once the server holds it, verified; 'taken' when it holds any other row
-  // for the index, and then this creation's queued card is dropped;
-  // 'awaiting' while it holds none and ours waits in the outbox.
-  async #claimPersonaCard(owner, pending, assertCurrent) {
-    const signer = { kind: 'persona', index: pending.index };
+  // for the index — or, before ours has landed, when the index is claimed
+  // under the other version (a card of it, or a listing, `listedOther`) —
+  // and then this creation's queued card is dropped; 'awaiting' while it
+  // holds none and ours waits in the outbox.
+  async #claimPersonaCard(owner, pending, version, assertCurrent, listedOther = false) {
+    const signer = personaSigner(pending.index, version);
     const userHash = pending.row.user_hash;
     const dropQueued = async () => {
       for (const entry of await pendingCardWrites(owner, userHash)) await discardEntry(entry.id);
@@ -1862,6 +2198,21 @@ export class EncryptionManagerPQ extends EventTarget {
     };
     const before = await onServer();
     if (before !== 'absent') return before;
+    // One index space: a claim of the other version, made while this creation
+    // waited, keeps the index; ours goes out at a free one instead.
+    if (listedOther) {
+      await dropQueued();
+      return 'taken';
+    }
+    for (const other of PERSONA_VERSIONS.filter((v) => v !== version)) {
+      const card = await readServerCard(this.#personaUserHash(owner, pending.index, other));
+      assertCurrent();
+      if (card.kind === 'unavailable') throw new PersonaReadUnavailableError(`the card of persona ${pending.index}`, card.error);
+      if (card.kind === 'found') {
+        await dropQueued();
+        return 'taken';
+      }
+    }
     if ((await pendingCardWrites(owner, userHash)).length) return 'awaiting';
     assertCurrent();
     const handle = await sendMutationsAndAwaitShape(
@@ -1882,14 +2233,58 @@ export class EncryptionManagerPQ extends EventTarget {
     return after;
   }
 
-  /** Renames persona `index`: its public card and its slot entry, card first. */
-  renamePersona(index, name) {
+  /**
+   * The master's personas of both versions, by index: those its legacy slot
+   * lists (v1), and those its keyring holds under a lineage its keys derive
+   * (moved v1, and v2). A v1 persona in both is listed as the keyring has it
+   * once its move is confirmed (recorded in persona_migration under its
+   * user_hash), and as the slot has it until then.
+   * `reserved`: the indexes the keyring holds, entries and recorded indexes alike.
+   */
+  async #personaListing(owner, assertCurrent) {
+    const legacy = await this.readPersonasSlot();
+    assertCurrent();
+    if (legacy.kind === 'unavailable') return { kind: 'unavailable', reason: legacy.reason };
+    const slot = await this.#readPersonaKeyring(owner, assertCurrent);
+    if (slot.kind === 'unavailable') return { kind: 'unavailable', reason: slot.reason };
+    const record = slot.kind === 'found' ? slot.value : null;
+    // The legacy slot and the keyring read as the set walk reads them
+    // (listAccountPersonas): a recorded move is listed from the keyring, and
+    // one recorded whose entry is gone since — removed, or detached — ends the
+    // persona (movedPersonaEnded), its index still reserved. A move written
+    // but not recorded yet is listed here from the legacy slot, where the set
+    // walk lists it from its entry: the contract names no rule for it.
+    const list = listAccountPersonas({
+      legacy: legacy.kind === 'found' ? legacy.entries : null,
+      entries: this.#ownerKeyring(owner, record).entries,
+      record,
+      v1Hash: (index) => this.#personaUserHash(owner, index),
+      unrecordedMove: 'legacy',
+    });
+    const view = ({ index, version, userHash, name, created_at, hidden, legacy: listed, entry }) => ({
+      index, version, userHash, name, created_at, ...(hidden ? { hidden: true } : {}), legacy: listed, entry,
+    });
+    // Two identities at one index (a v1 and a v2 persona whose cards both
+    // landed): `personas` holds one per index, as rename, hide and creation
+    // read it; `alongside` the others, so the list shows both.
+    const personas = new Map([...list.byIndex].map(([index, userHash]) => [index, view(list.personas.get(userHash))]));
+    const alongside = [...list.personas.values()].filter((persona) => list.byIndex.get(persona.index) !== persona.userHash).map(view);
+    return { kind: 'read', legacyKind: legacy.kind, keyringKind: slot.kind, personas, alongside, reserved: list.reserved };
+  }
+
+  /**
+   * Renames the persona with user hash `userHash`: its public card, then its
+   * slot entry and keyring entry. By user hash, so a v1 and a v2 persona at
+   * one index are each their own target.
+   */
+  renamePersona(userHash, name) {
     const label = String(name ?? '').trim();
     if (!label) throw new Error('A persona needs a name.');
     const { owner, assertCurrent } = this.#masterPersonaSession('persona rename');
     return this.#personaWork(owner, async () => {
-      const entry = await this.#listedPersona(index, assertCurrent);
-      const signer = { kind: 'persona', index };
+      const persona = await this.#listedPersona(owner, userHash, assertCurrent);
+      const { index } = persona;
+      const signer = personaSigner(index, persona.version);
       const handle = await sendMutationsAndAwaitShape(
         [rowMutation('user_cards', this.derivedCard(signer, { name: label }).row(nextOwnerTimestamp()), 'update')],
         this.#signingKeyOf(owner),
@@ -1900,61 +2295,131 @@ export class EncryptionManagerPQ extends EventTarget {
         if (outcome.kind !== 'accepted') throw new Error(`The persona's new name was not accepted: ${outcome.kind === 'rejected' ? outcome.error : outcome.kind}`);
       }
       assertCurrent();
-      await this.saveSlotJson(PERSONAS_SLOT, personasPatch({ [index]: { ...entry, name: label } }));
-      assertCurrent();
-      return { index, ...entry, name: label, card: handle.held ? 'awaiting' : 'published' };
+      if (persona.legacy) {
+        await this.saveSlotJson(PERSONAS_SLOT, personasPatch({ [index]: { ...persona.legacy, name: label } }));
+        assertCurrent();
+      }
+      await this.#followKeptPersona(owner, persona, (kept) => ({ ...kept, label }), assertCurrent);
+      return {
+        index, version: persona.version, userHash: persona.userHash, name: label, created_at: persona.created_at, ...(persona.hidden ? { hidden: true } : {}),
+        card: handle.held ? 'awaiting' : 'published',
+      };
     });
   }
 
-  /** Hides persona `index` from the switcher, or shows it again; its index stays taken. */
-  setPersonaHidden(index, hidden) {
+  /** Hides the persona with user hash `userHash` from the switcher, or shows it again; its index stays taken. */
+  setPersonaHidden(userHash, hidden) {
     const { owner, assertCurrent } = this.#masterPersonaSession('persona visibility');
     return this.#personaWork(owner, async () => {
-      const entry = await this.#listedPersona(index, assertCurrent);
-      const next = { name: entry.name, created_at: entry.created_at, ...(hidden ? { hidden: true } : {}) };
-      await this.saveSlotJson(PERSONAS_SLOT, personasPatch({ [index]: next }));
-      assertCurrent();
-      return { index, ...next };
+      const persona = await this.#listedPersona(owner, userHash, assertCurrent);
+      const { index } = persona;
+      if (persona.legacy) {
+        const next = { name: persona.legacy.name, created_at: persona.legacy.created_at, ...(hidden ? { hidden: true } : {}) };
+        await this.saveSlotJson(PERSONAS_SLOT, personasPatch({ [index]: next }));
+        assertCurrent();
+      }
+      await this.#followKeptPersona(owner, persona, (kept) => ({
+        ...kept, persona: { index, ...(kept.persona.version === 2 ? { version: 2 } : {}), ...(hidden ? { hidden: true } : {}) },
+      }), assertCurrent);
+      return { index, version: persona.version, userHash: persona.userHash, name: persona.name, created_at: persona.created_at, ...(hidden ? { hidden: true } : {}) };
     });
   }
 
-  async #listedPersona(index, assertCurrent) {
-    const slot = await this.readPersonasSlot();
+  // The listed persona with user hash `userHash`: of those one per index, or
+  // of those kept alongside them at an index another version also holds.
+  async #listedPersona(owner, userHash, assertCurrent) {
+    const listing = await this.#personaListing(owner, assertCurrent);
+    if (listing.kind === 'unavailable') throw new PersonaReadUnavailableError('the personas list', listing.reason);
+    const persona = [...listing.personas.values(), ...listing.alongside].find((p) => p.userHash === userHash);
+    if (!persona) throw new Error('This persona is not in the list.');
+    return persona;
+  }
+
+  // Persona `persona`'s keyring entry, if it has one, follows an edit: read
+  // again, and changed only while it is still that persona's of that version.
+  async #followKeptPersona(owner, persona, change, assertCurrent) {
+    const slot = await this.#readProvenSlotJson(KEYRING_SLOT, owner, assertCurrent);
+    if (slot.kind !== 'found') return;
+    const entry = this.#ownerKeyring(owner, slot.value).entries.get(persona.userHash);
+    if (entry?.persona?.index !== persona.index || personaVersionOf(entry.persona) !== persona.version) return;
+    await this.saveSlotJson(KEYRING_SLOT, keyringPatch({ [persona.userHash]: change(entry) }));
     assertCurrent();
-    if (slot.kind === 'unavailable') throw new PersonaReadUnavailableError('the personas list', slot.reason);
-    const entry = slot.kind === 'found' ? slot.entries.get(index) : undefined;
-    if (!entry) throw new Error(`Persona ${index} is not in the list.`);
-    return entry;
   }
 
   /**
-   * The master's personas: its slot's entries, or, when the slot is proven
-   * absent, those its cards give back (scanPersonaCards). A scan that ends
-   * on the absences writes what it found to the slot; one a read cut short
-   * writes nothing and says so (`complete: false`). A creation still pending
-   * is taken up first (#runPersonaCreation); while it waits, it is returned
-   * as `pending`, not listed.
+   * The master's personas of both versions (#personaListing). Their cards
+   * give back (scanPersonaCardsByVersion) what no slot holds when nothing
+   * lists or holds any, or when the keyring is proven missing (a keyring that
+   * cannot be read is never taken for one): v1 personas, when the legacy slot
+   * is missing too, to the keyring with their keys, recorded as moved
+   * (#keepV1Personas); v2 ones to the keyring with their keys. What
+   * the legacy slot lists stays as it lists it, name and hidden state. A scan
+   * that ends on the absences writes what it found, each keyring entry only
+   * where the keyring has none for it and has not recorded its index; one a
+   * read cut short writes nothing and says so (`complete: false`). A creation
+   * still pending is taken up first (#runPersonaCreation); while it waits, it
+   * is returned as `pending`, not listed.
    */
   loadPersonas() {
     const { owner, assertCurrent } = this.#masterPersonaSession('personas');
     return this.#personaWork(owner, async () => {
       const pending = await this.#settlePendingPersona(owner, assertCurrent);
-      const slot = await this.readPersonasSlot();
-      assertCurrent();
-      if (slot.kind === 'unavailable') return { state: 'unavailable', reason: slot.reason, personas: [], pending };
-      const userHashOf = (index) => this.#personaUserHash(owner, index);
-      const listed = (entries) => [...entries].map(([index, entry]) => ({ index, userHash: userHashOf(index), ...entry }));
-      if (slot.kind === 'found') return { state: 'listed', personas: listed(slot.entries), pending };
-      const scan = await scanPersonaCards(userHashOf, readServerCard);
-      assertCurrent();
-      const at = Math.floor(Date.now() / 1000);
-      const entries = new Map([...scan.found].map(([index, name]) => [index, { name, created_at: at }]));
-      if (scan.complete && entries.size) {
-        await this.saveSlotJson(PERSONAS_SLOT, personasPatch(Object.fromEntries(entries)));
+      const listing = await this.#personaListing(owner, assertCurrent);
+      if (listing.kind === 'unavailable') return { state: 'unavailable', reason: listing.reason, personas: [], pending };
+      const view = ({ index, version, userHash, name, created_at, hidden }) => ({ index, version, userHash, name, created_at, ...(hidden ? { hidden: true } : {}) });
+      const listed = [...listing.personas.values(), ...listing.alongside].map(view);
+      const keyringMissing = listing.keyringKind === 'absent';
+      if (!keyringMissing && (listing.legacyKind === 'found' || listing.personas.size || listing.reserved.size)) {
+        return { state: 'listed', personas: listed, pending };
+      }
+      const listedHashes = new Set([...listing.personas.values(), ...listing.alongside].map((p) => p.userHash));
+      const { kept, keptV1, found, complete } = await this.#recoverPersonaCards(owner, listedHashes, listing.legacyKind === 'found', assertCurrent);
+      if (complete && Object.keys(keptV1).length) await this.#keepV1Personas(keptV1, assertCurrent);
+      if (complete && Object.keys(kept).length) {
+        // Written back where nothing of them stands, as a keyring copy is: no
+        // entry (a detach's null included) and no tombstone. v2 personas, so
+        // not guarded by `persona_migration`, which records v1 moves: a v1
+        // persona moved from the same index does not hold one back.
+        await this.saveSlotJson(KEYRING_SLOT, keyringRestorePatch(kept));
         assertCurrent();
       }
-      return { state: scan.complete ? 'recovered' : 'incomplete', personas: listed(entries), pending };
+      return { state: complete ? 'recovered' : 'incomplete', personas: [...listed, ...found], pending };
     });
+  }
+
+  // What the master's persona cards give back (scanPersonaCardsByVersion)
+  // for the personas `listedHashes` (a set of user hashes) does not hold, as
+  // keyring entries with their keys, by user hash: v2 personas (`kept`), and
+  // v1 ones (`keptV1`) unless `legacyFound` — the legacy slot, where it
+  // survives, is the list of v1 personas its migration moves. Writes nothing;
+  // `complete` is false when a read was cut short. The card of a listed
+  // persona is not read: it counts as taken, so a card the server cannot give
+  // now does not hold up the rest. The other version of its index is a persona
+  // of its own, and is read.
+  async #recoverPersonaCards(owner, listedHashes, legacyFound, assertCurrent) {
+    const readCard = (userHash) => (listedHashes.has(userHash) ? Promise.resolve({ kind: 'found', verified: false, row: {} }) : readServerCard(userHash));
+    const scan = await scanPersonaCardsByVersion((index, version) => this.#personaUserHash(owner, index, version), readCard);
+    assertCurrent();
+    const at = Math.floor(Date.now() / 1000);
+    const kept = {};
+    const keptV1 = {};
+    const found = [];
+    let complete = scan.complete;
+    for (const { index, name, version } of scan.found) {
+      const userHash = this.#personaUserHash(owner, index, version);
+      if (listedHashes.has(userHash) || (version === 1 && legacyFound)) continue;
+      const card = await readServerCard(userHash);
+      assertCurrent();
+      if (card.kind !== 'found') {
+        complete = false;
+        continue;
+      }
+      const entry = this.#withPersona(owner, index, (persona) => personaKeyringEntry(persona, index, { name, created_at: at }, card, version), version);
+      if (!entry) continue;
+      (version === 1 ? keptV1 : kept)[userHash] = entry;
+      found.push({ index, version, userHash, name, created_at: at });
+    }
+    return { kept, keptV1, found, complete };
   }
 
   // The creation still pending, if any, taken up: null once it is done (or
@@ -1969,17 +2434,21 @@ export class EncryptionManagerPQ extends EventTarget {
       return made.card === 'awaiting' ? made : null;
     } catch (e) {
       if (!(e instanceof PersonaReadUnavailableError)) throw e;
-      return { index: pending.index, userHash: pending.row.user_hash, name: pending.name, created_at: pending.created_at, card: 'unconfirmed' };
+      return {
+        index: pending.index, version: pending.version === 2 ? 2 : 1, userHash: pending.row.user_hash, name: pending.name, created_at: pending.created_at,
+        card: 'unconfirmed',
+      };
     }
   }
 
   /**
-   * Makes the master's persona `index` the active identity (activateIdentity),
-   * from whichever identity is active: its keys are derived from the master's
-   * open vault. Its card must be on the server already — activation would
-   * otherwise publish it as the persona itself, past the owner check.
+   * Makes the master's persona `index` of derivation `version` (v1 when not
+   * given) the active identity (activateIdentity), from whichever identity is
+   * active: its keys, a v2 persona's seed among them, are derived from the
+   * master's open vault. Its card must be on the server already — activation
+   * would otherwise publish it as the persona itself, past the owner check.
    */
-  activatePersona(index, name) {
+  activatePersona(index, name, version = 1) {
     return this.#serialized(async () => {
       const vault = this.#currentVault;
       const master = this.#masterUserHash;
@@ -1995,9 +2464,20 @@ export class EncryptionManagerPQ extends EventTarget {
       try {
         stillOurs();
         if (!masterCard || !this.#signKeyMatchesIdentity(parent.signSkey, masterCard)) throw new SessionFencedError('The account changed while the persona was opening.');
-        const persona = derivePersona({ signSkey: parent.signSkey, cryptSkey: parent.cryptSkey }, index);
+        const parentKeys = { signSkey: parent.signSkey, cryptSkey: parent.cryptSkey };
+        const persona = version === 2 ? derivePersonaV2(parentKeys, index) : derivePersona(parentKeys, index);
         try {
           const identity = { ...cardKeyFields(persona), name: String(name ?? '') };
+          // A v1 persona opens only on a keyring proven to be there or proven
+          // absent, and not when its move ended there (#personaListing's rule).
+          if (version !== 2) {
+            const keyring = await this.#masterKeyringForActivation(master, masterCard, parentKeys);
+            if (keyring.kind === 'unavailable') throw new KeyringRefusedError('unavailable', 'Your personas cannot be read now. Nothing was changed. Try again when you are online.');
+            if (keyring.kind === 'found' && movedPersonaEnded(keyring.record, index, identity.user_hash)) {
+              throw new KeyringRefusedError('unavailable', 'This identity is not in your set now, or cannot be read.');
+            }
+          }
+          stillOurs();
           const card = await readServerCard(identity.user_hash);
           stillOurs();
           if (card.kind === 'unavailable') throw new PersonaReadUnavailableError(`the card of persona ${index}`, card.error);
@@ -2010,15 +2490,52 @@ export class EncryptionManagerPQ extends EventTarget {
             contact_skey: bytesToHex(persona.contactSkey),
             evm_skey: bytesToHex(persona.evmSkey),
             meta_seed: bytesToHex(persona.metaSeed),
+            ...(version === 2 ? { account_seed: bytesToHex(persona.accountSeed) } : {}),
           });
         } finally {
-          wipePersona(persona);
+          if (version === 2) wipePersonaV2(persona);
+          else wipePersona(persona);
         }
       } finally {
         parent.signSkey?.fill?.(0);
         parent.cryptSkey?.fill?.(0);
       }
     });
+  }
+
+  // `master`'s keyring, for opening one of its v1 personas: `found` with the
+  // record, `absent` when proven to be none, `unavailable` otherwise (not
+  // read, not verified, not decrypted, or not yet settled). With the master
+  // active, the sign-in's reconciliation, which may be writing a lost keyring
+  // back from the vault copy, is waited for first — safe here, off the
+  // persona queue it runs on, as activateKeyringAccount waits for it — and
+  // the keyring is then read as this device can prove it (#personaListing's
+  // basis); an absence counts only after a reconciliation that settled. From
+  // another identity the master's slots are read as the set walk reads an
+  // account (#readAccountSlots), with copies of the master's keys.
+  async #masterKeyringForActivation(master, masterCard, parentKeys) {
+    const unavailable = { kind: 'unavailable' };
+    if (this.#currentUserHash === master) {
+      try {
+        const assertCurrent = this.#sessionFence('persona activation');
+        const reconciled = await this.#keyringCopy;
+        assertCurrent();
+        const slot = await this.#readProvenSlotJson(KEYRING_SLOT, master, assertCurrent);
+        if (slot.kind === 'found') return { kind: 'found', record: slot.value };
+        if (slot.kind === 'absent' && ['complete', 'pending', 'none'].includes(reconciled?.state)) return { kind: 'absent' };
+        return unavailable;
+      } catch {
+        return unavailable;
+      }
+    }
+    const source = { userHash: master, name: masterCard.name ?? '', signSkey: parentKeys.signSkey.slice(), cryptSkey: parentKeys.cryptSkey.slice(), signPkey: masterCard.sign_pkey ?? '' };
+    try {
+      const slots = await this.#readAccountSlots(source);
+      if (slots.kind !== 'read') return unavailable;
+      return slots.keyring ? { kind: 'found', record: slots.keyring.record } : { kind: 'absent' };
+    } finally {
+      wipeSource(source);
+    }
   }
 
   // ---------- keyring (task-subaccounts-client.md § Added accounts: the keyring) ----------
@@ -2030,14 +2547,711 @@ export class EncryptionManagerPQ extends EventTarget {
   // KeyringViews, which hold none. The slot is written only while the master
   // is active, and an added account's own vault and passkey are never touched.
 
-  /** The master's added accounts as the switcher shows them: no keys; a damaged one says why. */
+  /**
+   * The master's added accounts as the switcher shows them: no keys; a damaged
+   * one says why. Its own personas moved into the keyring are listed as
+   * personas, not here; an entry whose persona index does not derive its
+   * user_hash is listed here as damaged.
+   */
   listKeyring() {
     const { owner, assertCurrent } = this.#masterPersonaSession('keyring');
     return this.#personaWork(owner, async () => {
-      const slot = await this.#readProvenSlotJson(KEYRING_SLOT, owner, assertCurrent);
+      const slot = await this.#masterKeyringRecord(owner, assertCurrent);
       if (slot.kind === 'unavailable') return { state: 'unavailable', reason: slot.reason, accounts: [] };
-      return { state: 'listed', accounts: slot.kind === 'found' ? readKeyring(slot.value).views : [] };
+      const views = slot.kind === 'found' ? this.#ownerKeyring(owner, slot.value).views : [];
+      const accounts = [];
+      for (const { persona, ...view } of views) {
+        if (persona && this.#personaUserHash(owner, persona.index, personaVersionOf(persona)) === view.userHash) continue;
+        accounts.push(view);
+      }
+      return { state: 'listed', accounts };
     });
+  }
+
+  // `owner`'s keyring record, read with the lineage check only its keys allow.
+  #ownerKeyring(owner, value) {
+    return readKeyring(value, { personaHash: (index, version) => this.#personaUserHash(owner, index, version) });
+  }
+
+  // ---------- the master's keyring copy in its vault (task-subaccounts-client.md § Added accounts) ----------
+  //
+  // The master's vault holds a copy of its keyring record (KEYRING_COPY),
+  // encrypted as everything in the vault is, tagged with the master it
+  // belongs to: a copy is only ever read for that master, whose vault it is,
+  // so no entry cached for one master reaches another's keyring or opens as
+  // another's account. Every keyring write of the master updates it
+  // (saveSlotJson), and every master sign-in reconciles it with the keyring
+  // the server holds (#reconcileKeyringCopy). When that sign-in could not
+  // reach a verified keyring — no connection, or a row that does not verify —
+  // the copy is what the master's added accounts are listed and opened from
+  // (#masterKeyringRecord), each entry validated as a server entry is.
+
+  #keyringCopy = Promise.resolve({ state: 'none' });
+  // What this session's reconciliation settled on, once it has; null before.
+  #keyringCopyResult = null;
+
+  /** The reconciliation the last master sign-in started: resolves with its `state` ('complete', 'pending', 'unavailable', 'none', 'error') and `restored`. */
+  keyringCopySettled() {
+    return this.#keyringCopy;
+  }
+
+  #startKeyringCopy() {
+    const owner = this.#currentUserHash;
+    if (!owner || owner !== this.#masterUserHash || !this.#currentVault) {
+      this.#keyringCopy = Promise.resolve({ state: 'none' });
+      this.#keyringCopyResult = null;
+      return;
+    }
+    const assertCurrent = this.#sessionFence('keyring copy');
+    this.#keyringCopyResult = null;
+    const reconciled = this.#personaWork(owner, () => this.#reconcileKeyringCopy(owner, assertCurrent)).catch((e) => {
+      if (!(e instanceof SessionFencedError)) console.warn('[keyring] the vault copy was not reconciled; the next sign-in tries again:', e?.name ?? 'error');
+      return { state: 'error' };
+    }).then((result) => {
+      if (this.#keyringCopy === reconciled) this.#keyringCopyResult = result;
+      return result;
+    });
+    this.#keyringCopy = reconciled;
+  }
+
+  // The keyring record the master's vault keeps, or null: none, not this
+  // master's, or not a record. Read only while `owner` is the master.
+  async #readKeyringCopy(owner) {
+    const vault = this.#currentVault;
+    if (!vault || this.#masterUserHash !== owner) return null;
+    try {
+      const copy = JSON.parse((await vault.get(KEYRING_COPY)) ?? 'null');
+      const record = copy?.owner === owner ? copy.record : null;
+      return record && typeof record === 'object' && !Array.isArray(record) ? record : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // What the copy keeps of this device's keyring writes the server does not
+  // have yet: their patches, in order (`queued`), and the record as it was
+  // before the first of them (`confirmed`); none once the server has them.
+  async #readKeyringCopyPending(owner) {
+    const vault = this.#currentVault;
+    if (!vault || this.#masterUserHash !== owner) return { queued: [], confirmed: null };
+    try {
+      const copy = JSON.parse((await vault.get(KEYRING_COPY)) ?? 'null');
+      if (copy?.owner !== owner || !Array.isArray(copy.queued) || !copy.queued.length) return { queued: [], confirmed: null };
+      return { queued: copy.queued, confirmed: copy.confirmed && typeof copy.confirmed === 'object' ? copy.confirmed : {} };
+    } catch {
+      return { queued: [], confirmed: null };
+    }
+  }
+
+  // `pending`: the writes laid over `record` that the server does not have yet (#readKeyringCopyPending).
+  async #writeKeyringCopy(owner, record, pending = { queued: [], confirmed: null }) {
+    const vault = this.#currentVault;
+    if (!vault || this.#masterUserHash !== owner) return;
+    const fields = (source) => {
+      const kept = {};
+      for (const field of ['entries', PERSONA_MIGRATION, KEYRING_DETACHED]) if (source?.[field] !== undefined) kept[field] = source[field];
+      return kept;
+    };
+    const kept = fields(record);
+    const stored = (await vault.get(KEYRING_COPY)) ?? null;
+    // No keyring and no copy yet, or the copy already as it would be: the vault is left untouched.
+    if (stored === null && !Object.keys(kept).length) return;
+    const unsent = pending.queued.length ? { queued: pending.queued, confirmed: fields(pending.confirmed) } : {};
+    const text = JSON.stringify({ owner, record: kept, ...unsent });
+    if (stored !== text) await vault.set(KEYRING_COPY, text);
+  }
+
+  // Where this device's row of the master's keyring slot stands: 'unsent'
+  // (written here, not on the server yet), 'refused' (the server refused it
+  // for good), or null (sent, or none).
+  async #keyringRowState(owner, slotUuid) {
+    if (!slotUuid) return null;
+    const status = await getStorageSyncStatus(owner, slotUuid).catch(() => null);
+    if (status === 'failed') return 'refused';
+    return status && status !== 'synced' ? 'unsent' : null;
+  }
+
+  /**
+   * Carries the keyring copies `oldVault` retains — its master's own copy and
+   * those it kept of earlier masters — into `newVault`, each under its owner:
+   * the new master's own one, if any, as its KEYRING_COPY, which is the only
+   * copy a sign-in reads; the rest under KEYRING_COPIES_RETAINED. A copy that
+   * names another owner than the old vault's master is left behind, as it is
+   * never read. A pending backup snapshot (KEYRING_SNAPSHOT) and the card
+   * proofs (KEYRING_CARDS) go the same way, each record whole — a refusal
+   * with the confirmations beside it — and only the new master's own become
+   * what its sessions read: the rest under KEYRING_SNAPSHOTS_RETAINED and
+   * KEYRING_CARDS_RETAINED. A record the old vault does not hold is carried
+   * as nothing; one it holds but cannot read, or whose text does not parse,
+   * stops the change, as does one not read back as written.
+   */
+  async #carryKeyringCopies(oldVault, oldMaster, newVault, newMaster) {
+    const parsed = async (key) => {
+      // A failed read throws as it is: it must not pass for a missing record.
+      const text = await oldVault.get(key);
+      if (text === undefined || text === null) return null;
+      try {
+        return JSON.parse(text);
+      } catch {
+        throw new Error(`The old vault's ${key} cannot be read, so it cannot be carried; nothing was changed.`);
+      }
+    };
+    const isRecord = (value) => !!value && typeof value === 'object' && !Array.isArray(value);
+    const copies = {};
+    const retained = await parsed(KEYRING_COPIES_RETAINED);
+    if (isRecord(retained)) {
+      for (const [owner, record] of Object.entries(retained)) if (isRecord(record)) copies[owner] = record;
+    }
+    const own = await parsed(KEYRING_COPY);
+    if (own?.owner === oldMaster && isRecord(own.record)) copies[oldMaster] = own.record;
+    const { [newMaster]: newOwn, ...others } = copies;
+    const writes = [];
+    if (newOwn) writes.push([KEYRING_COPY, JSON.stringify({ owner: newMaster, record: newOwn })]);
+    if (Object.keys(others).length) writes.push([KEYRING_COPIES_RETAINED, JSON.stringify(others)]);
+    // Records that name their owner inside (`{ owner, ... }`), carried whole.
+    for (const [ownKey, retainedKey] of [[KEYRING_SNAPSHOT, KEYRING_SNAPSHOTS_RETAINED], [KEYRING_CARDS, KEYRING_CARDS_RETAINED]]) {
+      const records = {};
+      const kept = await parsed(retainedKey);
+      if (isRecord(kept)) {
+        for (const [owner, record] of Object.entries(kept)) if (isRecord(record) && record.owner === owner) records[owner] = record;
+      }
+      const ownRecord = await parsed(ownKey);
+      if (isRecord(ownRecord) && ownRecord.owner === oldMaster) records[oldMaster] = ownRecord;
+      const { [newMaster]: mine, ...theirs } = records;
+      if (mine) writes.push([ownKey, JSON.stringify(mine)]);
+      if (Object.keys(theirs).length) writes.push([retainedKey, JSON.stringify(theirs)]);
+    }
+    for (const [key, text] of writes) await newVault.set(key, text);
+    for (const [key, text] of writes) {
+      if ((await newVault.get(key)) !== text) throw new Error('The keyring copies were not stored in the new vault as they were written.');
+    }
+  }
+
+  // The master's keyring for listing and opening its added accounts: the slot
+  // as this device can prove it, or the vault copy when this session's sign-in
+  // could not reach a verified keyring on the server. It reads the settled
+  // result and never awaits the reconciliation: called on the persona queue
+  // (listKeyring), it could be queued ahead of that reconciliation and would
+  // wait on itself. Before the reconciliation settles, the server is read.
+  // The session may come back online after such a sign-in: once the server's
+  // keyring reads and verifies, it is the slot that is listed and opened, so
+  // an account detached since on another device stays closed. A server that
+  // holds no keyring leaves the copy in use until a sign-in writes it back.
+  async #masterKeyringRecord(owner, assertCurrent) {
+    if (this.#keyringCopyResult?.state === 'unavailable' && !(await this.#serverHoldsKeyring(owner, assertCurrent))) {
+      const copy = await this.#readKeyringCopy(owner);
+      if (copy) return { kind: 'found', value: copy, fromCopy: true };
+    }
+    return this.#readProvenSlotJson(KEYRING_SLOT, owner, assertCurrent);
+  }
+
+  // Whether the server's latest revision of `owner`'s keyring reads and verifies now.
+  async #serverHoldsKeyring(owner, assertCurrent) {
+    const address = await this.#provenSlotAddress(KEYRING_SLOT, owner, assertCurrent, { serverOnly: true });
+    if (address.kind !== 'named') return false;
+    const slot = await this.#provenSlotRow(owner, address.uuid, assertCurrent, { serverOnly: true });
+    return slot.state === 'found';
+  }
+
+  // The vault copy against the server's keyring, read from the server alone
+  // and verified. Unreadable or unverified: nothing is written anywhere, and
+  // the copy stays as it is. Otherwise the server's record is kept as it
+  // stands, and an entry of the copy is written back only where that record
+  // is proven to hold nothing of it — no entry (a detach's null included), no
+  // tombstone, and for a persona no recorded index — and only as an
+  // insert the merge checks again against every base it lands on
+  // (keyringRestorePatch); the copy's persona migration records, and its
+  // tombstones of entries the server holds nothing of, go with them. The copy
+  // then takes what the server holds.
+  async #reconcileKeyringCopy(owner, assertCurrent) {
+    const address = await this.#provenSlotAddress(KEYRING_SLOT, owner, assertCurrent, { serverOnly: true });
+    let record = null;
+    if (address.kind === 'named') {
+      const row = await this.#provenSlotRow(owner, address.uuid, assertCurrent, { serverOnly: true });
+      if (row.state === 'unavailable') return { state: 'unavailable', reason: row.reason };
+      if (row.state === 'found') {
+        record = await this.#decryptJson(row.row.value_b64);
+        assertCurrent();
+      }
+    } else if (address.kind !== 'none') {
+      return { state: 'unavailable', reason: address.reason ?? 'the account record cannot be read' };
+    }
+    // This device's own keyring writes the server does not have: still unsent,
+    // they stay in the copy, laid over the server's record. Refused for good,
+    // they are dropped, and nothing only they wrote is written back below:
+    // what is restored is read from the copy as it was before them.
+    const rowState = await this.#keyringRowState(owner, address.kind === 'named' ? address.uuid : null);
+    const pending = await this.#readKeyringCopyPending(owner);
+    const copy = rowState === 'refused' && pending.queued.length ? pending.confirmed : await this.#readKeyringCopy(owner);
+    assertCurrent();
+    // The copy takes the server's keyring, with this device's own writes still
+    // on their way there (an add or a detach in the outbox) applied over it —
+    // their patches only, never the rest of this device's view of the slot,
+    // which can be older than the server's record (a detach another device
+    // made). A write-back below is applied over that in turn (saveSlotJson).
+    const unsent = rowState === 'unsent' ? pending : { queued: [], confirmed: null };
+    const onDevice = unsent.queued.reduce(applyKeyringPatch, record ?? {});
+    // Plan only what the verified row and pending patches do not already
+    // cover. A backup merge waiting for delivery is already a recovery write.
+    const { restore, patch } = planKeyringCopyRestore(onDevice, copy, copy ? this.#ownerKeyring(owner, copy).entries : new Map());
+    // The write-back is laid over the copy too, before it is saved: until its
+    // write is stored on this device, the copy is the only place what it
+    // brings back is kept, and a sign-in after a failed save writes it back
+    // from there.
+    await this.#writeKeyringCopy(owner, patch ? applyKeyringPatch(onDevice, patch) : onDevice, { queued: unsent.queued, confirmed: record ?? {} });
+    if (!patch) {
+      await this.#confirmKeyringCards(owner, record, assertCurrent);
+      return { state: 'complete', restored: 0 };
+    }
+    const saved = await this.saveSlotJson(KEYRING_SLOT, patch);
+    assertCurrent();
+    const restored = Object.keys(restore).filter((userHash) => saved.value?.entries?.[userHash]).length;
+    await this.#confirmKeyringCards(owner, saved.value, assertCurrent);
+    return { state: saved.status === 'synced' ? 'complete' : 'pending', restored };
+  }
+
+  // ---------- the keyring snapshot of a backup file (task-subaccounts-client.md § Added accounts) ----------
+  //
+  // The master's backup file carries `keyring: { entries, taken_at }`
+  // (keyringSnapshot): the master's own valid entries as the server's
+  // keyring holds them, read from the server and verified — never from this
+  // device's copy, which can still list an account another device detached —
+  // persona lineage included; no tombstones, no migration records, nothing of
+  // the added accounts' own keyrings. `taken_at` is this device's clock, in
+  // Unix seconds as `detached_at` is, taken just before that read starts: a
+  // detach the read did not see was recorded at or after it.
+  //
+  // A restore of the file keeps the snapshot in the imported account's vault
+  // before its card is published (#importVaultKeys, KEYRING_SNAPSHOT), so an
+  // import that ends card-deferred keeps it too, and merges it at every
+  // sign-in of that account as master until a merge has reached the server
+  // (#mergeKeyringSnapshot). Each entry is checked as the keyring checks its
+  // own, under the restored owner's keys: its card and keys, and a persona's
+  // lineage — an entry that fails, or that is the owner itself, is skipped and
+  // reported, never stripped of what failed. Against the server's keyring,
+  // read from the server and verified (an unreadable or unverified read
+  // merges nothing):
+  //   - an entry the server holds is kept as it is;
+  //   - a detach whose tombstone reads earlier than `taken_at` was followed by
+  //     an add the snapshot saw: the entry is written over it
+  //     (OVER_DETACHED); one recorded at `taken_at` or later, or a detach
+  //     without a tombstone, stays;
+  //   - a persona whose index the record has moved elsewhere is skipped;
+  //   - the rest is written where nothing stands (INSERT_ONLY).
+  // Every write is guarded against the base it lands on, a retried one's
+  // included, so a merge run again writes nothing twice and undoes no detach.
+
+  #keyringSnapshot = Promise.resolve({ state: 'none' });
+  #keyringSnapshotEpoch = -1;
+
+  /** What the merge of a restored file's keyring snapshot settled on: `state` ('merged', 'pending', 'unavailable', 'none', 'error'), `restored`, `kept` and `skipped` ({ userHash, reason, detail? }). */
+  keyringSnapshotSettled() {
+    return this.#keyringSnapshot;
+  }
+
+  /**
+   * The master's keyring for its backup file, or null when the active
+   * identity is not the master. Throws KeyringRefusedError('unavailable')
+   * when the keyring cannot be read.
+   */
+  keyringSnapshot() {
+    if (!this.#currentUserHash || this.#currentUserHash !== this.#masterUserHash) return Promise.resolve(null);
+    const { owner, assertCurrent } = this.#masterPersonaSession('keyring');
+    return this.#personaWork(owner, async () => {
+      const takenAt = Math.floor(Date.now() / 1000);
+      const read = await this.#serverKeyringRecord(owner, assertCurrent);
+      if (read.state === 'unavailable') {
+        throw new KeyringRefusedError('unavailable', 'Your added accounts cannot be checked with the server now, so they cannot go in the file. Try again when you are online, or save the file without them.');
+      }
+      const entries = {};
+      for (const userHash of this.#ownerKeyring(owner, read.record).entries.keys()) entries[userHash] = read.record.entries[userHash];
+      return { entries, taken_at: takenAt };
+    });
+  }
+
+  /** The master's keyring record as the server holds it, verified: `{ state: 'found', record }` (null when the server holds none) or `{ state: 'unavailable', reason }`. */
+  async #serverKeyringRecord(owner, assertCurrent) {
+    const address = await this.#provenSlotAddress(KEYRING_SLOT, owner, assertCurrent, { serverOnly: true });
+    if (address.kind === 'none') return { state: 'found', record: null };
+    if (address.kind !== 'named') return { state: 'unavailable', reason: address.reason ?? 'the account record cannot be read' };
+    const row = await this.#provenSlotRow(owner, address.uuid, assertCurrent, { serverOnly: true });
+    if (row.state === 'unavailable') return { state: 'unavailable', reason: row.reason };
+    if (row.state !== 'found') return { state: 'found', record: null };
+    const record = await this.#decryptJson(row.row.value_b64);
+    assertCurrent();
+    return { state: 'found', record };
+  }
+
+  #startKeyringSnapshot() {
+    const owner = this.#currentUserHash;
+    if (!owner || owner !== this.#masterUserHash || !this.#currentVault) {
+      this.#keyringSnapshot = Promise.resolve({ state: 'none' });
+      this.#keyringSnapshotEpoch = -1;
+      return;
+    }
+    const assertCurrent = this.#sessionFence('keyring snapshot');
+    // A run of this session queued earlier may have merged the snapshot this
+    // one was started for: then what that run settled on is the answer. It is
+    // ahead of this one on the queue, so waiting for it waits for nothing behind.
+    const epoch = this.#sessionEpoch;
+    const earlier = this.#keyringSnapshotEpoch === epoch ? this.#keyringSnapshot : null;
+    this.#keyringSnapshotEpoch = epoch;
+    this.#keyringSnapshot = this.#personaWork(owner, () => this.#mergeKeyringSnapshot(owner, assertCurrent)).catch((e) => {
+      if (!(e instanceof SessionFencedError)) console.warn('[keyring] the backup file\'s keyring was not merged; the next sign-in tries again:', e?.name ?? 'error');
+      return { state: 'error' };
+    }).then((result) => (result.state === 'none' && earlier ? earlier : result));
+  }
+
+  async #mergeKeyringSnapshot(owner, assertCurrent) {
+    const vault = this.#currentVault;
+    if (!vault || this.#masterUserHash !== owner) return { state: 'none' };
+    let pending = null;
+    try {
+      pending = JSON.parse((await vault.get(KEYRING_SNAPSHOT)) ?? 'null');
+    } catch {
+      pending = null;
+    }
+    if (!pending || pending.owner !== owner) return { state: 'none' };
+    // A merge write of an earlier run still waiting in the outbox: the server
+    // does not show it yet, so writing again would only send it twice. The
+    // next run after it is delivered finds its entries on the server.
+    const slotUuid = await this.#slotUuid(KEYRING_SLOT);
+    assertCurrent();
+    if (slotUuid && (await pendingEntries(owner)).some((entry) => JSON.stringify(entry.mutations).includes(slotUuid))) {
+      assertCurrent();
+      return { state: 'pending', restored: [], kept: [], skipped: [] };
+    }
+    const read = await this.#serverKeyringRecord(owner, assertCurrent);
+    if (read.state === 'unavailable') return { state: 'unavailable', reason: read.reason };
+    // What the snapshot restores, keeps and skips (planKeyringSnapshotRestore):
+    // a detach older than the snapshot was followed by an add it saw, and is
+    // written over; one at its time or later stays.
+    const checked = this.#ownerKeyring(owner, { entries: pending.entries });
+    const { restore, kept, skipped, patch } = planKeyringSnapshotRestore(read.record, pending, checked, owner);
+    if (!patch) {
+      await vault.set(KEYRING_SNAPSHOT, 'null');
+      return { state: 'merged', restored: [], kept, skipped };
+    }
+    const saved = await this.saveSlotJson(KEYRING_SLOT, patch);
+    assertCurrent();
+    // Queued: what the server makes of the guards is not known yet; the next run reports it.
+    if (saved.status !== 'synced') return { state: 'pending', restored: Object.keys(restore), kept, skipped };
+    // Synced: an entry the guards held back met a detach or an entry written meanwhile.
+    const restored = Object.keys(restore).filter((userHash) => saved.value?.entries?.[userHash]);
+    for (const userHash of Object.keys(restore)) {
+      if (!restored.includes(userHash)) skipped.push({ userHash, reason: 'detached' });
+    }
+    await vault.set(KEYRING_SNAPSHOT, 'null');
+    return { state: 'merged', restored, kept, skipped };
+  }
+
+  // ---------- added accounts' cards this server confirmed (task-subaccounts-client.md § Added accounts) ----------
+  //
+  // The master's vault keeps, under KEYRING_CARDS, what this server last said
+  // of each added account's card: { owner, cards: { [user_hash]: { origin,
+  // row, confirmed_at } }, refused: { [user_hash]: { origin, reason, at } } }.
+  // Only a live read of the server writes it (#confirmKeyringCard: at an
+  // add, at every reconciliation, at a reconnect), never an import or a card
+  // this device wrote. A confirmed card is the server's verified, undeleted
+  // card with the keyring entry's keys; any other live answer — no card, a
+  // deleted one, one that does not verify or has other keys — drops it and
+  // is kept as a refusal until a later live read confirms the card again.
+  // `origin` is the server the read went to (serverOrigin('')), `owner` the
+  // master whose vault it is: a card confirmed by another server or kept for
+  // another master proves nothing here.
+
+  #cardProofWrites = Promise.resolve();
+  #identityCard = Promise.resolve({ state: 'none' });
+  #identityCardNow = { userHash: null, state: 'none' };
+
+  /**
+   * The first answer of the card check of an added account opened offline:
+   * 'confirmed' (its writes go out), 'refused' with the live `reason` (they
+   * stay held on this device), 'ended' when the session ended first, or
+   * 'none' when the active identity opened with the check passed.
+   */
+  identityCardSettled() {
+    return this.#identityCard;
+  }
+
+  /** That check as it stands now: 'checking' until the server answers, then as identityCardSettled; a refusal is checked again. */
+  identityCardState() {
+    return { ...this.#identityCardNow };
+  }
+
+  async #readCardProofs(owner) {
+    const vault = this.#currentVault;
+    if (!vault || this.#masterUserHash !== owner) return null;
+    try {
+      const proofs = JSON.parse((await vault.get(KEYRING_CARDS)) ?? 'null');
+      return proofs?.owner === owner && typeof proofs === 'object' ? proofs : null;
+    } catch {
+      return null;
+    }
+  }
+
+  #recordCardProof(owner, userHash, { row = null, reason = null }) {
+    const write = this.#cardProofWrites.then(async () => {
+      const vault = this.#currentVault;
+      if (!vault || this.#masterUserHash !== owner) return;
+      const proofs = (await this.#readCardProofs(owner)) ?? { owner };
+      const cards = { ...(proofs.cards ?? {}) };
+      const refused = { ...(proofs.refused ?? {}) };
+      const origin = serverOrigin('');
+      const at = Math.floor(Date.now() / 1000);
+      if (row) {
+        cards[userHash] = { origin, row, confirmed_at: at };
+        delete refused[userHash];
+      } else {
+        // Whether this server had confirmed the card before: then it is an
+        // account to refuse, not one that has yet to publish its card.
+        const before = cards[userHash]?.origin === origin || (refused[userHash]?.origin === origin && refused[userHash]?.confirmed_before === true);
+        delete cards[userHash];
+        refused[userHash] = { origin, reason, at, ...(before ? { confirmed_before: true } : {}) };
+      }
+      await vault.set(KEYRING_CARDS, JSON.stringify({ owner, cards, refused }));
+    });
+    this.#cardProofWrites = write.catch(() => {});
+    return write;
+  }
+
+  // Reads the server's card for added account `userHash` and keeps what it
+  // says (#recordCardProof). 'unavailable' changes nothing. Resolves with
+  // 'confirmed', 'missing', 'deleted', 'invalid' or 'unavailable'.
+  async #confirmKeyringCard(owner, userHash, card) {
+    const verdict = await readServerCardVerdict(userHash);
+    if (verdict.kind === 'unavailable') return 'unavailable';
+    const confirmed = verdict.kind === 'card' && sameCardKeys(verdict.row, card);
+    const reason = confirmed ? null : verdict.kind === 'card' ? 'invalid' : verdict.kind;
+    await this.#recordCardProof(owner, userHash, confirmed ? { row: verdict.row } : { reason });
+    return confirmed ? 'confirmed' : reason;
+  }
+
+  async #confirmKeyringCards(owner, record, assertCurrent) {
+    for (const [userHash, entry] of this.#ownerKeyring(owner, record ?? null).entries) {
+      if (entry.persona) continue;
+      await this.#confirmKeyringCard(owner, userHash, entry.card);
+      assertCurrent();
+    }
+  }
+
+  // Whether this server confirmed `userHash`'s card for master `owner` at some
+  // point: a confirmation kept now, or a refusal that followed one.
+  async #cardConfirmedBefore(owner, userHash) {
+    const proofs = await this.#readCardProofs(owner);
+    const origin = serverOrigin('');
+    return proofs?.cards?.[userHash]?.origin === origin
+      || (proofs?.refused?.[userHash]?.origin === origin && proofs.refused[userHash].confirmed_before === true);
+  }
+
+  // Whether added account `userHash`, its card `card` from the validated
+  // keyring entry, may open without the live card check: this server
+  // confirmed its card for this master, has said nothing against it since,
+  // and the card kept verifies again with the entry's keys.
+  async #provenOfflineCard(owner, userHash, card) {
+    const proofs = await this.#readCardProofs(owner);
+    const origin = serverOrigin('');
+    if (!proofs || proofs.refused?.[userHash]) return false;
+    const kept = proofs.cards?.[userHash];
+    if (!kept || kept.origin !== origin || !kept.row || typeof kept.row !== 'object') return false;
+    const row = kept.row;
+    if (row.user_hash !== userHash || wireBool(row.deleted_flag)) return false;
+    let verdict;
+    try {
+      verdict = verifyUserCard(row);
+    } catch {
+      return false;
+    }
+    return verdict.status === 'verified' && !verdict.card.deletedFlag && sameCardKeys(row, card);
+  }
+
+  // An added account opened offline: its writes stay held (holdWrites) until
+  // the server answers. Then its card is read live and, confirmed, the normal
+  // card check of a sign-in passes before the writes are released; any other
+  // live answer keeps them held on this device, is remembered, and shows in
+  // the account's sync status (cardRefusal.ts). Tried again at every 'online'
+  // event and every CARD_RECHECK_MS while this session lasts — a refusal
+  // included, so a card the server confirms again releases them. Only this
+  // session's check releases them: its end stops the checks, clears the
+  // status and keeps the writes in the outbox, for the next session that
+  // passes the card check to send.
+  #checkCardOnReconnect(userHash, card, owner) {
+    const signal = this.#sessionEnded?.signal;
+    let resolveFirst;
+    this.#identityCard = new Promise((resolve) => { resolveFirst = resolve; });
+    this.#identityCardNow = { userHash, state: 'checking' };
+    const settle = (result) => {
+      if (!current()) return;
+      this.#identityCardNow = { userHash, ...result };
+      resolveFirst(result);
+    };
+    const current = () => !signal?.aborted && this.#currentUserHash === userHash;
+    let running = false;
+    let timer = null;
+    const stop = () => {
+      if (typeof window !== 'undefined') window.removeEventListener('online', attempt);
+      clearInterval(timer);
+    };
+    const attempt = async () => {
+      if (running || !current()) return;
+      running = true;
+      try {
+        const verdict = await this.#confirmKeyringCard(owner, userHash, card);
+        if (!current() || verdict === 'unavailable') return;
+        if (verdict !== 'confirmed') {
+          setCardRefusal(userHash, verdict);
+          settle({ state: 'refused', reason: verdict });
+          return;
+        }
+        await this.#passBootstrapCard(userHash, { mode: 'sign-in', card, deferDelivery: true });
+        if (!current()) return;
+        stop();
+        clearCardRefusal(userHash);
+        holdWrites(null);
+        resumePendingWrites(userHash, this.#signingKeyOf(userHash));
+        settle({ state: 'confirmed' });
+      } catch (e) {
+        console.warn('[keyring] the card check after an offline switch did not finish; it is tried again:', e?.name ?? 'error', e?.reason ?? '');
+      } finally {
+        running = false;
+      }
+    };
+    signal?.addEventListener('abort', () => {
+      stop();
+      clearCardRefusal(userHash);
+      if (this.#identityCardNow.userHash === userHash) this.#identityCardNow = { userHash, state: 'ended' };
+      resolveFirst({ state: 'ended' });
+    }, { once: true });
+    if (typeof window !== 'undefined') window.addEventListener('online', attempt);
+    timer = setInterval(attempt, CARD_RECHECK_MS);
+  }
+
+  // ---------- persona migration (task-subaccounts-client.md § Personas) ----------
+  //
+  // An account's v1 personas move from its legacy `personas` slot into its own
+  // keyring: each derived with persona/v1, checked against its published card,
+  // and stored with its full keys under its user_hash, its index, name and
+  // hidden state. The slot stays readable, and its entries are kept, while both
+  // formats are. An index is recorded as moved (the record's persona migration
+  // map) only after a fresh read shows its entry in User Storage; a recorded
+  // index is never moved again, so a removed entry stays removed. A run stopped
+  // part way, or cut short by a card that could not be read, is finished by
+  // the next one; an entry already there is never overwritten. The write adds
+  // each entry only where the base it lands on (a retried write's included)
+  // still has none and has not recorded its index (personaMigrationPatch), so
+  // an entry written, or a removal recorded, while the run waited is kept.
+
+  /**
+   * Moves the active identity's v1 personas into its keyring. Resolves with
+   * `state`: 'none' (nothing listed), 'complete', 'incomplete' (a card or the
+   * keyring re-read was unavailable: try again later), 'pending' (a write
+   * waits to reach the server), or 'unavailable' (a slot could not be read);
+   * `moved` entries written, `recorded` indexes recorded, `skipped` personas
+   * whose published card does not match their keys, `recovered` v2 personas
+   * written back from their cards to a keyring proven missing (a missing one
+   * is rebuilt only once every card could be read).
+   */
+  migratePersonas() {
+    const owner = this.#currentUserHash;
+    if (!owner || !(this.#signSkey instanceof Uint8Array) || !(this.#cryptSkey instanceof Uint8Array)) return Promise.resolve({ state: 'none' });
+    const assertCurrent = this.#sessionFence('persona migration');
+    return this.#personaWork(owner, () => this.#migratePersonas(owner, assertCurrent));
+  }
+
+  /** The migration started when the active identity became active: resolves when it has run. */
+  personaMigrationSettled() {
+    return this.#personaMigration;
+  }
+
+  #personaMigration = Promise.resolve({ state: 'none' });
+
+  #startPersonaMigration() {
+    let running;
+    try {
+      running = this.migratePersonas();
+    } catch (e) {
+      running = Promise.reject(e);
+    }
+    this.#personaMigration = running.catch((e) => {
+      if (!(e instanceof SessionFencedError)) console.warn('[personas] the move into the keyring stopped; the next activation continues it:', e?.name ?? 'error');
+      return { state: 'error' };
+    });
+  }
+
+  async #migratePersonas(owner, assertCurrent) {
+    const legacy = await this.#readProvenSlotJson(PERSONAS_SLOT, owner, assertCurrent);
+    if (legacy.kind === 'unavailable') return { state: 'unavailable', reason: legacy.reason };
+    const listed = legacy.kind === 'found' ? entriesOf(legacy.value) : new Map();
+    if (!listed.size) return { state: 'none' };
+    let keyringMissing = false;
+    const readRecord = async () => {
+      const slot = await this.#readPersonaKeyring(owner, assertCurrent);
+      keyringMissing = slot.kind === 'absent';
+      return slot.kind === 'unavailable' ? null : keyringRecordOf(slot.kind === 'found' ? slot.value : null);
+    };
+    const before = await readRecord();
+    if (!before) return { state: 'unavailable', reason: 'the keyring slot' };
+
+    const toRecord = {};
+    const toMove = new Map();
+    const entries = {};
+    // A keyring proven missing is rebuilt with the v2 personas the master's
+    // cards give back, which only it held: once rebuilt, nothing would tell
+    // them lost. Until every card could be read, it is left missing.
+    let recovered = 0;
+    if (keyringMissing) {
+      // the legacy slot lists v1 personas
+      const listedHashes = new Set([...listed.keys()].map((index) => this.#personaUserHash(owner, index)));
+      const found = await this.#recoverPersonaCards(owner, listedHashes, true, assertCurrent);
+      if (!found.complete) return { state: 'incomplete', moved: 0, recorded: 0, skipped: 0, recovered: 0 };
+      Object.assign(entries, found.kept);
+      recovered = Object.keys(found.kept).length;
+    }
+    let incomplete = false;
+    let skipped = 0;
+    for (const [index, entry] of [...listed].sort(([a], [b]) => a - b)) {
+      const userHash = this.#personaUserHash(owner, index);
+      const place = placeOf(before, index, userHash);
+      if (place === 'recorded') continue;
+      if (place !== 'missing') {
+        toRecord[index] = userHash;
+        continue;
+      }
+      const card = await readServerCard(userHash);
+      assertCurrent();
+      if (card.kind === 'unavailable') {
+        incomplete = true;
+        continue;
+      }
+      const made = card.kind === 'found' ? this.#withPersona(owner, index, (persona) => personaKeyringEntry(persona, index, entry, card)) : null;
+      if (!made) {
+        skipped++;
+        continue;
+      }
+      entries[userHash] = made;
+      toMove.set(userHash, index);
+    }
+
+    if (toMove.size || recovered) {
+      const saved = await this.saveSlotJson(KEYRING_SLOT, personaMigrationPatch(entries));
+      assertCurrent();
+      if (saved.status !== 'synced') return { state: 'pending', moved: toMove.size, recorded: 0, skipped, recovered };
+      const after = await readRecord();
+      assertCurrent();
+      if (!after) return { state: 'incomplete', moved: toMove.size, recorded: 0, skipped, recovered };
+      for (const [userHash, index] of toMove) {
+        const place = placeOf(after, index, userHash);
+        if (place === 'missing') incomplete = true;
+        else if (place !== 'recorded') toRecord[index] = userHash;
+      }
+    }
+    const recorded = Object.keys(toRecord).length;
+    if (recorded) {
+      const saved = await this.saveSlotJson(KEYRING_SLOT, keyringPatch({}, toRecord));
+      assertCurrent();
+      if (saved.status !== 'synced') return { state: 'pending', moved: toMove.size, recorded: 0, skipped, recovered };
+    }
+    return { state: incomplete ? 'incomplete' : 'complete', moved: toMove.size, recorded, skipped, recovered };
   }
 
   /**
@@ -2085,13 +3299,26 @@ export class EncryptionManagerPQ extends EventTarget {
     return this.#personaWork(owner, async () => {
       const slot = await this.#readProvenSlotJson(KEYRING_SLOT, owner, assertCurrent);
       if (slot.kind === 'unavailable') throw new KeyringRefusedError('unavailable', 'The added accounts cannot be read now, so nothing was added. Try again when you are online.');
-      const existing = slot.kind === 'found' ? readKeyring(slot.value).entries.get(card.user_hash) : undefined;
+      const existing = slot.kind === 'found' ? this.#ownerKeyring(owner, slot.value).entries.get(card.user_hash) : undefined;
+      // A persona the keyring keeps, of either version, is the master's own, never an added account.
+      if (existing?.persona) throw new KeyringRefusedError('duplicate', 'This account is one of your personas.');
       if (existing) return this.#takeGuardianSeed(existing, card, accountKeys, assertCurrent);
       // The owner's own personas, read in the session the addition belongs to.
       const personas = await this.#readProvenSlotJson(PERSONAS_SLOT, owner, assertCurrent);
       if (personas.kind === 'unavailable') throw new KeyringRefusedError('unavailable', 'Your personas cannot be read now, so nothing was added. Try again when you are online.');
       if (personas.kind === 'found' && [...entriesOf(personas.value).keys()].some((index) => this.#personaUserHash(owner, index) === card.user_hash)) {
         throw new KeyringRefusedError('duplicate', 'This account is one of your personas.');
+      }
+      // Anywhere else in the person's set: reached through another account's
+      // keyring or personas, by the walk the switcher lists. Only a healthy
+      // path counts — what is reached through a damaged entry or an account
+      // that does not verify or open is not in the set, and may be added. A
+      // branch that cannot be fetched now may hold it: refused until it can.
+      const set = await this.#walkMasterSet(owner, assertCurrent, card.user_hash);
+      if (set.found?.kind === 'persona' && set.found.owner !== set.master) wipeSource(set.found.owner);
+      if (set.found) throw new KeyringRefusedError('duplicate', 'This account is already in your set, through another of your accounts.');
+      if (!set.complete && set.retryable) {
+        throw new KeyringRefusedError('unavailable', 'Some accounts of your set cannot be read now, so nothing was added. Try again when you are online.');
       }
       const entry = {
         label: String(label ?? '').trim() || card.name || 'Added account',
@@ -2100,7 +3327,12 @@ export class EncryptionManagerPQ extends EventTarget {
         keys: accountKeys,
         added_at: Math.floor(Date.now() / 1000),
       };
-      const saved = await this.saveSlotJson(KEYRING_SLOT, keyringPatch({ [card.user_hash]: entry }));
+      // Added again on purpose after a detach: its tombstone goes, whatever the clocks said.
+      const tombstoned = slot.kind === 'found' && readKeyringDetached(slot.value).has(card.user_hash);
+      const saved = await this.saveSlotJson(KEYRING_SLOT, keyringPatch({ [card.user_hash]: entry }, {}, tombstoned ? { [card.user_hash]: null } : {}));
+      assertCurrent();
+      // What the server says of its card now, for opening it offline later.
+      await this.#confirmKeyringCard(owner, card.user_hash, card).catch((e) => console.warn('[keyring] the added account\'s card was not checked:', e?.name ?? 'error'));
       assertCurrent();
       return {
         userHash: card.user_hash, label: entry.label, name: card.name, server: origin, added_at: entry.added_at,
@@ -2179,6 +3411,7 @@ export class EncryptionManagerPQ extends EventTarget {
             evm_skey: keys.evmSkey,
             contact_skey: keys.contactSkey,
             ...(metaSeed ? { meta_seed: metaSeed } : {}),
+            ...(keys.accountSeed ? { account_seed: keys.accountSeed } : {}),
           },
         };
       } finally {
@@ -2204,9 +3437,12 @@ export class EncryptionManagerPQ extends EventTarget {
       if (this.#currentUserHash === userHash) return { ...this.#activeCard };
       if (this.#currentUserHash !== master) await this.#returnToMaster();
       const { owner, assertCurrent } = this.#masterPersonaSession('keyring');
-      const slot = await this.#readProvenSlotJson(KEYRING_SLOT, owner, assertCurrent);
+      // Off the persona queue, so the sign-in's reconciliation can be waited for here.
+      await this.#keyringCopy;
+      assertCurrent();
+      const slot = await this.#masterKeyringRecord(owner, assertCurrent);
       if (slot.kind === 'unavailable') throw new KeyringRefusedError('unavailable', 'The added accounts cannot be read now. Try again when you are online.');
-      const { entries, views } = readKeyring(slot.kind === 'found' ? slot.value : null);
+      const { entries, views } = this.#ownerKeyring(owner, slot.kind === 'found' ? slot.value : null);
       const entry = entries.get(userHash);
       if (!entry) {
         const damaged = views.find((view) => view.userHash === userHash)?.damaged;
@@ -2214,7 +3450,19 @@ export class EncryptionManagerPQ extends EventTarget {
           ? new KeyringRefusedError('damaged', `This account cannot be opened: ${damaged} Add it again.`)
           : new KeyringRefusedError('unavailable', 'This account is not among the added accounts.');
       }
-      return this.#activateIdentity(entry.card, entry.keys);
+      // An account this server confirmed before: its card is read live first,
+      // and nothing opens or is written unless the server still confirms it.
+      // A read that does not complete decides nothing: the sign-in check, and
+      // its offline fallback, follow. An account never confirmed here keeps
+      // the sign-in check alone, which publishes a card the server lacks.
+      if (await this.#cardConfirmedBefore(owner, userHash)) {
+        const verdict = await this.#confirmKeyringCard(owner, userHash, entry.card);
+        assertCurrent();
+        if (verdict !== 'confirmed' && verdict !== 'unavailable') throw new KeyringRefusedError('card', CARD_REFUSAL_TEXT[verdict]);
+      }
+      return this.#activateIdentity(entry.card, entry.keys, {
+        offline: { owner, proven: () => this.#provenOfflineCard(owner, userHash, entry.card) },
+      });
     });
   }
 
@@ -2226,15 +3474,36 @@ export class EncryptionManagerPQ extends EventTarget {
   // subscription, no session and no key past the walk (lib/identitySet).
 
   /** Lists the master's set: SetNodes, no keys; `complete` false when a branch could not be read. */
+  /**
+   * The master's set as the walk reaches it. A persona reached through
+   * another account (depth > 1) is marked `promotable` when the change of
+   * master would take it (#makeMaster): the walk opened it from a keyring
+   * entry with its lineage verified, its keys check out against its card,
+   * and it has no vault of its own on this device.
+   */
   listSet() {
     const { owner, assertCurrent } = this.#masterPersonaSession('identity set');
     return this.#personaWork(owner, async () => {
-      const walk = await this.#walkMasterSet(owner, assertCurrent);
-      return { nodes: walk.nodes, complete: walk.complete };
+      const opened = new Map();
+      const walk = await this.#walkMasterSet(owner, assertCurrent, null, (entry) => opened.set(entry.card.user_hash, entry));
+      await this.#loadLocalUserCards();
+      const promotable = (node) => {
+        const entry = node.kind === 'persona' && node.depth > 1 ? opened.get(node.userHash) : undefined;
+        return !!entry && this.#masterKeysCheckOut(entry).ok && !this.#localUserCards.some((card) => card.user_hash === node.userHash);
+      };
+      return { nodes: walk.nodes.map((node) => (promotable(node) ? { ...node, promotable: true } : node)), complete: walk.complete };
     });
   }
 
-  async #walkMasterSet(owner, assertCurrent, target = null) {
+  // The check a keyring entry's keys pass before it can be the master: they check out against its card.
+  #masterKeysCheckOut(entry) {
+    return checkAccount({ identity: entry.card, keys: entry.keys });
+  }
+
+  // `onOpen(entry)`: each keyring entry the walk opens, its lineage verified.
+  // The walk says `retryable` when a branch it could not read may be read
+  // later: the master's own slots, or another account's fetch that failed.
+  async #walkMasterSet(owner, assertCurrent, target = null, onOpen = null) {
     const masterCard = this.#localUserCards.find((card) => card.user_hash === owner);
     const master = {
       userHash: owner,
@@ -2243,52 +3512,80 @@ export class EncryptionManagerPQ extends EventTarget {
       cryptSkey: this.#cryptSkey,
       signPkey: masterCard?.sign_pkey ?? '',
     };
+    let retryable = false;
     const walk = await walkSet(master, {
-      read: (account) => (account === master ? this.#readMasterSlots(owner, assertCurrent) : this.#readAccountSlots(account)),
-      personaHash: (account, index) => {
-        const family = accountPersonas({ signSkey: account.signSkey, cryptSkey: account.cryptSkey });
+      read: async (account) => {
+        const slots = account === master ? await this.#readMasterSlots(owner, assertCurrent) : await this.#readAccountSlots(account);
+        if (slots.kind === 'unavailable' && (account === master || slots.transient)) retryable = true;
+        return slots;
+      },
+      personaHash: (account, index, version = 1) => {
+        const keys = { signSkey: account.signSkey, cryptSkey: account.cryptSkey };
+        const family = version === 2 ? accountPersonasV2(keys) : accountPersonas(keys);
         try {
           return family.userHash(index);
         } finally {
           family.wipe();
         }
       },
-      open: (entry) => ({
-        userHash: entry.card.user_hash,
-        name: entry.card.name,
-        signSkey: base64Bytes(entry.keys.sign_skey),
-        cryptSkey: base64Bytes(entry.keys.crypt_skey),
-        signPkey: entry.card.sign_pkey,
-      }),
+      open: (entry) => {
+        onOpen?.(entry);
+        return {
+          userHash: entry.card.user_hash,
+          name: entry.card.name,
+          signSkey: base64Bytes(entry.keys.sign_skey),
+          cryptSkey: base64Bytes(entry.keys.crypt_skey),
+          signPkey: entry.card.sign_pkey,
+        };
+      },
+      describeDamage: describeKeyringDamage,
     }, { target });
     assertCurrent();
-    return { ...walk, master };
+    return { ...walk, master, retryable };
   }
 
   // The master's own slots, through its session: its pending writes included.
   async #readMasterSlots(owner, assertCurrent) {
     const personas = await this.readPersonasSlot();
     if (personas.kind === 'unavailable') return { kind: 'unavailable', reason: 'your personas cannot be read now' };
-    const keyring = await this.#readProvenSlotJson(KEYRING_SLOT, owner, assertCurrent);
+    const keyring = await this.#readPersonaKeyring(owner, assertCurrent);
     if (keyring.kind === 'unavailable') return { kind: 'unavailable', reason: 'your added accounts cannot be read now' };
     return {
       kind: 'read',
       personas: personas.kind === 'found' ? personas.entries : null,
-      keyring: keyring.kind === 'found' ? readKeyring(keyring.value) : null,
+      // the record as read goes with it: its move records end legacy personas (movedPersonaEnded)
+      keyring: keyring.kind === 'found' ? { ...readKeyring(keyring.value), record: keyring.value } : null,
     };
+  }
+
+  async #readPersonaKeyring(owner, assertCurrent) {
+    const keyring = await this.#readProvenSlotJson(KEYRING_SLOT, owner, assertCurrent);
+    // An absence proves nothing after a sign-in whose reconciliation could not
+    // settle: a lost keyring may not have been written back from the vault
+    // copy yet. Its result is read, never awaited — this runs on the persona
+    // queue too (listSet), where the reconciliation runs (#masterKeyringRecord).
+    if (keyring.kind === 'absent' && ['error', 'unavailable'].includes(this.#keyringCopyResult?.state)) {
+      return { kind: 'unavailable', reason: 'your added accounts cannot be read now' };
+    }
+    return keyring;
   }
 
   // Another account's `personas` and `keyring` slots, read as the public can
   // read them and opened with its own keys: its root at the address its crypt
   // key derives, each row verified against its own signing key. Anything not
   // read, verified or opened makes the account unavailable, never empty.
+  // `transient`: set when a fetch failed — the network, not the account — so
+  // the same read may succeed later; a row that does not verify, open or
+  // parse is not.
   async #readAccountSlots(account) {
     const unavailable = { kind: 'unavailable', reason: `${account.name || 'An account'} cannot be read now` };
     try {
       const storageKey = await deriveStorageKey(account.cryptSkey);
       const signPkeyOf = async (userHash) => (userHash === account.userHash ? account.signPkey : null);
       const readJson = async (uuid) => {
-        const rows = await readShapeOnce('user_storage', `uuid='${uuid}'`, AbortSignal.timeout(20_000));
+        const rows = await readShapeOnce('user_storage', `uuid='${uuid}'`, AbortSignal.timeout(20_000)).catch((error) => {
+          throw Object.assign(new Error('the server cannot be reached', { cause: error }), { transient: true });
+        });
         const row = rows.find((r) => r.user_hash === account.userHash);
         if (!row) return null;
         if ((await verifyReplicatedRow('user_storage', row, signPkeyOf)).status !== 'verified') throw new Error('a row does not verify');
@@ -2303,11 +3600,11 @@ export class EncryptionManagerPQ extends EventTarget {
       return {
         kind: 'read',
         personas: personas ? entriesOf(personas) : null,
-        keyring: keyring ? readKeyring(keyring) : null,
+        keyring: keyring ? { ...readKeyring(keyring), record: keyring } : null,
       };
     } catch (e) {
       console.warn('[EncryptionManagerPQ] an account of the set could not be read:', e?.message ?? e);
-      return unavailable;
+      return e?.transient ? { ...unavailable, transient: true } : unavailable;
     }
   }
 
@@ -2327,6 +3624,11 @@ export class EncryptionManagerPQ extends EventTarget {
       if (userHash === master) return this.#returnToMaster();
       if (this.#currentUserHash !== master) await this.#returnToMaster();
       const { owner, assertCurrent } = this.#masterPersonaSession('identity set');
+      // Off the persona queue, so the sign-in's reconciliation — which may be
+      // writing a lost keyring back — can be waited for here, as
+      // activateKeyringAccount does; the walk then reads what it wrote.
+      await this.#keyringCopy;
+      assertCurrent();
       const walk = await this.#walkMasterSet(owner, assertCurrent, userHash);
       const found = walk.found;
       if (!found) throw new KeyringRefusedError('unavailable', 'This identity is not in your set now, or cannot be read.');
@@ -2363,9 +3665,16 @@ export class EncryptionManagerPQ extends EventTarget {
     return this.#personaWork(owner, async () => {
       const slot = await this.#readProvenSlotJson(KEYRING_SLOT, owner, assertCurrent);
       if (slot.kind === 'unavailable') throw new KeyringRefusedError('unavailable', 'The added accounts cannot be read now, so nothing was changed.');
-      const listed = slot.kind === 'found' ? readKeyring(slot.value).views : [];
-      if (!listed.some((view) => view.userHash === userHash)) throw new KeyringRefusedError('unavailable', 'This account is not added to your account.');
-      const saved = await this.saveSlotJson(KEYRING_SLOT, keyringPatch({ [userHash]: null }));
+      const { entries, views } = readKeyring(slot.kind === 'found' ? slot.value : null);
+      if (!views.some((view) => view.userHash === userHash)) throw new KeyringRefusedError('unavailable', 'This account is not added to your account.');
+      // A removal leaves no trace in the stored record: a moved persona's index
+      // is recorded with it, so no later migration run brings the entry back.
+      const persona = entries.get(userHash)?.persona;
+      const moved = persona && this.#personaUserHash(owner, persona.index, personaVersionOf(persona)) === userHash ? { [persona.index]: userHash } : {};
+      // The null every release reads as detached, and a tombstone that keeps it
+      // detached when a device with an older copy comes back (#reconcileKeyringCopy).
+      const tombstone = { [userHash]: { detached_at: Math.floor(Date.now() / 1000) } };
+      const saved = await this.saveSlotJson(KEYRING_SLOT, keyringPatch({ [userHash]: null }, moved, tombstone));
       assertCurrent();
       return { userHash, slot: saved.status };
     });
@@ -2377,7 +3686,7 @@ export class EncryptionManagerPQ extends EventTarget {
     return this.#personaWork(owner, async () => {
       const slot = await this.#readProvenSlotJson(KEYRING_SLOT, owner, assertCurrent);
       if (slot.kind === 'unavailable') throw new KeyringRefusedError('unavailable', 'The added accounts cannot be read now.');
-      const entry = slot.kind === 'found' ? readKeyring(slot.value).entries.get(userHash) : undefined;
+      const entry = slot.kind === 'found' ? this.#ownerKeyring(owner, slot.value).entries.get(userHash) : undefined;
       if (!entry) throw new KeyringRefusedError('damaged', 'This account cannot be exported from here: it is not added, or its entry is damaged.');
       return { version: 1, identity: { ...entry.card }, keys: { ...entry.keys } };
     });
@@ -2707,22 +4016,30 @@ export class EncryptionManagerPQ extends EventTarget {
     // contact_skey is the secp256k1 key behind signContactChallenge — the
     // optical handshake. Without it an imported account cannot add a contact
     // in person, so a backup is refused without it, on both sides.
+    // One synchronous read of the session: the seed is always the one adopted
+    // with these keys, never another identity's after a switch.
     return {
       sign_skey: arrayToBase64(this.#signSkey),
       crypt_skey: arrayToBase64(this.#cryptSkey),
       evm_skey: this.#evmSkey,
       contact_skey: this.#contactSkey,
+      ...(this.#accountSeed ? { account_seed: this.#accountSeed } : {}),
       sign_pkey: card.sign_pkey,
       crypt_pkey: card.crypt_pkey
     };
   }
 
-  async importVaultKeys(keys, identity, { lock = 'prf' } = {}) {
-    if (typeof lock === 'object') return withRestoreLock(() => this.#importVaultKeys(keys, identity, { lock, locked: true }));
-    return this.#importVaultKeys(keys, identity, { lock, locked: false });
+  /**
+   * `keyringSnapshot`: a backup file's `keyring` ({ entries, taken_at }),
+   * kept in the imported account's vault before its card is published and
+   * merged at its sign-ins as master (#mergeKeyringSnapshot).
+   */
+  async importVaultKeys(keys, identity, { lock = 'prf', keyringSnapshot = null } = {}) {
+    if (typeof lock === 'object') return withRestoreLock(() => this.#importVaultKeys(keys, identity, { lock, locked: true, keyringSnapshot }));
+    return this.#importVaultKeys(keys, identity, { lock, locked: false, keyringSnapshot });
   }
 
-  async #importVaultKeys(keys, identity, { lock, locked }) {
+  async #importVaultKeys(keys, identity, { lock, locked, keyringSnapshot = null }) {
     if (!keys.evm_skey) {
       throw new Error('EVM key missing from backup. Cannot safely restore account.');
     }
@@ -2764,6 +4081,10 @@ export class EncryptionManagerPQ extends EventTarget {
     try {
       if (restoring) await this.#rawStore.set(`${RESTORE_PENDING_PREFIX}${userVault.id}`, { userHash: identity.user_hash, replacedCard });
       await this.#writeImportedAccount(userVault, { keys, identity, existing, reuseExistingVault, signSkey, cryptSkey });
+      // Before the card goes out: an import that ends card-deferred keeps it as well.
+      if (keyringSnapshot) {
+        await userVault.set(KEYRING_SNAPSHOT, JSON.stringify({ owner: identity.user_hash, entries: keyringSnapshot.entries, taken_at: keyringSnapshot.taken_at }));
+      }
     } catch (e) {
       await this.#lockUnlessCurrent(userVault);
       throw await failWith(e);
@@ -2866,17 +4187,7 @@ export class EncryptionManagerPQ extends EventTarget {
   }
 
   async #writeImportedAccount(userVault, { keys, identity, existing, reuseExistingVault, signSkey, cryptSkey }) {
-    await userVault.set(`sign_skey`, signSkey);
-    await userVault.set(`crypt_skey`, cryptSkey);
-    await userVault.set(`evm_skey`, keys.evm_skey);
-    await userVault.set(`contact_skey`, keys.contact_skey);
-    if (keys.meta_seed) {
-      // Owners may hold meta-addresses from the seed already here: replacing
-      // it would leave this device unable to approve for them.
-      const present = reuseExistingVault ? await userVault.get(`meta_seed`) : null;
-      if (!present) await userVault.set(`meta_seed`, keys.meta_seed);
-      else if (present !== keys.meta_seed) console.warn('[vault] the imported guardian seed differs from this device\'s; this device keeps its own');
-    }
+    await this.#writeImportedKeys(userVault, { keys, identity, reuseExistingVault, signSkey, cryptSkey });
 
     identity.vaultId = userVault.id;
     identity.vaultLock = isPrfVault(userVault) ? 'prf' : 'legacy';
@@ -2891,6 +4202,52 @@ export class EncryptionManagerPQ extends EventTarget {
     // Same card boundary as registration: the card may not exist on this Pi
     // yet, and the session activates only once it is accepted.
     await this.#openForBootstrap(identity.user_hash, userVault);
+  }
+
+  // The backup's keys in the account's vault. A seeded backup (checked: its
+  // seed derives every key) is written by the SDK, which refuses, before
+  // writing anything, a vault holding another account or this one without its
+  // seed: a seed is never added in place. A seedless backup never touches a
+  // seed the vault has: it must carry the very keys that seed derives, and
+  // then nothing of them is written again.
+  async #writeImportedKeys(userVault, { keys, identity, reuseExistingVault, signSkey, cryptSkey }) {
+    if (keys.account_seed !== undefined) {
+      try {
+        await writeSeededVaultAccount(userVault, keys.account_seed);
+      } catch (e) {
+        if (e instanceof VaultOccupiedError) throw new AccountSeedConflictError(e);
+        throw e;
+      }
+      return;
+    }
+    if (reuseExistingVault && (await readVaultAccountSeed(userVault, { userHash: identity.user_hash }))) {
+      const stored = await this.#readVaultKeys(userVault);
+      try {
+        const same = sameKeyBytes(stored.signSkey, signSkey)
+          && sameKeyBytes(stored.cryptSkey, cryptSkey)
+          && sameKeyBytes(stored.evmSkey, keys.evm_skey, hexToBytes)
+          && sameKeyBytes(stored.contactSkey, keys.contact_skey, contactSkeyBytes)
+          && (!keys.meta_seed || sameKeyBytes((await userVault.get('meta_seed')) ?? null, keys.meta_seed, hexToBytes));
+        if (!same) throw new AccountSeedConflictError();
+      } finally {
+        stored.signSkey?.fill?.(0);
+        stored.cryptSkey?.fill?.(0);
+      }
+      return;
+    }
+    // Stored in the one spelling the SDK writes, whichever the checked backup used.
+    const canonical = canonicalHexKeys(keys);
+    await userVault.set(`sign_skey`, signSkey);
+    await userVault.set(`crypt_skey`, cryptSkey);
+    await userVault.set(`evm_skey`, canonical.evm_skey);
+    await userVault.set(`contact_skey`, canonical.contact_skey);
+    if (canonical.meta_seed) {
+      // Owners may hold meta-addresses from the seed already here: replacing
+      // it would leave this device unable to approve for them.
+      const present = reuseExistingVault ? await userVault.get(`meta_seed`) : null;
+      if (!present) await userVault.set(`meta_seed`, canonical.meta_seed);
+      else if (!sameKeyBytes(present, canonical.meta_seed, hexToBytes)) console.warn('[vault] the imported guardian seed differs from this device\'s; this device keeps its own');
+    }
   }
 
 
@@ -3077,7 +4434,55 @@ export class EncryptionManagerPQ extends EventTarget {
       // sealed, downloaded or sent.
       throw new Error('This account has no contact key in its vault and cannot be backed up or linked.');
     }
+    // An import refuses a seed without the guardian seed it derives.
+    if (keys.account_seed && !keys.meta_seed) {
+      throw new Error('This account has its recovery seed but no guardian seed in its vault and cannot be backed up or linked.');
+    }
     return { version: 1, identity, keys };
+  }
+
+  /** Whether the identity open now has a recovery phrase: it was made from a seed this session holds. */
+  get hasRecoveryPhrase() {
+    return this.#accountSeed !== null;
+  }
+
+  /**
+   * The open identity's 24-word recovery phrase, after a fresh check with the
+   * device's passkey on every call: the master's PRF vault is opened again from
+   * a new assertion, user verification required. Nothing is kept here; the
+   * words go only to the caller, with the identity they belong to. Throws
+   * SessionFencedError when the identity changed while the passkey was asked,
+   * RecoveryPhraseUnavailableError for an identity without a seed, and
+   * PasskeyCheckUnavailableError when this device's sign-in is not a PRF passkey.
+   */
+  async revealRecoveryPhrase() {
+    const assertCurrent = this.#sessionFence('recovery phrase');
+    const userHash = this.#currentUserHash;
+    const seedHex = this.#accountSeed;
+    if (!seedHex) throw new RecoveryPhraseUnavailableError();
+    await this.#checkDevicePasskey(assertCurrent);
+    assertCurrent();
+    if (this.#accountSeed !== seedHex) throw new SessionFencedError('recovery phrase: the account changed while the passkey was asked');
+    const seed = accountSeedFromHex(seedHex);
+    try {
+      return { userHash, words: accountSeedToPhrase(seed).split(' ') };
+    } finally {
+      seed.fill(0);
+    }
+  }
+
+  // One new passkey assertion for the master's vault, proved by opening that
+  // vault with it: an answer from any other passkey does not decrypt it. The
+  // extra handle is locked at once; the session's own vault keeps its key.
+  async #checkDevicePasskey(assertCurrent) {
+    const vault = this.#currentVault;
+    const master = this.#localUserCards.find((card) => card.user_hash === this.#masterUserHash);
+    if (!isPrfVault(vault) || !master || master.vaultId !== vault.id) throw new PasskeyCheckUnavailableError();
+    const lock = await prfLockOf(vault.id);
+    assertCurrent();
+    if (!lock) throw new PasskeyCheckUnavailableError();
+    const proof = await openPrfVault(vault.id, lock);
+    proof.lock();
   }
 
   #loginPasskeyFlags = null;
@@ -3398,9 +4803,9 @@ export class EncryptionManagerPQ extends EventTarget {
       if (this.#currentUserHash !== userHash) throw new Error('The account changed before this write ran; nothing was written');
     };
     const statuses = [];
-    const save = async (uuid, jsonPatch, knownEmpty = false) => {
+    const save = async (uuid, jsonPatch, knownEmpty = false, planAgainstLatest = false) => {
       sameAccount();
-      statuses.push(await saveStorageJsonPatch({ userHash, uuid, jsonPatch, signSkey, knownEmpty }));
+      statuses.push(await saveStorageJsonPatch({ userHash, uuid, jsonPatch, signSkey, knownEmpty, planAgainstLatest }));
     };
     const mapped = await this.#slotUuid(name);
     let slotUuid = null;
@@ -3410,12 +4815,37 @@ export class EncryptionManagerPQ extends EventTarget {
       sameAccount();
       const base = await this.#readJsonAt(uuid, `The ${name} slot`, { strict: true });
       prior = classifySlotPrior({ base, createdByThisWrite: minted.has(uuid) });
-      await save(uuid, patch, !mapped && base === null);
+      // A keyring write keeps its patch until it is delivered: built on an
+      // older revision than the server's, it is planned again on the newer one
+      // rather than delivered over it, a detach another device made included
+      // (ingest.ts, requirePatchRowCurrent).
+      await save(uuid, patch, !mapped && base === null, name === KEYRING_SLOT);
       slotUuid = uuid;
     }, { writeMap: (mapPatch) => save(this.#rootSlotUuid(), mapPatch), onMint: (uuid) => minted.add(uuid) });
     if (this.#currentUserHash !== userHash) throw new Error('The account changed while this write was out');
     const value = await this.#readJsonAt(slotUuid, `The ${name} slot`, { strict: true });
     const status = ['awaiting-approval', 'awaiting-recovery', 'queued'].find((s) => statuses.includes(s)) ?? 'synced';
+    // The master's keyring goes into its vault copy in the same step: once the
+    // server has it, as the server holds it. An add or a detach still waiting
+    // in the outbox is reported done too (the add screen, device link's
+    // `done`), and an offline reload lists from the copy: that write's patch,
+    // and only it, is applied to the copy and kept beside it until the server
+    // has it — never this device's whole view of the slot, which can still hold
+    // an entry another device detached. The next sign-in rebuilds the copy from
+    // the server's verified record and the patches still unsent, and drops
+    // those the server refused (#reconcileKeyringCopy).
+    if (name === KEYRING_SLOT && userHash === this.#masterUserHash) {
+      if (status === 'synced') {
+        await this.#writeKeyringCopy(userHash, value);
+      } else {
+        const before = await this.#readKeyringCopy(userHash);
+        const pending = await this.#readKeyringCopyPending(userHash);
+        await this.#writeKeyringCopy(userHash, applyKeyringPatch(before, patch), {
+          queued: [...pending.queued, patch],
+          confirmed: pending.queued.length ? pending.confirmed : before ?? {},
+        });
+      }
+    }
     return { value, status, prior };
   }
 

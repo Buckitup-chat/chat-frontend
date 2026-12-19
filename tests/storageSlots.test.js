@@ -78,6 +78,8 @@ vi.mock('@/lib/data/ingest', () => ({
 	drainPendingWrites: async () => {},
 	resumePendingWrites: () => {},
 	stopDrainLoop: () => {},
+	// EncryptionManagerPQ releases held writes as a session ends.
+	holdWrites: () => {},
 }));
 vi.mock('@/lib/data/userStorage', () => ({
 	getStorageRow: async (_userHash, uuid) =>

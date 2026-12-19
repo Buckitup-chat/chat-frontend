@@ -35,6 +35,10 @@
 				<ul class="small text-danger mt-1" v-if="dirty && passwordErrors.length">
 					<li v-for="error in passwordErrors" :key="error">{{ error }}</li>
 				</ul>
+				<div v-if="!exportOf && $userPQ.activeIsMaster" class="form-check form-switch mt-2">
+					<input class="form-check-input" type="checkbox" role="switch" id="includekeyring" v-model="includeKeyring" data-test="backup-include-keyring" />
+					<label class="form-check-label _pointer" for="includekeyring">Include added accounts and personas</label>
+				</div>
 			</template>
 		</div>
 
@@ -47,6 +51,7 @@
 
 <script setup>
 import { useLocalBackupExport } from '@/composables/useLocalBackupExport';
+import { userPQStore } from '@/store/userPQ.store';
 import { inject } from 'vue';
 import errorMessage from '@/utils/errorMessage';
 
@@ -65,8 +70,22 @@ const source = exportOf
 	}
 	: null;
 
-const { protect, showPassword, password, dirty, processing, passwordErrors, exportToFile } =
-	useLocalBackupExport({ source });
+// The added accounts cannot be checked with the server now: the file can still be saved without them.
+async function saveWithoutKeyring(e) {
+	const answer = await $swal.fire({
+		icon: 'warning',
+		title: 'Added accounts not included',
+		text: errorMessage(e),
+		showCancelButton: true,
+		confirmButtonText: 'Save without them',
+		cancelButtonText: 'Cancel',
+	});
+	return !!answer?.isConfirmed;
+}
+
+const $userPQ = userPQStore();
+const { protect, includeKeyring, showPassword, password, dirty, processing, passwordErrors, exportToFile } =
+	useLocalBackupExport({ source, saveWithoutKeyring });
 
 const backup = async () => {
 	try {

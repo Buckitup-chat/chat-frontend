@@ -142,6 +142,8 @@ export interface UpsertJsonPatchOptions {
 	signSkey: Uint8Array | null;
 	deletedFlag?: boolean;
 	knownEmpty?: boolean;
+	/** Keep the patch with the row until delivery, and plan it again on a newer server revision (StorageIntentPayload). */
+	planAgainstLatest?: boolean;
 }
 
 interface StorageEdit {
@@ -152,6 +154,7 @@ interface StorageEdit {
 	jsonPatch?: Record<string, unknown>;
 	/** Notes-list changes: kept as changes, after any still waiting (notesOps.ts). */
 	notesOps?: NoteOp[];
+	planAgainstLatest?: boolean;
 }
 
 const provisionalRow = (
@@ -187,6 +190,7 @@ async function findUnresolvedStorageIntent(
 
 async function coalesceOrCreateStorageIntent(edit: StorageEdit): Promise<string | null> {
 	const { userHash, uuid, deletedFlag, valueB64, jsonPatch, notesOps } = edit;
+	const planned = edit.planAgainstLatest && jsonPatch ? { planAgainstLatest: true } : {};
 	const existing = await findUnresolvedStorageIntent(userHash, uuid);
 	if (existing && !!notesOps !== !!existing.payload.notesOps) {
 		// The notes slot is written by its changes alone, every other slot never by them.
@@ -198,6 +202,7 @@ async function coalesceOrCreateStorageIntent(edit: StorageEdit): Promise<string 
 			: jsonPatch
 			? {
 				...existing.payload,
+				...planned,
 				deletedFlag,
 				jsonPatch: mergeJsonPatch(existing.payload.jsonPatch ?? null, jsonPatch),
 				revision: (existing.payload.revision ?? 0) + 1,
@@ -216,6 +221,7 @@ async function coalesceOrCreateStorageIntent(edit: StorageEdit): Promise<string 
 		valueB64: valueB64 ?? '',
 		...(jsonPatch ? { jsonPatch } : {}),
 		...(notesOps ? { notesOps } : {}),
+		...planned,
 		revision: 0,
 	};
 	return enqueueIntent(payload, userHash, 'user_storage');
@@ -302,8 +308,9 @@ async function upsertStorageEditLive(
 			return { row: finalRow, sync: Promise.resolve({ status: 'synced' as const }) };
 		}
 		const message = outcome.kind === 'rejected' ? outcome.error : 'discarded before delivery';
-		if (outcome.kind === 'discarded' && edit.notesOps) {
-			// A notes-list row is dropped only to be planned again from its changes (replanNotesWrites).
+		if (outcome.kind === 'discarded' && (edit.notesOps || edit.planAgainstLatest)) {
+			// A notes-list or keyring row is dropped only to be planned again from
+			// its changes or patch (replanNotesWrites, replanPatchWrites).
 			await kvSet(key, { row: projected, hash_b64: hashB64, syncStatus: 'awaiting-recovery', syncError: message } satisfies LocalStorageEntry, userHash);
 			return { row: projected, sync: Promise.resolve({ status: 'awaiting-recovery' as const }) };
 		}
@@ -354,8 +361,16 @@ async function upsertStorageEditLive(
 			void outcome.then(settle).catch(() => { /* session changed: the next session reads the server */ });
 			return markQueued(outcome, e);
 		}
-		assertSessionUnchanged(token, 'upsertStorageEditLive:beforeFailedProjectionOnThrow');
 		const message = String((e as Error)?.message || e);
+		if (edit.planAgainstLatest && e instanceof IngestError && !e.permanent) {
+			// A keyring row the send found built on another revision than the
+			// server's, dropped to be planned again from its patch (ingest.ts,
+			// requirePatchRowCurrent): waiting, as for the discarded outcome above.
+			assertSessionUnchanged(token, 'upsertStorageEditLive:beforeAwaitingRecoveryReplanned');
+			await kvSet(key, { row: projected, hash_b64: hashB64, syncStatus: 'awaiting-recovery', syncError: message } satisfies LocalStorageEntry, userHash);
+			return { row: projected, sync: Promise.resolve({ status: 'awaiting-recovery' as const, error: e }) };
+		}
+		assertSessionUnchanged(token, 'upsertStorageEditLive:beforeFailedProjectionOnThrow');
 		await kvSet(key, { row: projected, hash_b64: hashB64, syncStatus: 'failed', syncError: message } satisfies LocalStorageEntry, userHash);
 		console.warn(`[userStorage] ${uuid}: sync failed:`, message);
 		return { row: projected, sync: Promise.resolve({ status: 'failed' as const, error: e }) };
@@ -450,8 +465,8 @@ export async function putStorageJsonPatch(opts: UpsertJsonPatchOptions): Promise
 export async function saveStorageJsonPatch(
 	opts: UpsertJsonPatchOptions
 ): Promise<'synced' | 'queued' | 'awaiting-recovery' | 'awaiting-approval'> {
-	const { userHash, uuid, jsonPatch, signSkey, deletedFlag = false, knownEmpty = false } = opts;
-	const write = await upsertStorageEditLive({ userHash, uuid, deletedFlag, jsonPatch }, null, signSkey, { untilQueued: true, knownEmpty });
+	const { userHash, uuid, jsonPatch, signSkey, deletedFlag = false, knownEmpty = false, planAgainstLatest = false } = opts;
+	const write = await upsertStorageEditLive({ userHash, uuid, deletedFlag, jsonPatch, planAgainstLatest }, null, signSkey, { untilQueued: true, knownEmpty });
 	const sync = await write.sync;
 	if (sync.status === 'failed') throw new Error('The change could not be saved', { cause: sync.error });
 	// 'syncing' here means another context holds this intent for signing: it

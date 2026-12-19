@@ -2,6 +2,7 @@ import { inject } from 'vue';
 import { userPQStore } from '@/store/userPQ.store';
 import escapeHtml from '@/utils/escapeHtml';
 import errorMessage from '@/utils/errorMessage';
+import { isKeyringSnapshot, snapshotResultText, UNREADABLE_SNAPSHOT_TEXT } from '@/lib/keyring/snapshotResult';
 
 // The tail every restore shares — from a backup file, from shares: the account
 // may already be on this device, then it is imported, then the app moves to
@@ -39,8 +40,13 @@ export function useRestoreAccount() {
 	 * here, or a passkey restore found its keys here already. `lock` goes to
 	 * importBackup: a passkey restore passes the lock it prepared, and never
 	 * replaces a vault, so it asks nothing about replacing one.
+	 * `keyringSnapshot`: the backup file's `keyring`, merged into the restored
+	 * account's keyring once it is signed in; what the merge did is shown when
+	 * it settles.
+	 * @param {import('@/lib/backupContents').BackupContents} backup
+	 * @param {{ lock?: unknown, keyringSnapshot?: { entries: object, taken_at: number } | null }} [options]
 	 */
-	const restore = async ({ identity, keys }, { lock } = {}) => {
+	const restore = async ({ identity, keys }, { lock, keyringSnapshot = null } = {}) => {
 		if (lock) {
 			if (await $userPQ.hasLocalVault(identity.user_hash)) {
 				await offerSignIn(identity);
@@ -57,7 +63,18 @@ export function useRestoreAccount() {
 			if (!confirmed) return false;
 		}
 
-		const result = await $userPQ.importBackup({ identity, keys }, lock ? { lock } : undefined);
+		const result = await $userPQ.importBackup({ identity, keys }, {
+			...(lock ? { lock } : {}),
+			...(keyringSnapshot ? { keyringSnapshot } : {}),
+		});
+		if (keyringSnapshot && !isKeyringSnapshot(keyringSnapshot)) {
+			$swal.fire({ icon: 'warning', title: 'Added accounts', text: UNREADABLE_SNAPSHOT_TEXT });
+		} else if (keyringSnapshot && result.status === 'active') {
+			void $userPQ.keyringSnapshotSettled().then((merge) => {
+				const text = snapshotResultText(merge, keyringSnapshot);
+				if (text) $swal.fire({ icon: merge.skipped?.length || merge.state !== 'merged' ? 'warning' : 'info', title: 'Added accounts', text });
+			}, (e) => console.warn('[restore] the keyring snapshot merge did not settle:', e?.name ?? 'error'));
+		}
 		$mitt.emit('account::created');
 		$mitt.emit('modal::close');
 		if (result.status === 'card-deferred') {

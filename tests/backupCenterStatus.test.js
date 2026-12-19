@@ -14,6 +14,7 @@ vi.mock('@/store/recoveryBackup.store', () => ({ useRecoveryBackupStore: () => H
 vi.mock('@/components/recovery/backup/CommunityBackupCard.vue', () => ({ default: { render: () => null } }));
 vi.mock('@/components/recovery/SharesIKeepCard.vue', () => ({ default: { render: () => null } }));
 vi.mock('@/components/recovery/PasskeyRecoveryCard.vue', () => ({ default: { render: () => null } }));
+vi.mock('@/components/recovery/RecoveryPhraseCard.vue', () => ({ default: { render: () => null } }));
 vi.mock('@/store/userPQ.store', () => ({ userPQStore: () => H.user }));
 // The person's set as read (identitySet.store): its state and what comes back with the master.
 vi.mock('@/store/identitySet.store', () => ({ useIdentitySetStore: () => H.set }));

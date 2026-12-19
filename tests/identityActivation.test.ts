@@ -377,7 +377,10 @@ describe('while another identity is active', () => {
 	it('never lends the master\'s guardian seed to an identity that came without one', async () => {
 		const { store } = A.app;
 		const manager = await em();
-		const { meta_seed: _seed, ...keys } = backupS.keys;
+		// an account from before guardian seeds, and so before account seeds
+		const keys: Record<string, unknown> = { ...backupS.keys };
+		delete keys.meta_seed;
+		delete keys.account_seed;
 		await store.activateIdentity({ identity: backupS.identity, keys });
 		expect(await manager.guardianMetaSeed()).toBeNull();
 		await expect(manager.guardianMetaSeed({ create: true })).rejects.toThrow(/no guardian keys/);

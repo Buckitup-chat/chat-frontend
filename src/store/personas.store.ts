@@ -10,6 +10,8 @@ import { onOutboxChange } from '@/lib/data/outbox';
 
 export interface PersonaView {
 	index: number;
+	/** The derivation: 1 for a v1 persona, 2 for one with a seed of its own. */
+	version?: 1 | 2;
 	userHash: string;
 	name: string;
 	created_at: number;
@@ -26,8 +28,8 @@ type Loaded = { state: 'listed' | 'recovered' | 'incomplete' | 'unavailable'; pe
 type Manager = {
 	loadPersonas(): Promise<Loaded>;
 	createPersona(name: string): Promise<PersonaView & { card: 'published' | 'awaiting'; resumed: boolean }>;
-	renamePersona(index: number, name: string): Promise<PersonaView & { card: 'published' | 'awaiting' }>;
-	setPersonaHidden(index: number, hidden: boolean): Promise<Omit<PersonaView, 'userHash'>>;
+	renamePersona(userHash: string, name: string): Promise<PersonaView & { card: 'published' | 'awaiting' }>;
+	setPersonaHidden(userHash: string, hidden: boolean): Promise<PersonaView>;
 };
 
 export const usePersonasStore = defineStore('personas', () => {
@@ -79,15 +81,16 @@ export const usePersonasStore = defineStore('personas', () => {
 		}
 	};
 
+	// By user hash: a v1 and a v2 persona may share an index, and each stays listed.
 	const put = (persona: PersonaView) => {
-		personas.value = [...personas.value.filter((p) => p.index !== persona.index), persona];
+		personas.value = [...personas.value.filter((p) => p.userHash !== persona.userHash), persona];
 	};
 
 	const create = async (name: string) => {
 		const master = $userPQ.masterUserHash;
 		const created = await em().createPersona(name);
 		if ($userPQ.masterUserHash === master) {
-			const view: PersonaView = { index: created.index, userHash: created.userHash, name: created.name, created_at: created.created_at };
+			const view: PersonaView = { index: created.index, version: created.version, userHash: created.userHash, name: created.name, created_at: created.created_at };
 			if (created.card === 'awaiting') {
 				pending.value = { ...view, card: 'awaiting' };
 			} else {
@@ -98,18 +101,20 @@ export const usePersonasStore = defineStore('personas', () => {
 		return created;
 	};
 
-	const rename = async (index: number, name: string) => {
+	/** Renames the persona with user hash `userHash`. */
+	const rename = async (userHash: string, name: string) => {
 		const master = $userPQ.masterUserHash;
-		const renamed = await em().renamePersona(index, name);
-		const known = personas.value.find((p) => p.index === index);
+		const renamed = await em().renamePersona(userHash, name);
+		const known = personas.value.find((p) => p.userHash === userHash);
 		if ($userPQ.masterUserHash === master && known) put({ ...known, name: renamed.name });
 		return renamed;
 	};
 
-	const setHidden = async (index: number, hide: boolean) => {
+	/** Hides the persona with user hash `userHash`, or shows it again. */
+	const setHidden = async (userHash: string, hide: boolean) => {
 		const master = $userPQ.masterUserHash;
-		await em().setPersonaHidden(index, hide);
-		const known = personas.value.find((p) => p.index === index);
+		await em().setPersonaHidden(userHash, hide);
+		const known = personas.value.find((p) => p.userHash === userHash);
 		if ($userPQ.masterUserHash === master && known) {
 			const next: PersonaView = { ...known };
 			if (hide) next.hidden = true;
@@ -118,7 +123,7 @@ export const usePersonasStore = defineStore('personas', () => {
 		}
 	};
 
-	const activate = (persona: PersonaView) => $userPQ.activatePersona(persona.index, persona.name);
+	const activate = (persona: PersonaView) => $userPQ.activatePersona(persona.index, persona.name, persona.version ?? 1);
 
 	// While a creation waits and the master is active, the master's outbox
 	// says when something of it settled — the persona's card going out among
@@ -152,13 +157,10 @@ export const usePersonasStore = defineStore('personas', () => {
 		});
 	}, { immediate: true });
 
-	// Another master, or none: what was read belongs to the one before.
-	watch(() => $userPQ.masterUserHash, (master) => {
-		if (master !== loadedFor) reset();
-	});
-	// Read when the master is active and has not been read yet; kept while another identity is.
-	watch(() => $userPQ.activeIsMaster, (isMaster) => {
-		if (isMaster && $userPQ.masterUserHash !== loadedFor && state.value !== 'loading') void load();
+	// Reset before loading for a new master; keep the list while another identity is active.
+	watch([() => $userPQ.masterUserHash, () => $userPQ.activeIsMaster], ([master, isMaster], [previousMaster]) => {
+		if (master !== previousMaster && master !== loadedFor) reset();
+		if (isMaster && master !== loadedFor && state.value !== 'loading') void load();
 	}, { immediate: true });
 
 	return { personas, pending, visible, hidden, state, error, load, create, rename, setHidden, activate, reset };

@@ -69,9 +69,10 @@ beforeEach(() => {
 afterEach(() => stopAll());
 
 /**
- * Carol; Bob, who has a persona and added Carol; Alice, who added Bob and
- * Carol: Carol is reached by two paths. `carolAddsAlice` gives Carol a path
- * back to Alice, closing a cycle.
+ * Carol; Bob, who has a persona and added Carol; Alice, who added Carol and
+ * then Bob: Carol is reached by two paths. (Carol first: once Bob is in
+ * Alice's set, adding Carol directly is refused as already there.)
+ * `carolAddsAlice` gives Carol a path back to Alice, closing a cycle.
  */
 const world = async ({ carolAddsAlice = false } = {}) => {
 	const A = newClient('Alice');
@@ -88,8 +89,8 @@ const world = async ({ carolAddsAlice = false } = {}) => {
 	const backupB = await backupOf(B);
 	await asMaster(A);
 	const { keyring } = await stores();
-	await keyring.addFromBackup(copy(backupB));
 	await keyring.addFromBackup(copy(backupC));
+	await keyring.addFromBackup(copy(backupB));
 	return { A, B, C, backupA, backupB, backupC };
 };
 
@@ -100,8 +101,8 @@ describe('the person\'s set', () => {
 		expect(walk.complete).toBe(true);
 		expect(shape(walk.nodes)).toEqual([
 			['master', 'Alice', 0],
-			['account', 'Bob', 1],
 			['account', 'Carol', 1],
+			['account', 'Bob', 1],
 			['persona', 'Bob at work', 2],
 		]);
 		// Carol is listed once, where the shorter path meets her: Alice's own keyring
@@ -139,7 +140,7 @@ describe('the person\'s set', () => {
 		expect(walk.complete).toBe(false);
 		expect(walk.nodes.find((n) => n.userHash === B.hash)).toMatchObject({ unavailable: expect.stringMatching(/cannot be read/) });
 		// what Bob leads to is not listed; Carol still is, through Alice's own keyring
-		expect(shape(walk.nodes)).toEqual([['master', 'Alice', 0], ['account', 'Bob', 1], ['account', 'Carol', 1]]);
+		expect(shape(walk.nodes)).toEqual([['master', 'Alice', 0], ['account', 'Carol', 1], ['account', 'Bob', 1]]);
 	});
 
 	it('opens an identity reached through another account, with the one session\'s keys only', async () => {

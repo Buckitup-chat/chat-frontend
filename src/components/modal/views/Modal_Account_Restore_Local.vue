@@ -66,5 +66,5 @@ const { restore } = useRestoreAccount();
 const {
 	fileString, requestDecrypt, password, showPassword, processing, fileInput, fileInputKey,
 	handleFile: handleRestore, decrypt,
-} = useBackupFile((contents) => restore(contents));
+} = useBackupFile((contents) => restore(contents, { keyringSnapshot: contents.keyring ?? null }));
 </script>

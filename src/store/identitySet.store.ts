@@ -106,20 +106,18 @@ export const useIdentitySetStore = defineStore('identitySet', () => {
 
 	const exportAccount = (userHash: string) => em().exportKeyringAccount(userHash);
 
-	watch(() => $userPQ.masterUserHash, (master) => {
-		if (master !== loadedFor) reset();
-	});
 	// The master's own personas and added accounts changed (created, renamed, added): what the set holds did too.
 	const personas = usePersonasStore();
 	const keyring = useKeyringStore();
 	watch(() => [
-		personas.personas.map((p) => `${p.index}:${p.name}:${p.hidden ? 1 : 0}`).join(),
+		personas.personas.map((p) => `${p.userHash}:${p.name}:${p.hidden ? 1 : 0}`).join(),
 		keyring.accounts.map((a) => a.userHash).join(),
 	], () => {
 		if ($userPQ.activeIsMaster && (loadedFor || running)) void load();
 	});
-	watch(() => $userPQ.activeIsMaster, (isMaster) => {
-		if (isMaster && $userPQ.masterUserHash !== loadedFor && state.value !== 'loading') void load();
+	watch([() => $userPQ.masterUserHash, () => $userPQ.activeIsMaster], ([master, isMaster], [previousMaster]) => {
+		if (master !== previousMaster && master !== loadedFor) reset();
+		if (isMaster && master !== loadedFor && state.value !== 'loading') void load();
 	}, { immediate: true });
 	// Back online: a set that could not be read whole is read again.
 	const onOnline = () => { if ($userPQ.activeIsMaster) void retry(); };

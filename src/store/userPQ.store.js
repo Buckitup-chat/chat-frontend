@@ -10,6 +10,7 @@ import { PrfUnsupportedError, forgetUnusablePasskey } from '@buckitup/pq-client/
 import { assertBackupConsistent } from '@/lib/backupContents';
 import { SessionFencedError } from '@/lib/data/sessionGuard';
 import { yieldToPage } from '@/lib/yieldToPage';
+import { isKeyringSnapshot } from '@/lib/keyring/snapshotResult';
 
 // Plaintext secrets earlier builds left in localStorage (reapPlaintextKeys).
 const TESTBED_KEYS = ['testbed.guardians', 'testbed.backups'];
@@ -353,7 +354,7 @@ export const userPQStore = defineStore('userPQ', () => {
   const returnToMaster = () => switchIdentity(() => em.value.returnToMaster());
 
   /** The master's persona `index`, opened with keys derived from the master's vault. */
-  const activatePersona = (index, name) => switchIdentity(() => em.value.activatePersona(index, name));
+  const activatePersona = (index, name, version = 1) => switchIdentity(() => em.value.activatePersona(index, name, version));
 
   /** An account added to the master's keyring, opened with the keys the keyring holds for it. */
   const activateKeyringAccount = (userHash) => switchIdentity(() => em.value.activateKeyringAccount(userHash));
@@ -706,6 +707,24 @@ export const userPQStore = defineStore('userPQ', () => {
     return em.value.exportBackup(currentUser.value);
   };
 
+  /** The master's keyring for its backup file, or null when the active identity is not the master. */
+  const keyringSnapshot = async () => {
+    if (!em.value) throw new Error('Not signed in.');
+    return em.value.keyringSnapshot();
+  };
+
+  /** What merging a restored file's keyring snapshot settled on (EncryptionManagerPQ.keyringSnapshotSettled). */
+  const keyringSnapshotSettled = () => em.value?.keyringSnapshotSettled() ?? Promise.resolve({ state: 'none' });
+
+  /** Whether the identity open now has a recovery phrase. */
+  const hasRecoveryPhrase = () => !!em.value?.hasRecoveryPhrase;
+
+  /** `{ userHash, words }` of the identity open now, after a fresh passkey check. */
+  const revealRecoveryPhrase = async () => {
+    if (!em.value) throw new Error('Not signed in.');
+    return em.value.revealRecoveryPhrase();
+  };
+
   const changePasskey = async () => {
     if (!em.value || !currentUser.value || !currentUserHash.value) throw new Error('Sign in before changing the passkey.');
     const account = currentUserHash.value;
@@ -728,7 +747,10 @@ export const userPQStore = defineStore('userPQ', () => {
     return em.value.hasLocalVault(userHash);
   };
 
-  const importBackup = async (backupData, { lock = 'prf' } = {}) => {
+  // `keyringSnapshot`: a backup file's `keyring`, given only by the file
+  // restore: kept in the imported account's vault before its card is
+  // published, and merged into its keyring at its sign-ins as master.
+  const importBackup = async (backupData, { lock = 'prf', keyringSnapshot: snapshot = null } = {}) => {
     assertBackupConsistent(backupData);
     if (isAuthenticated.value) {
       await logout();
@@ -738,7 +760,10 @@ export const userPQStore = defineStore('userPQ', () => {
     }
     const { identity, keys } = backupData;
     if (!identity?.name) identity.name = 'Imported Account';
-    const result = await withVaultLock(lock, (mode) => em.value.importVaultKeys(keys, identity, { lock: mode }));
+    const result = await withVaultLock(lock, (mode) => em.value.importVaultKeys(keys, identity, {
+      lock: mode,
+      ...(isKeyringSnapshot(snapshot) ? { keyringSnapshot: snapshot } : {}),
+    }));
     // importVaultKeys signs in at the manager level only; the store's side of
     // a session is the same as after login, or the import lands on the login
     // page with no contacts.
@@ -830,6 +855,10 @@ export const userPQStore = defineStore('userPQ', () => {
     getMyUserByHash,
 
     exportBackup,
+    keyringSnapshot,
+    keyringSnapshotSettled,
+    hasRecoveryPhrase,
+    revealRecoveryPhrase,
     changePasskey,
     importBackup,
     hasLocalVault,
