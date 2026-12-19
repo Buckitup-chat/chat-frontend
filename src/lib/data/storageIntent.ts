@@ -14,6 +14,7 @@ import { verifyReplicatedRow, type RowVerification } from './rowVerification';
 import { getVerifiedSignPkey } from './cardRegistry';
 import { withNamedLock } from './serialized';
 import { wireBool } from '@buckitup/pq-client/schema';
+import { insertGuardBlocks } from '@buckitup/pq-client/keyring';
 import { notesSlotStateOfValue, planNotesOps, type NoteOp } from '@/lib/notes/notesOps';
 
 export interface StorageIntentPayload {
@@ -34,6 +35,13 @@ export interface StorageIntentPayload {
 	replaces?: string[];
 	/** How many of `notesOps`, from the front, are the changes of the writes in `replaces`. */
 	replacedOpCount?: number;
+	/**
+	 * A `jsonPatch` write whose row keeps its patch until it is delivered, so a
+	 * row built on an older revision than the server's is planned again from
+	 * the patch rather than delivered over that revision (replanPatchWrites).
+	 * The keyring's writes only. `replaces` then lists the rows it stands for.
+	 */
+	planAgainstLatest?: boolean;
 	revision: number;
 	conflictAttempts?: number;
 }
@@ -56,6 +64,24 @@ const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'obj
 // answer's decline survives a stale acceptance.
 export const KEYED = '$keyed';
 export const STICKY = '$sticky';
+// `$insertOnly` adds an entry to a keyed map only where nothing stands yet
+// (the SDK's keyring INSERT_ONLY): `{ $insertOnly: { entries: { [id]: {
+// persona_migration: '3' } } } }` writes `entries[id]` only when the base the
+// patch lands on holds no entry under `id` and none under '3' in
+// `persona_migration`. It is checked against every base the write is built
+// on, a retried write's included, and against a pending patch it is coalesced
+// with; a later plain write of the same entry lifts it.
+export const INSERT_ONLY = '$insertOnly';
+// In a guard, `{ $overDetached: '<detached_at>' }` (the SDK's OVER_DETACHED)
+// lets the entry replace a detach: written where the base holds no live entry
+// under `id` and `detached[id]` still reads exactly that `detached_at`.
+export const OVER_DETACHED = '$overDetached';
+type InsertGuards = Record<string, Record<string, Record<string, string>>>;
+const insertGuardsOf = (record: Record<string, unknown> | null | undefined): InsertGuards =>
+	(isRecord(record?.[INSERT_ONLY]) ? (record[INSERT_ONLY] as InsertGuards) : {});
+/** Whether `base` already holds `map[id]`, or any entry `guard` names in another map (the SDK's insertGuardBlocks). */
+const insertBlocked = (base: Record<string, unknown> | null | undefined, map: string, id: string, guard: Record<string, string>): boolean =>
+	insertGuardBlocks(base, map, id, guard);
 type StickyRules = Record<string, Record<string, unknown[]>>;
 const keyedMapsOf = (record: Record<string, unknown> | null | undefined): string[] =>
 	Array.isArray(record?.[KEYED]) ? (record[KEYED] as unknown[]).filter((k): k is string => typeof k === 'string') : [];
@@ -89,9 +115,33 @@ export function mergeJsonPatch(
 	}
 	const keyed = keyedMapsOf(patch);
 	const sticky = { ...stickyOf(base), ...stickyOf(patch) };
+	const baseGuards = insertGuardsOf(base);
+	const patchGuards = insertGuardsOf(patch);
+	const guards: InsertGuards = {};
 	for (const key of keyed) {
-		if (isRecord(patch[key])) merged[key] = mergeKeyedMap(base?.[key], patch[key], sticky[key]);
+		if (!isRecord(patch[key])) continue;
+		const written: Record<string, unknown> = {};
+		for (const [id, entry] of Object.entries(patch[key])) {
+			const guard = patchGuards[key]?.[id];
+			if (!isRecord(guard)) {
+				written[id] = entry;
+				continue;
+			}
+			if (insertBlocked(base, key, id, guard)) continue;
+			written[id] = entry;
+			(guards[key] ??= {})[id] = guard;
+		}
+		merged[key] = mergeKeyedMap(base?.[key], written, sticky[key]);
 	}
+	// A pending patch's guards stay with its entries, but where this patch writes the entry plainly.
+	for (const [key, ids] of Object.entries(baseGuards)) {
+		for (const [id, guard] of Object.entries(ids)) {
+			const rewritten = keyed.includes(key) && isRecord(patch[key]) && id in patch[key] && !isRecord(patchGuards[key]?.[id]);
+			if (!rewritten) (guards[key] ??= {})[id] = guard;
+		}
+	}
+	if (Object.keys(guards).length) merged[INSERT_ONLY] = guards;
+	else delete merged[INSERT_ONLY];
 	const directive = [...new Set([...keyedMapsOf(base), ...keyed])];
 	if (directive.length) merged[KEYED] = directive;
 	if (Object.keys(sticky).length) merged[STICKY] = sticky;
@@ -173,6 +223,7 @@ export function stripPatchDirectives(record: Record<string, unknown>): Record<st
 	delete stored.retiredVaults;
 	delete stored[KEYED];
 	delete stored[STICKY];
+	delete stored[INSERT_ONLY];
 	for (const key of keyedMapsOf(record)) {
 		if (isRecord(stored[key])) stored[key] = Object.fromEntries(Object.entries(stored[key]).filter(([, v]) => v !== null));
 	}
@@ -367,7 +418,8 @@ function decideStorageBase(
 	accepted: StoredRead<UserStorageRow>,
 	pending: PendingBase,
 	replicated: ServerLookup,
-	replicatedVerification: RowVerification | null
+	replicatedVerification: RowVerification | null,
+	{ planAgainstLatest = false }: { planAgainstLatest?: boolean } = {}
 ): StorageBaseDecision {
 	switch (accepted.kind) {
 		case 'locked': return { kind: 'blocked', reason: 'accepted_locked' };
@@ -378,6 +430,12 @@ function decideStorageBase(
 		default: return assertNever(accepted);
 	}
 	if (pending.kind === 'blocked') return pending;
+	// A write planned against the server's latest revision (a keyring write)
+	// whose slot the server proves absent, with no row of this device's still
+	// on its way, is an insert: the revision this device accepted earlier is
+	// gone, and an update naming it as parent would be planned again on it
+	// at every attempt (ingest.ts, requirePatchRowCurrent).
+	if (planAgainstLatest && replicated.state === 'absent' && pending.row === null) return { kind: 'insert' };
 
 	const trusted = freshestOf(accepted.kind === 'present' ? accepted.row : null, pending.row);
 	let replicatedBase: UserStorageRow | null = null;
@@ -397,7 +455,8 @@ export async function resolveStorageBase(
 	userHash: string,
 	uuid: string,
 	token: SessionToken,
-	excludeIds: string[] = []
+	excludeIds: string[] = [],
+	opts: { planAgainstLatest?: boolean } = {}
 ): Promise<StorageBaseDecision> {
 	const [accepted, replicated, pending] = await Promise.all([
 		readAcceptedBase('user_storage', entityKeyFor(userHash, uuid), userHash),
@@ -408,7 +467,7 @@ export async function resolveStorageBase(
 		? await verifyReplicatedRow('user_storage', replicated.row as unknown as Record<string, unknown>, getVerifiedSignPkey)
 		: null;
 	assertSessionUnchanged(token, 'resolveStorageBase:afterBaseLookup');
-	return decideStorageBase(accepted, pending, replicated, replicatedVerification);
+	return decideStorageBase(accepted, pending, replicated, replicatedVerification, opts);
 }
 
 async function materializeJsonPatchValue(patch: Record<string, unknown>, decision: StorageBaseDecision & { kind: 'update' | 'insert' }): Promise<string> {
@@ -468,7 +527,9 @@ export async function materializeStorageIntent(
 		}
 	}
 
-	const decision = await resolveStorageBase(payload.userHash, payload.uuid, token, excludeIds);
+	const decision = await resolveStorageBase(payload.userHash, payload.uuid, token, excludeIds, {
+		planAgainstLatest: !!(payload.planAgainstLatest && payload.jsonPatch),
+	});
 	if (decision.kind === 'blocked' && decision.reason === 'accepted_locked') {
 		throw new VaultLockedError(`user_storage base for ${entityKeyFor(payload.userHash, payload.uuid)} cannot be read while the account is locked`);
 	}
@@ -490,6 +551,7 @@ export async function materializeStorageIntent(
 		kind: 'ready-row',
 		relation: 'user_storage',
 		...(payload.notesOps ? { notesOps: payload.notesOps } : {}),
+		...(payload.planAgainstLatest && payload.jsonPatch ? { jsonPatch: payload.jsonPatch } : {}),
 		mutationType: decision.kind,
 		row: {
 			user_hash: payload.userHash,

@@ -27,7 +27,9 @@ export type MasterSwitchRefusal =
 	| 'local' // it already signs in on this device with a vault of its own
 	| 'lock' // the master's vault is not locked by a passkey this change can reuse
 	| 'recovery' // a community-backup recovery is in progress in the master's vault
-	| 'offline'; // the old master could not be added to the new master's keyring on the server
+	| 'offline' // the old master could not be added to the new master's keyring on the server
+	| 'conflict' // the new master's keyring holds the old master in an entry that does not check out, never replaced
+	| 'detached'; // the new master's keyring records a detach of the old master, never written over
 
 export class MasterSwitchRefusedError extends Error {
 	constructor(readonly code: MasterSwitchRefusal, message: string, options?: { cause?: unknown }) {

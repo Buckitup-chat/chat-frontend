@@ -280,6 +280,39 @@ async function serverCard(userHash: string): Promise<ShapeCard | null> {
 	});
 }
 
+export type ServerCardVerdict =
+	| { kind: 'card'; row: UserCardRow }
+	| { kind: 'missing' }
+	| { kind: 'deleted' }
+	| { kind: 'invalid' }
+	| { kind: 'unavailable' };
+
+/**
+ * The server's card for `userHash`, read live: a verified card, a verified
+ * deleted card, a card that does not verify, none — or 'unavailable' when the
+ * read did not complete (no connection, a timeout, a failed request), which
+ * says nothing about the card.
+ */
+export async function readServerCardVerdict(userHash: string): Promise<ServerCardVerdict> {
+	let rows: UserCardRow[];
+	try {
+		rows = await readShapeOnce<UserCardRow>('user_cards', `user_hash='${userHash}'`, AbortSignal.timeout(SERVER_CARD_READ_TIMEOUT_MS));
+	} catch (e) {
+		console.warn('[userCardIntent] the server\'s card could not be read:', e);
+		return { kind: 'unavailable' };
+	}
+	const row = rows.find((r) => r.user_hash === userHash);
+	if (!row) return { kind: 'missing' };
+	const deleted = wireBool(row.deleted_flag);
+	const read = {
+		...row,
+		deleted_flag: deleted,
+		owner_timestamp: row.owner_timestamp === null || row.owner_timestamp === undefined ? null : Number(row.owner_timestamp),
+	} as UserCardRow;
+	if ((await shapeCardOf(read)).kind !== 'card') return { kind: 'invalid' };
+	return deleted ? { kind: 'deleted' } : { kind: 'card', row: read };
+}
+
 export async function acceptedCardTimestamp(userHash: string): Promise<number | null> {
 	const accepted = await readAcceptedBase('user_cards', userHash, userHash);
 	return accepted.kind === 'present' ? timestampOf(accepted.row.owner_timestamp) : null;

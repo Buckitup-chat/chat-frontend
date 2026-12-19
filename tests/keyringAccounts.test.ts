@@ -7,7 +7,7 @@
 // on the server.
 import 'fake-indexeddb/auto';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { derivePersona, wipePersona } from '@buckitup/pq-client/personas';
+import { derivePersonaV2, wipePersonaV2 } from '@buckitup/pq-client/personas';
 import { cardKeyFields } from '@buckitup/pq-client/identity';
 import { bytesToHex } from '@noble/hashes/utils';
 import { toBytes } from '@buckitup/pq-client/signature';
@@ -72,6 +72,16 @@ const shown = (store: Store) => (store.currentUser as { user_hash?: string; name
 const proofsBy = (author: string) => server.proofs.filter((p) => p.author === author);
 const cardOn = (userHash: string) => server.table('user_cards').get(userHash);
 const copy = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+/**
+ * `backup`'s keys as an account created before guardian seeds, and so before
+ * account seeds, carries them: without the seed, and with or without its meta seed.
+ */
+const preSeedKeys = (backup: BackupContents, { metaSeed }: { metaSeed: boolean }) => {
+	const keys: Record<string, unknown> = copy(backup).keys;
+	delete keys.account_seed;
+	if (!metaSeed) delete keys.meta_seed;
+	return keys;
+};
 
 /** Another account's backup, made on its own device of the same server. */
 const backupOf = async (name: string): Promise<{ client: Client; backup: BackupContents }> => {
@@ -89,6 +99,13 @@ beforeEach(async () => {
 	net.mode = 'online';
 	server.route = (url) => {
 		if (url.endsWith('/device_identity')) return Response.json({ device_id: 'BK-001', admin: { user_hash: OWNER } });
+		// a one-shot read of storage rows by address, as the set walk reads another account's slots
+		const storage = /\/shapes\?table=user_storage&where=([^&]+)/.exec(url)?.[1];
+		if (storage) {
+			const uuid = /uuid='([^']+)'/.exec(decodeURIComponent(storage))?.[1];
+			const rows = [...server.table('user_storage').values()].filter((r) => r.uuid === uuid);
+			return Response.json([...rows.map((r) => ({ key: `${r.user_hash}|${r.uuid}`, value: r, headers: { operation: 'insert' } })), { headers: { control: 'up-to-date' } }]);
+		}
 		const where = /\/shapes\?table=user_cards&where=([^&]+)/.exec(url)?.[1];
 		if (!where) return undefined;
 		const hash = /user_hash='([^']+)'/.exec(decodeURIComponent(where))?.[1];
@@ -167,17 +184,18 @@ describe('adding an account from a backup', () => {
 		const swapped = { identity: carol.identity, keys: { ...carol.keys, crypt_skey: backupB.keys.crypt_skey } };
 		await expect((await keyringOf()).addFromBackup(swapped as BackupContents)).rejects.toMatchObject({ code: 'damaged', message: expect.stringMatching(/encryption key does not match/) });
 
-		// the master's persona 0, as a backup of it would carry it
+		// the master's persona 0 (a persona v2, as new personas are), as a backup of it would carry it
 		const parent = { signSkey: toBytes(alice.keys.sign_skey as string), cryptSkey: toBytes(alice.keys.crypt_skey as string) };
-		const persona = derivePersona(parent, 0);
+		const persona = derivePersonaV2(parent, 0);
 		const personaBackup = {
 			identity: { ...cardKeyFields(persona), name: 'Work' },
 			keys: {
 				sign_skey: btoa(String.fromCharCode(...persona.signSkey)), crypt_skey: btoa(String.fromCharCode(...persona.cryptSkey)),
 				contact_skey: bytesToHex(persona.contactSkey), evm_skey: bytesToHex(persona.evmSkey), meta_seed: bytesToHex(persona.metaSeed),
+				account_seed: bytesToHex(persona.accountSeed),
 			},
 		};
-		wipePersona(persona);
+		wipePersonaV2(persona);
 		const { usePersonasStore } = await import('@/store/personas.store');
 		await usePersonasStore().create('Work');
 		await expect((await keyringOf()).addFromBackup(personaBackup as BackupContents)).rejects.toMatchObject({ code: 'duplicate', message: expect.stringMatching(/personas/) });
@@ -188,7 +206,7 @@ describe('adding an account from a backup', () => {
 
 	it('takes a backup with no guardian seed, and that account then has no guardian keys here', async () => {
 		const keyring = await keyringOf();
-		const { meta_seed: _seed, ...keys } = copy(backupB).keys;
+		const keys = preSeedKeys(backupB, { metaSeed: false });
 		const added = await keyring.addFromBackup({ identity: copy(backupB).identity, keys } as BackupContents);
 		expect(added.noGuardianKeys).toBe(true);
 		expect(keyring.accounts[0].noGuardianKeys).toBe(true);
@@ -201,13 +219,14 @@ describe('adding an account from a backup', () => {
 
 	it('takes the guardian seed from a later backup of an account added without one, and keeps the rest of its entry', async () => {
 		const keyring = await keyringOf();
-		const { meta_seed: seed, ...noSeed } = copy(backupB).keys;
+		const seed = backupB.keys.meta_seed;
+		const noSeed = preSeedKeys(backupB, { metaSeed: false });
 		await keyring.addFromBackup({ identity: copy(backupB).identity, keys: noSeed } as BackupContents, { server: FAR, label: 'Bob at work' });
 		const before = keyring.accounts[0];
 		expect(before).toMatchObject({ label: 'Bob at work', server: FAR, noGuardianKeys: true });
 
 		// the same account's backup, this time with its seed, from wherever: label and server are the entry's
-		const updated = await keyring.addFromBackup(copy(backupB), { label: 'Something else' });
+		const updated = await keyring.addFromBackup({ identity: copy(backupB).identity, keys: preSeedKeys(backupB, { metaSeed: true }) } as BackupContents, { label: 'Something else' });
 		expect(updated).toMatchObject({ userHash: B.hash, label: 'Bob at work', server: FAR, added_at: before.added_at });
 		expect(updated.noGuardianKeys).toBeUndefined();
 		await keyring.load();
@@ -224,10 +243,11 @@ describe('adding an account from a backup', () => {
 		// a backup of the same account with its seed again: an ordinary duplicate
 		await expect(keyring.addFromBackup(copy(backupB))).rejects.toMatchObject({ code: 'duplicate' });
 		// one without a seed: nothing to take
-		const { meta_seed: _seed, ...noSeed } = copy(backupB).keys;
+		const noSeed = preSeedKeys(backupB, { metaSeed: false });
 		await expect(keyring.addFromBackup({ identity: copy(backupB).identity, keys: noSeed } as BackupContents)).rejects.toMatchObject({ code: 'duplicate' });
 		// one with another seed: the account's seed is never replaced
-		const other = { identity: copy(backupB).identity, keys: { ...copy(backupB).keys, meta_seed: 'ab'.repeat(32) } };
+		// (seedless: a seeded copy with another seed is damaged, refused before this check)
+		const other = { identity: copy(backupB).identity, keys: { ...preSeedKeys(backupB, { metaSeed: false }), meta_seed: 'ab'.repeat(32) } };
 		await expect(keyring.addFromBackup(other as BackupContents)).rejects.toMatchObject({ code: 'duplicate', message: expect.stringMatching(/seed/) });
 
 		await keyring.activate(keyring.accounts[0]);
@@ -257,6 +277,56 @@ describe('adding an account from a backup', () => {
 		expect(reread.accounts[0].damaged).toBeUndefined();
 		await reread.activate(reread.accounts[0]);
 		expect(A.app.store.currentUserHash).toBe(B.hash);
+	});
+});
+
+describe('an account the master already reaches through another account', () => {
+	it('is refused from a backup, a file and this device, as one already in the set; a damaged path to it does not count', async () => {
+		// Carol, a second account in Alice's browser; Bob adds her on his own device
+		await A.app.store.registerNewUser({ name: 'Carol', lock: 'legacy' } as never);
+		const carol = A.app.store.currentUserHash as unknown as string;
+		const backupC = copy(await A.app.store.exportBackup()) as BackupContents;
+		await startApp(B);
+		await B.app.store.login(B.hash);
+		await (await keyringOf()).addFromBackup(copy(backupC));
+		// Alice adds Bob: she reaches Carol through him
+		await startApp(A);
+		await A.app.store.login(A.hash);
+		const keyring = await keyringOf();
+		await keyring.addFromBackup(copy(backupB));
+		expect((await (await em()).listSet()).nodes.map((n: { userHash: string }) => n.userHash)).toContain(carol);
+
+		await expect(keyring.addFromBackup(copy(backupC))).rejects.toMatchObject({ code: 'duplicate', message: expect.stringMatching(/already in your set/) });
+		await expect(keyring.beginImport().add(copy(backupC), {})).rejects.toMatchObject({ code: 'duplicate' });
+		await expect(keyring.addLocal(carol, { label: 'Carol' })).rejects.toMatchObject({ code: 'duplicate' });
+		expect((await (await em()).listKeyring()).accounts.map((a: { userHash: string }) => a.userHash)).toEqual([B.hash]);
+
+		// Bob's entry no longer checks out: Carol is reached through nothing healthy, and is added
+		const stored = copy(backupB);
+		await (await em()).saveSlotJson('keyring', { $keyed: ['entries'], entries: { [B.hash]: {
+			label: 'Bob', server: 'http://localhost:3000', card: { ...stored.identity }, keys: { ...stored.keys, crypt_skey: backupC.keys.crypt_skey }, added_at: 1,
+		} } });
+		await expect(keyring.addFromBackup(copy(backupC))).resolves.toMatchObject({ userHash: carol });
+	});
+
+	it('is refused as unavailable while an account on the way cannot be reached, and added once it can', async () => {
+		const { client: C, backup: backupC } = await backupOf('Carol');
+		await startApp(A);
+		await A.app.store.login(A.hash);
+		const keyring = await keyringOf();
+		await keyring.addFromBackup(copy(backupB));
+		// Bob's slots cannot be fetched now; Alice's own are read as before
+		const route = server.route;
+		const bobsRows = new Set([...server.table('user_storage').values()].filter((r) => r.user_hash === B.hash).map((r) => r.uuid));
+		server.route = (url) => {
+			const uuid = /uuid='([^']+)'/.exec(decodeURIComponent(url))?.[1];
+			if (/\/shapes\?table=user_storage/.test(url) && uuid && bobsRows.has(uuid)) return Promise.reject(new TypeError('Failed to fetch'));
+			return route!(url);
+		};
+		await expect(keyring.addFromBackup(copy(backupC))).rejects.toMatchObject({ code: 'unavailable' });
+		expect((await (await em()).listKeyring()).accounts.map((a: { userHash: string }) => a.userHash)).toEqual([B.hash]);
+		server.route = route;
+		await expect(keyring.addFromBackup(copy(backupC))).resolves.toMatchObject({ userHash: C.hash });
 	});
 });
 
@@ -379,14 +449,15 @@ describe('an account whose certificate is not its own', () => {
 
 describe('an account of another server', () => {
 	it('is opened here, its card published here when this server has none, and shown as from there · on here', async () => {
+		// this server never had its card (gone before the add, so it never confirmed one: a first-time
+		// account here, which publishes its card; a card it confirmed and then lost is refused instead)
+		server.table('user_cards').delete(B.hash);
 		const keyring = await keyringOf();
 		await keyring.addFromBackup(copy(backupB), { server: FAR });
 		expect(keyring.accounts[0].server).toBe(FAR);
 		const { serverLine } = await import('@/lib/keyring/keyring');
 		expect(serverLine(keyring.accounts[0].server)).toMatch(/^from partner\.example · on /);
 
-		// this server never had its card
-		server.table('user_cards').delete(B.hash);
 		await keyring.activate(keyring.accounts[0]);
 		expect(A.app.store.currentUserHash).toBe(B.hash);
 		expect(cardOn(B.hash)?.sign_pkey).toBe(backupB.identity.sign_pkey);

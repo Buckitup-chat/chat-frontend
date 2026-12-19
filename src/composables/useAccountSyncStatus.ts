@@ -2,8 +2,11 @@ import { ref, computed, watch, onScopeDispose, type ComputedRef } from 'vue';
 import { accountOutboxSnapshot, awaitingOwnerIds, onOutboxChange } from '@/lib/data/outbox';
 import { intentsOf, onIntentChange } from '@/lib/data/intents';
 import { hasBlockedShapes, onBlockedChange } from '@/lib/data/accessGate';
+import { cardRefusalOf } from '@/lib/data/cardRefusal';
 
-export type AccountSyncState = 'offline' | 'syncing' | 'awaiting_owner' | 'needs_attention' | 'synced';
+export type AccountSyncState = 'offline' | 'syncing' | 'awaiting_owner' | 'needs_attention' | 'synced'
+	/** Sending is held: the server refused this account's card on reconnect (cardRefusal.ts). */
+	| 'card_missing' | 'card_deleted' | 'card_invalid';
 
 export interface AccountQueueCounts {
 	intents: number;
@@ -68,6 +71,8 @@ export function useAccountSyncStatus(
 	onScopeDispose(onBlockedChange(() => { accessBlocked.value = hasBlockedShapes(); }));
 
 	return computed(() => {
+		const refused = cardRefusalOf(userHash());
+		if (refused) return `card_${refused}` as const;
 		const state = accountSyncState(online(), counts.value);
 		return state === 'synced' && (readFallback() || accessBlocked.value) ? 'syncing' : state;
 	});

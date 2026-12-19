@@ -1,13 +1,15 @@
 // @vitest-environment jsdom
 // Personas (task-subaccounts-client.md § Personas): identities derived from
-// the master's keys and an index, listed in its encrypted `personas` slot.
+// the master's keys and an index. New ones are personas v2, kept in the
+// master's keyring with their keys; v1 ones stay listed in its `personas` slot.
 // A new persona's card is published proven by the persona, through the owner
 // check derived cards pass; once active, a persona is an identity like any
 // other (identityActivation.test.ts), and its slot can be rebuilt from its
 // cards alone.
 import 'fake-indexeddb/auto';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { derivePersona, wipePersona } from '@buckitup/pq-client/personas';
+import { derivePersonaV2, wipePersonaV2 } from '@buckitup/pq-client/personas';
+import { KEYRING_SLOT, keyringPatch } from '@buckitup/pq-client/keyring';
 import { signedUserCard } from '@buckitup/pq-client/derivedIdentity';
 import { verifyUserCard } from '@buckitup/pq-client/verifyCard';
 import { toBytes } from '@buckitup/pq-client/signature';
@@ -64,23 +66,40 @@ const accountKeys = async () => {
 	const keys = await (await em()).exportVaultKeys();
 	return { signSkey: toBytes(keys.sign_skey), cryptSkey: toBytes(keys.crypt_skey) };
 };
+// New personas are v2: kept in the master's keyring, their hashes those of persona/v2.
 /** Persona `index`'s card as another device of the account would publish it. */
 const cardElsewhere = async (index: number, name: string) => {
-	const persona = derivePersona(await accountKeys(), index);
+	const persona = derivePersonaV2(await accountKeys(), index);
 	try {
 		return signedUserCard({ ...persona, cardName: name }, 1_700_000_000 + index, name);
 	} finally {
-		wipePersona(persona);
+		wipePersonaV2(persona);
 	}
 };
-const hashOf = async (index: number) => (await em()).personaUserHash(index);
+/** Persona `index`'s keyring entry as another device of the account would keep it, from its published card. */
+const entryElsewhere = async (index: number, name: string) => {
+	const { personaKeyringEntry } = await import('@/lib/personas/personaMigration');
+	const persona = derivePersonaV2(await accountKeys(), index);
+	try {
+		return personaKeyringEntry(persona, index, { name, created_at: 5 }, { row: cardOf(persona.userHash)!, verified: true }, 2)!;
+	} finally {
+		wipePersonaV2(persona);
+	}
+};
+const hashOf = async (index: number) => (await em()).personaUserHash(index, 2);
 const cardOf = (userHash: string) => server.table('user_cards').get(userHash);
 const proofsBy = (author: string) => server.proofs.filter((p) => p.author === author);
 type PersonasSlot = { kind: 'found'; entries: Map<number, { name: string; created_at: number; hidden?: boolean }> } | { kind: 'absent' | 'unavailable' };
 const personasSlot = async () => (await (await em()).readPersonasSlot()) as PersonasSlot;
+type Kept = { label: string; persona?: { index: number; version?: number; hidden?: boolean } } | null;
+const keptPersonas = async () => Object.values((((await (await em()).loadSlotJson(KEYRING_SLOT)) ?? {}) as { entries?: Record<string, Kept> }).entries ?? {})
+	.filter((e): e is NonNullable<Kept> => !!e?.persona);
+/** The indexes the legacy slot lists or the keyring keeps a persona under; the slot's state when neither holds any. */
 const listedIndexes = async () => {
 	const slot = await personasSlot();
-	return slot.kind === 'found' ? [...slot.entries.keys()].sort((a, b) => a - b) : slot.kind;
+	const kept = (await keptPersonas()).map((e) => e.persona!.index);
+	if (slot.kind !== 'found' && !kept.length) return slot.kind;
+	return [...new Set([...(slot.kind === 'found' ? slot.entries.keys() : []), ...kept])].sort((a, b) => a - b);
 };
 
 let A: Client;
@@ -228,13 +247,13 @@ describe('creating a persona', () => {
 		expect(cardOf(created.userHash)).toBeUndefined();
 		expect(proofsBy(created.userHash)).toEqual([]);
 		// the persona's card would make it the server's owner: it cannot be opened yet
-		await expect(A.app.store.activatePersona(0, 'Work')).rejects.toThrow(/not on the server yet/);
+		await expect(A.app.store.activatePersona(0, 'Work', 2)).rejects.toThrow(/not on the server yet/);
 		expect(A.app.store.currentUserHash).toBe(A.hash);
 
 		deviceAdmin = OWNER;
 		await vi.waitFor(() => expect(cardOf(created.userHash)?.name).toBe('Work'), { timeout: 15_000, interval: 100 });
 		expect(proofsBy(created.userHash).every(proofIsValid)).toBe(true);
-		await A.app.store.activatePersona(0, 'Work');
+		await A.app.store.activatePersona(0, 'Work', 2);
 		expect(A.app.store.currentUserHash).toBe(created.userHash);
 	}, 30_000);
 });
@@ -280,7 +299,7 @@ describe('a creation that waited for the server\'s owner', () => {
 		// reads of that card get no answer here for now, so nothing settles the claim before the owner appears
 		unanswered.add(zero);
 		server.table('user_cards').set(zero, await cardElsewhere(0, 'Theirs'));
-		await (await em()).saveSlotJson('personas', { $keyed: ['personas'], personas: { 0: { name: 'Theirs', created_at: 5 } } });
+		await (await em()).saveSlotJson(KEYRING_SLOT, keyringPatch({ [zero]: await entryElsewhere(0, 'Theirs') }));
 
 		// the owner appears; this device's queued card goes out and meets theirs
 		deviceAdmin = OWNER;
@@ -291,8 +310,7 @@ describe('a creation that waited for the server\'s owner', () => {
 
 		await personas.load();
 		expect(personas.pending).toBeNull();
-		const slot = await personasSlot();
-		expect(slot.kind === 'found' && [...slot.entries].map(([i, e]) => [i, e.name])).toEqual([[0, 'Theirs'], [1, 'Mine']]);
+		expect((await keptPersonas()).map((e) => [e.persona!.index, e.label]).sort()).toEqual([[0, 'Theirs'], [1, 'Mine']]);
 		const one = await hashOf(1);
 		expect(cardOf(zero)?.name).toBe('Theirs');
 		expect(cardOf(one)?.name).toBe('Mine');
@@ -340,7 +358,7 @@ describe('a persona as the active identity', () => {
 		const work = await (await personasOf()).create('Work');
 		const alicesPkey = (await (await em()).exportVaultKeys()).sign_pkey;
 		const read = holdCardRead(work.userHash);
-		const opening = settledOf(store.activatePersona(0, 'Work'));
+		const opening = settledOf(store.activatePersona(0, 'Work', 2));
 		await vi.waitFor(() => expect(read.reached()).toBe(true), HELD);
 		await store.login(A.hash);
 		read.release();
@@ -392,8 +410,8 @@ describe('a persona as the active identity', () => {
 		const work = await personas.create('Work');
 		await personas.activate(work);
 		await expect(personas.create('Nested')).rejects.toThrow(/account your passkey opens/);
-		await expect(personas.rename(0, 'Renamed')).rejects.toThrow(/account your passkey opens/);
-		await expect(personas.setHidden(0, true)).rejects.toThrow(/account your passkey opens/);
+		await expect(personas.rename(work.userHash, 'Renamed')).rejects.toThrow(/account your passkey opens/);
+		await expect(personas.setHidden(work.userHash, true)).rejects.toThrow(/account your passkey opens/);
 	});
 });
 
@@ -401,24 +419,23 @@ describe('renaming and hiding', () => {
 	it('renames the card and the entry together, and hides an entry without freeing its index', async () => {
 		const personas = await personasOf();
 		const work = await personas.create('Work');
-		await personas.rename(work.index, 'Office');
+		await personas.rename(work.userHash, 'Office');
 		expect(cardOf(work.userHash)?.name).toBe('Office');
 		expect(verifyUserCard(cardOf(work.userHash)!).status).toBe('verified');
 		expect(proofsBy(work.userHash).every(proofIsValid)).toBe(true);
 		expect(personas.visible.map((p) => p.name)).toEqual(['Office']);
 
-		await personas.setHidden(work.index, true);
+		await personas.setHidden(work.userHash, true);
 		expect(personas.visible).toEqual([]);
 		expect(personas.hidden.map((p) => p.name)).toEqual(['Office']);
-		const slot = await personasSlot();
-		expect(slot.kind === 'found' && slot.entries.get(0)).toMatchObject({ name: 'Office', hidden: true });
+		expect((await keptPersonas()).find((e) => e.persona!.index === 0)).toMatchObject({ label: 'Office', persona: { index: 0, version: 2, hidden: true } });
 		// a hidden persona keeps its index taken, and can still be opened
 		expect((await personas.create('Next')).index).toBe(1);
 		await personas.activate(personas.hidden[0]);
 		expect(A.app.store.currentUserHash).toBe(work.userHash);
 		await A.app.store.returnToMaster();
 
-		await personas.setHidden(work.index, false);
+		await personas.setHidden(work.userHash, false);
 		expect(personas.visible.map((p) => p.name)).toEqual(['Office', 'Next']);
 	});
 });

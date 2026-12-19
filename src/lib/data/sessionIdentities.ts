@@ -19,13 +19,17 @@ import { isPersonaIndex } from '@buckitup/pq-client/personas';
  * a note's peer, or one of its personas, whose card the account publishes
  * when it creates it (task-subaccounts-client.md § Personas).
  */
-export type DerivedSigner = { kind: 'notes' } | { kind: 'note-peer'; noteId: string } | { kind: 'persona'; index: number };
+export type DerivedSigner = { kind: 'notes' } | { kind: 'note-peer'; noteId: string } | { kind: 'persona'; index: number; version?: 2 };
 
 export const isDerivedSigner = (v: unknown): v is DerivedSigner => {
 	if (!v || typeof v !== 'object') return false;
 	const s = v as { kind?: unknown; noteId?: unknown; index?: unknown };
 	if (s.kind === 'notes') return Object.keys(s).length === 1;
-	if (s.kind === 'persona') return isPersonaIndex(s.index) && Object.keys(s).length === 2;
+	// A persona v2 says so; one with no version, a write queued before v2 among them, is v1.
+	if (s.kind === 'persona') {
+		const { version } = s as { version?: unknown };
+		return isPersonaIndex(s.index) && (version === undefined ? Object.keys(s).length === 2 : version === 2 && Object.keys(s).length === 3);
+	}
 	return s.kind === 'note-peer' && isNoteId(s.noteId) && Object.keys(s).length === 2;
 };
 

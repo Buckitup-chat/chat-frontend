@@ -108,11 +108,9 @@ export const useKeyringStore = defineStore('keyring', () => {
 
 	const activate = (account: KeyringView) => $userPQ.activateKeyringAccount(account.userHash);
 
-	watch(() => $userPQ.masterUserHash, (master) => {
-		if (master !== loadedFor) reset();
-	});
-	watch(() => $userPQ.activeIsMaster, (isMaster) => {
-		if (isMaster && $userPQ.masterUserHash !== loadedFor && state.value !== 'loading') void load();
+	watch([() => $userPQ.masterUserHash, () => $userPQ.activeIsMaster], ([master, isMaster], [previousMaster]) => {
+		if (master !== previousMaster && master !== loadedFor) reset();
+		if (isMaster && master !== loadedFor && state.value !== 'loading') void load();
 	}, { immediate: true });
 
 	return { accounts: sorted, state, error, byHash, load, addFromBackup, beginImport, addLocal, activate, reset };

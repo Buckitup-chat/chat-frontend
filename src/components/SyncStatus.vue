@@ -16,6 +16,9 @@ const LABELS: Record<AccountSyncState, string> = {
   awaiting_owner: 'Waits for the server\'s owner',
   needs_attention: 'Needs attention',
   synced: 'Synced',
+  card_missing: 'Sending paused: the server has no card for this account. Your changes are kept on this device.',
+  card_deleted: 'Sending paused: this account\'s card was deleted on the server. Your changes are kept on this device.',
+  card_invalid: 'Sending paused: this account\'s card on the server does not match it. Your changes are kept on this device.',
 }
 </script>
 
@@ -53,7 +56,10 @@ const LABELS: Record<AccountSyncState, string> = {
   background-color: #94a3b8;
 }
 
-.status-dot.needs_attention {
+.status-dot.needs_attention,
+.status-dot.card_missing,
+.status-dot.card_deleted,
+.status-dot.card_invalid {
   background-color: #ef4444;
   box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.2);
 }

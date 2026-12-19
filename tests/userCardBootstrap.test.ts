@@ -196,6 +196,7 @@ interface Manager {
 	login(userHash: string): Promise<unknown>;
 	logout(): Promise<void>;
 	exportVaultKeys(): Promise<{ sign_skey: string }>;
+	exportBackup(identity: Row): Promise<{ keys: Record<string, string> }>;
 	importVaultKeys(keys: unknown, identity: Row, opts?: { lock?: 'prf' | 'legacy' }): Promise<{ status: string; userHash: string }>;
 	isAuth: boolean;
 	currentUserHash: string | null;
@@ -346,8 +347,8 @@ describe('one durable intent and one exact signed snapshot before any HTTP', () 
 	it('importing an account publishes its card through the durable path too, inside the imported account\'s session', async () => {
 		const source = freshManager();
 		await source.createUserVault({ name: 'Imported', lock: 'legacy' });
-		const keys = await source.exportVaultKeys();
 		const identity = { ...(await source.getLocalUserCards())[0] };
+		const { keys } = await source.exportBackup(identity);
 		await source.logout();
 		await newDevice();
 		snapshotsAtHttp.length = 0;
@@ -848,8 +849,8 @@ describe('import reports whether the card write is durable', () => {
 	const exported = async () => {
 		const source = freshManager();
 		await source.createUserVault({ name: 'Imported', lock: 'legacy' });
-		const keys = await source.exportVaultKeys();
 		const identity = { ...(await source.getLocalUserCards())[0] };
+		const { keys } = await source.exportBackup(identity);
 		await source.logout();
 		await newDevice();
 		return { keys, identity };
@@ -1121,8 +1122,8 @@ const newDevice = async () => {
 const exportAccount = async () => {
 	const source = freshManager();
 	await source.createUserVault({ name: 'Imported', lock: 'legacy' });
-	const keys = await source.exportVaultKeys();
 	const identity = { ...(await source.getLocalUserCards())[0] };
+	const { keys } = await source.exportBackup(identity);
 	await source.logout();
 	return { keys, identity };
 };

@@ -5,7 +5,7 @@ import type { UserCardRow } from '@buckitup/pq-client/types';
 
 export {
 	PERSONAS_SLOT, personasPatch, personaEntriesOf as entriesOf,
-	lowestFreePersonaIndex as lowestFreeIndex, scanPersonaCards,
+	lowestFreePersonaIndex as lowestFreeIndex, scanPersonaCards, scanPersonaCardsByVersion,
 	RECOVERY_STOP_AFTER, PersonaReadUnavailableError,
 } from '@buckitup/pq-client/personas';
 export type {

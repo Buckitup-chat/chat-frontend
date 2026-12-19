@@ -22,7 +22,7 @@ import { markSignedRows, noteWriteRefusal } from './noteDialogs';
 import {
 	enqueue, stopDrainLoop as stopOutboxLoop, awaitEntryOutcome, dependencyBlockFor, wakeAccountSender, releaseNetworkBackoffs,
 	approvalHeldShapes, approvalProbeCandidate, isDerivedApprovalScope, sendApprovalProbe, onApprovalHeldChange, AWAITING_APPROVAL_MESSAGE, AWAITING_OWNER_MESSAGE,
-	awaitDeliveryVerdict, submitEntryToSender, SessionFencedError, dependencyCandidates, DependencyDiscoveryError, wakeOutbox,
+	awaitDeliveryVerdict, submitEntryToSender, SessionFencedError, dependencyCandidates, DependencyDiscoveryError, wakeOutbox, markEntryDispatching,
 	type HeldReason, type DeliveryVerdict, type DiscoveryOutcome, type EntryOutcome, type OutboxEntry,
 } from './outbox';
 import { setWriteProber, syncBlockedWrites } from './accessGate';
@@ -104,6 +104,17 @@ function validateBatchResults(results: unknown, mutationCount: number, status: n
 	}
 }
 
+let writesHeldFor: string | null = null;
+
+/**
+ * Holds every write while `userHash` (an identity opened offline from a card
+ * the server confirmed before) waits for the live card check; null releases.
+ * The session's owner sets and clears it (EncryptionManagerPQ).
+ */
+export function holdWrites(userHash: string | null): void {
+	writesHeldFor = userHash;
+}
+
 export interface SendResult {
 	txids: number[];
 	results: IngestRowResult[];
@@ -117,6 +128,8 @@ export interface SendResult {
  * may resolve them via the signature identity check.
  */
 export async function sendMutations(mutations: unknown[], signSkey: Uint8Array): Promise<SendResult> {
+	// Held as no connection is: the write stays queued and is retried once released.
+	if (writesHeldFor) throw new IngestError(`ingest held: ${writesHeldFor}'s card is not confirmed by the server yet`, { permanent: false, network: true });
 	let resp: Response;
 	try {
 		resp = await api.ingestWithAuthEach(mutations, signSkey);
@@ -290,6 +303,8 @@ export interface LiveSendOptions {
 	signer?: DerivedSigner;
 	/** A notes-list write: the changes its row was planned from, kept on the outbox entry. */
 	notesOps?: unknown[];
+	/** A keyring write: the patch its row was planned from, kept on the outbox entry. */
+	jsonPatch?: Record<string, unknown>;
 }
 
 export async function sendMutationsAndAwaitShape(
@@ -319,6 +334,7 @@ export async function sendMutationsAndAwaitShape(
 		...(opts.fileIds?.length ? { fileIds: opts.fileIds } : {}),
 		...(opts.signer ? { signer: opts.signer } : {}),
 		...(opts.notesOps?.length ? { notesOps: opts.notesOps } : {}),
+		...(opts.jsonPatch ? { jsonPatch: opts.jsonPatch, unsent: true } : {}),
 	};
 	const outboxId = await enqueue(mutations, owner, discovery.kind === 'blocked'
 		? { discoveryBlocked: discovery.block, sourceIntentId: opts.sourceIntentId, observeAttempt: true, ...extra }
@@ -449,6 +465,63 @@ async function requireNotesRowCurrent(account: string, mutations: unknown[]): Pr
 		: 'outbox: a notes-list write planned against an older revision of the slot waits to be planned again', { permanent: false });
 }
 
+/**
+ * A keyring row (an entry with its `jsonPatch`) goes only while it cannot
+ * overwrite a revision it was not built on. Before every attempt, the slot's
+ * latest revision is read and verified as for a notes-list row, and:
+ *   - it is this row, or the one this row was built on: the row goes;
+ *   - no request has carried this row yet (the entry's `unsent` mark): it
+ *     never landed, whatever the latest revision's timestamp, and is planned
+ *     again from its patch on that revision (replanPatchWrites);
+ *   - it is as new as this row or newer, and a request may have carried this
+ *     row: it may have landed in an attempt that got no answer, and been
+ *     written over since. It goes as it is — the server takes only a newer
+ *     timestamp, so it cannot overwrite that revision — and the server's
+ *     answer settles it as for any write: the same row stands, or a conflict
+ *     the delivery path checks. It is never planned again over that revision;
+ *   - it is older than this row, or there is none while this row names one:
+ *     this row never landed (the latest revision would be it or newer), and
+ *     would replace a revision it was not built on. It is planned again.
+ * Planned again, it goes back into the slot's waiting intent with the slot's
+ * other keyring rows that never landed, and is dropped.
+ * While the latest revision cannot be read or verified the attempt waits. What
+ * remains is the time between that read and the server taking the row: a
+ * revision another device writes then is still overwritten, since the server
+ * checks only the timestamp.
+ */
+async function requirePatchRowCurrent(account: string, mutations: unknown[], entry: OutboxEntry): Promise<void> {
+	const row = ((mutations[0] as { modified?: Record<string, unknown>; changes?: Record<string, unknown> } | undefined)?.modified
+		?? (mutations[0] as { changes?: Record<string, unknown> } | undefined)?.changes ?? {}) as {
+		uuid?: string; sign_hash?: string | null; parent_sign_hash?: string | null; owner_timestamp?: number | string;
+	};
+	const uuid = String(row.uuid ?? '');
+	const [{ getLiveServerStateWithin }, { verifyReplicatedRow }, { getVerifiedSignPkey }] = await Promise.all([
+		import('./userStorageBase'), import('./rowVerification'), import('./cardRegistry'),
+	]);
+	const live = await getLiveServerStateWithin(account, uuid, NOTES_ROW_LIVE_WAIT_MS);
+	if (live.state === 'unavailable') {
+		throw new IngestError('outbox: a keyring write waits until the slot\'s latest revision can be read', { permanent: false });
+	}
+	const tip = live.state === 'found' ? live.row : null;
+	if (tip && (await verifyReplicatedRow('user_storage', tip as unknown as Record<string, unknown>, getVerifiedSignPkey)).status !== 'verified') {
+		throw new IngestError('outbox: a keyring write waits until the slot\'s latest revision can be verified', { permanent: false });
+	}
+	if (tip && tip.sign_hash === row.sign_hash) return;
+	if ((tip?.sign_hash ?? null) === (row.parent_sign_hash ?? null)) return;
+	if (!entry.unsent && tip && Number(tip.owner_timestamp) >= Number(row.owner_timestamp)) return;
+	const { replanPatchWrites } = await import('./intentRecovery');
+	let replanned: boolean;
+	try {
+		replanned = await replanPatchWrites(account, uuid, tip ? Number(tip.owner_timestamp) : -1, entry.id);
+	} catch (e) {
+		throw new IngestError(`outbox: a keyring write built on an older revision of the slot cannot be planned again now (${String((e as Error)?.message ?? e)})`, { permanent: false });
+	}
+	if (replanned) wakeOutbox(account);
+	throw new IngestError(replanned
+		? 'outbox: a keyring write built on an older revision of the slot is planned again'
+		: 'outbox: a keyring write built on an older revision of the slot waits to be planned again', { permanent: false });
+}
+
 const replaySend = (account: string, signingKey: SigningKeySource) => async (mutations: unknown[], entry?: OutboxEntry) => {
 	// Its confirmation reads the row's dialog: a note's is read as a note's (noteDialogs.ts).
 	markSignedRows(mutations, entry?.signer);
@@ -465,9 +538,15 @@ const replaySend = (account: string, signingKey: SigningKeySource) => async (mut
 	const refusal = noteWriteRefusal(mutations, entry?.signer);
 	if (refusal) throw new IngestError(`outbox: ${refusal}`, { permanent: true });
 	if (entry?.notesOps?.length && entry.relation === 'user_storage') await requireNotesRowCurrent(account, mutations);
+	if (entry?.jsonPatch && entry.relation === 'user_storage') await requirePatchRowCurrent(account, mutations, entry);
 	if (signer && entry?.relation === 'user_cards') await requireOwnerOrCard(author);
 	const key = signer ? await signer.signingKey() : await resolveSigningKey(signingKey);
 	try {
+		// From here a request may carry the row: a keyring write records so
+		// first, or is not sent this attempt (requirePatchRowCurrent).
+		if (entry?.jsonPatch && entry.unsent && !(await markEntryDispatching(entry.id))) {
+			throw new IngestError('outbox: a keyring write could not be recorded as sent; it is not sent this attempt', { permanent: false });
+		}
 		return await sendMutationsWithRetry(mutations, key, {
 			retries: 0,
 			networkRetries: 0,

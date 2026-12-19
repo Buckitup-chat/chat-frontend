@@ -1,7 +1,7 @@
 // The transfer queue's contract (board §2.1, screen 10): rows are
 // independent, pause is honest resume, order is the schedule, and a batch
 // becomes ONE message from whatever rows survive.
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { setActivePinia, createPinia } from 'pinia';
 
 const uploads = new Map(); // name -> { resolve, reject, signal, opts }
@@ -79,6 +79,16 @@ describe('transfer queue', () => {
 		uploadAttachment.mockClear();
 		captureMessageIntent.mockClear();
 		dispatchMessageIntent.mockClear();
+	});
+	// A test may end with a row still active — hashing, or waiting on its
+	// upload. Left running, it reaches the shared fake upload during the NEXT
+	// test, where finish() and the call counts would take it for that test's.
+	// Stop every row and wait until none is active: an aborted row leaves only
+	// after its upload call has been made and rejected.
+	afterEach(async () => {
+		const store = useTransfersStore();
+		await store.cancelAll();
+		await vi.waitFor(() => expect(store.items.some((i) => i.status === 'active')).toBe(false));
 	});
 
 	it('drains sequentially: one active row, the rest wait', async () => {
@@ -187,9 +197,9 @@ describe('transfer queue', () => {
 		await store.enqueueBatch('u_peer', [file('a'), file('b')], '');
 		await tick();
 		for (const it of [...store.items]) await store.cancel(it.id);
-		await tick();
+		// the active row leaves only once its abort settles, after its hash
+		await vi.waitFor(() => expect(store.items).toHaveLength(0));
 		expect(sentMessages).toHaveLength(0);
-		expect(store.items).toHaveLength(0);
 	});
 
 	// §2.2: pause must not reset the upload — resume re-enters with the SAME

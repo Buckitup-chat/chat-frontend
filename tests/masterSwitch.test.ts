@@ -186,6 +186,85 @@ describe('making an added account the master on this device', () => {
 	});
 });
 
+describe('two devices with different masters, as the change of master leaves them', () => {
+	it('each sees what the other adds later, through the other master: Alice\'s phone through Bob, Bob\'s device through Alice', async () => {
+		const { A, B, backupA } = await world();
+		// Alice's phone: Alice, restored from her file, stays its master
+		const phone = newClient('Alice phone');
+		await startApp(phone);
+		await phone.app.store.importBackup(copy(backupA), { lock: 'legacy' } as never);
+		// Alice's own device makes Bob its master: Bob's keyring gets Alice
+		await startApp(A);
+		await A.app.store.login(A.hash);
+		await A.app.store.makeMaster(B.hash);
+		expect(await listSet()).toEqual([['master', 'Bob', 0], ['account', 'Alice', 1]]);
+
+		// the phone adds Carol to Alice
+		const C = newClient('Carol');
+		await register(C);
+		const backupC = await backupOf(C);
+		await startApp(phone);
+		await phone.app.store.login(A.hash);
+		await (await stores()).keyring.addFromBackup(copy(backupC));
+		expect(await listSet()).toEqual([['master', 'Alice', 0], ['account', 'Bob', 1], ['account', 'Carol', 1]]);
+
+		// the other device, its master Bob, reaches Carol through Alice
+		await restart(A);
+		await A.app.store.login(B.hash);
+		expect(await listSet()).toEqual([['master', 'Bob', 0], ['account', 'Alice', 1], ['account', 'Carol', 2]]);
+
+		// it adds Dave to Bob; the phone reaches Dave through Bob
+		const D = newClient('Dave');
+		await register(D);
+		const backupD = await backupOf(D);
+		await restart(A);
+		await A.app.store.login(B.hash);
+		await (await stores()).keyring.addFromBackup(copy(backupD));
+		await startApp(phone);
+		await phone.app.store.login(A.hash);
+		expect(await listSet()).toEqual([['master', 'Alice', 0], ['account', 'Bob', 1], ['account', 'Carol', 1], ['account', 'Dave', 2]]);
+		// and opens him from there
+		await phone.app.store.activateSetIdentity(D.hash);
+		expect(phone.app.store.currentUserHash).toBe(D.hash);
+	});
+});
+
+// An import is one-way (task-subaccounts-client.md § Acceptance, D2): no change of master, no path back.
+describe('two devices with different masters, after an import only', () => {
+	it('Alice adds Bob from his file: Bob\'s keyring does not get Alice, and Bob\'s own device sees nothing of her set', async () => {
+		// Bob on his own device, its master; Alice adds him from his file on hers
+		const { A, B } = await world();
+		const C = newClient('Carol');
+		await register(C);
+		const backupC = await backupOf(C);
+		const D = newClient('Dave');
+		await register(D);
+		const backupD = await backupOf(D);
+
+		// Alice's device adds Carol to Alice afterwards
+		await restart(A);
+		await A.app.store.login(A.hash);
+		await (await stores()).keyring.addFromBackup(copy(backupC));
+
+		// Bob's device, which never switched, adds Dave to Bob
+		await startApp(B);
+		await B.app.store.login(B.hash);
+		await (await stores()).keyring.addFromBackup(copy(backupD));
+		// Bob's keyring, as Bob's device reads and verifies it from the server: Dave, and no Alice
+		const bobKeyring = (await (await em()).loadSlotJson('keyring', { strict: true })) as { entries?: Record<string, unknown> } | null;
+		expect(Object.keys(bobKeyring?.entries ?? {})).toEqual([D.hash]);
+		// its set: Bob and Dave, nothing of Alice or Carol
+		expect(await listSet()).toEqual([['master', 'Bob', 0], ['account', 'Dave', 1]]);
+
+		// Alice's device reaches Bob and his set: Dave through Bob
+		await restart(A);
+		await A.app.store.login(A.hash);
+		expect(await listSet()).toEqual([['master', 'Alice', 0], ['account', 'Bob', 1], ['account', 'Carol', 1], ['account', 'Dave', 2]]);
+		await A.app.store.activateSetIdentity(D.hash);
+		expect(A.app.store.currentUserHash).toBe(D.hash);
+	});
+});
+
 describe('a change of master stopped part way', () => {
 	it('before Alice is on the server in Bob\'s keyring: nothing changes here, and no passkey is asked', async () => {
 		const { A, B } = await world();
@@ -286,14 +365,8 @@ describe('a change of master stopped part way', () => {
 });
 
 describe('what cannot become the master', () => {
-	it('a persona, which has no backups of its own', async () => {
-		const { A } = await world();
-		const { personas } = await stores();
-		await personas.create('Alice at work');
-		const persona = personas.personas[0];
-		await expect(A.app.store.makeMaster(persona.userHash)).rejects.toMatchObject({ code: 'persona' });
-		expect(markers(A)).toEqual([]);
-	});
+	// A persona kept in a keyring with its keys can be made the master, and
+	// one only listed cannot: personaMaster.test.ts.
 
 	it('an account that signs in on this device with a vault of its own', async () => {
 		const { A, B, backupB } = await world();

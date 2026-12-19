@@ -99,6 +99,15 @@ export const modalRegistry = {
 		icon: '_icon_backups',
 	},
 
+	account_restore_phrase: {
+		header: true,
+		modalStatic: true,
+		component: 'Modal_Account_Restore_Phrase',
+		modalClass: 'modal-sm',
+		title: 'Restore from recovery phrase',
+		icon: '_icon_backups',
+	},
+
 	signin: {
 		header: false,
 		component: 'Modal_SignIn',

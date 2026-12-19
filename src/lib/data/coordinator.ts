@@ -106,6 +106,10 @@ export async function discoverDependencies(
 	if (chained) {
 		const chainKey = chainKeyFor(relation, row);
 		for (const e of all) {
+			// A keyring write the server refused for good: nothing waits on it. A
+			// later keyring write is sent only while it is planned on the server's
+			// latest revision, or is planned again there (ingest.ts, requirePatchRowCurrent).
+			if (e.status === 'quarantined' && e.jsonPatch) continue;
 			if (chainKeyFor(e.relation, rowOfEntry(e)) === chainKey) deps.add(e.id);
 		}
 	}

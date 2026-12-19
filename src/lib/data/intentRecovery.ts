@@ -8,7 +8,7 @@ import {
 	SessionFencedError, readableOwnEntries, type SessionToken,
 } from './outbox';
 import {
-	withStorageSlotLock, signAndDispatchDurably, BaseUnavailableError, NothingToWriteError, settleReplacedNotesWrites,
+	withStorageSlotLock, signAndDispatchDurably, BaseUnavailableError, NothingToWriteError, settleReplacedNotesWrites, mergeJsonPatch,
 	isReconcilableStorageConflict, MAX_CONFLICT_RECONCILE_ATTEMPTS, RECONCILE_RETRY_DELAY_MS,
 	type StorageIntentPayload,
 } from './storageIntent';
@@ -38,6 +38,8 @@ export interface ReadyRowIntent {
 	signer?: DerivedSigner;
 	/** A notes-list row: the changes it was planned from, kept with it until it is delivered (storageIntent.ts). */
 	notesOps?: unknown[];
+	/** A keyring row: the patch it was planned from, kept with it until it is delivered (planAgainstLatest). */
+	jsonPatch?: Record<string, unknown>;
 }
 
 export interface MessageIntentPayload {
@@ -304,6 +306,7 @@ async function signAndDispatchIntentUnguarded(
 			...(intent.fileIds?.length ? { fileIds: intent.fileIds } : {}),
 			...(intent.signer ? { signer: intent.signer } : {}),
 			...(intent.notesOps?.length ? { notesOps: intent.notesOps } : {}),
+			...(intent.jsonPatch ? { jsonPatch: intent.jsonPatch } : {}),
 			onDurable: async (outboxId) => {
 				if (opts.token && !sameSessionToken(opts.token, currentSessionToken())) {
 					throw new SessionFencedError(`signAndDispatchIntent: the session changed before intent ${intentId} was linked to its outbox entry`);
@@ -502,6 +505,74 @@ export async function replanNotesWrites(userHash: string, uuid: string): Promise
 					replacedOpCount: before + ops.length,
 				}
 				: { kind: 'storage', relation: 'user_storage', userHash, uuid, deletedFlag: false, valueB64: '', notesOps: ops, replaces: refs, replacedOpCount: ops.length, revision: 0 };
+			const id = waiting ? ((await updateIntent(waiting.id, next)) ? waiting.id : null) : await enqueueIntent(next, userHash, 'user_storage');
+			if (!id) return false;
+			const back = await getIntent<StorageIntentPayload>(id).catch(() => null);
+			if (!back || !refs.every((ref) => back.intent.replaces?.includes(ref))) return false;
+			replaces = back.intent.replaces ?? [];
+		}
+		if (!replaces.length) return false;
+		return settleReplacedNotesWrites(userHash, replaces);
+	});
+}
+
+/**
+ * replanNotesWrites for the slot's keyring writes (planAgainstLatest): the
+ * rows built and not yet delivered that never landed go back into the slot's
+ * waiting intent as their patches, oldest first and before the edits made
+ * since, and are then settled (discarded, or resolved). A row never landed
+ * when no request has carried it (its entry's `unsent` mark, and `including`,
+ * the entry the caller found so), or when its owner_timestamp is newer than
+ * `newerThan`, the server's latest revision: the server takes only a newer
+ * timestamp and never moves back. Any other row may have landed, and is left
+ * to be delivered and checked as it is. The intent is then built on the latest revision
+ * (materializeStorageIntent), each patch's insert-only and tombstone guards
+ * checked against it. Crash-safe and idempotent as replanNotesWrites is.
+ *
+ * True once every write it replaces is settled.
+ */
+export async function replanPatchWrites(userHash: string, uuid: string, newerThan: number, including?: string): Promise<boolean> {
+	return withStorageSlotLock(userHash, uuid, async () => {
+		const outbox = await readableOwnEntries(userHash);
+		const scan = await intentsOf(userHash);
+		if (scan.issues.some((issue) => issue.owner === 'current')) {
+			throw new Error('replanPatchWrites: an intent record of this account cannot be read — nothing is planned again');
+		}
+		const inSlot = (row: { user_hash?: unknown; uuid?: unknown } | null | undefined) => row?.user_hash === userHash && row.uuid === uuid;
+		const unsent = (row: { user_hash?: unknown; uuid?: unknown; owner_timestamp?: unknown } | null | undefined) =>
+			inSlot(row) && Number(row!.owner_timestamp) > newerThan;
+		// An entry no request has carried (`unsent`), and the one this run is for, never landed whatever its timestamp.
+		const sent = outbox.filter((e) => e.relation === 'user_storage' && e.jsonPatch
+			&& (e.unsent || e.id === including ? inSlot(storageRowOf(e.mutations[0]) as never) : unsent(storageRowOf(e.mutations[0]) as never))
+			&& e.status !== 'quarantined' && e.status !== 'discarded' && e.status !== 'accepted' && e.status !== 'server_accepted_pending_reconcile');
+		const inOutbox = new Set(sent.map((e) => e.sourceIntentId).filter(Boolean));
+		const signed = scan.entries.filter((e) => {
+			const intent = e.intent as Partial<ReadyRowIntent> & { resolved?: unknown };
+			return intent.kind === 'ready-row' && intent.relation === 'user_storage' && intent.resolved !== true
+				&& !!intent.jsonPatch && unsent(intent.row as never);
+		});
+		const waiting = scan.entries.find((e) => (e.intent as Partial<StorageIntentPayload>).kind === 'storage' && (e.intent as StorageIntentPayload).uuid === uuid);
+		const current = waiting?.intent as StorageIntentPayload | undefined;
+		if (current?.notesOps) throw new Error('replanPatchWrites: the slot\'s waiting write is a notes-list write');
+		const listed = new Set(current?.replaces ?? []);
+
+		// A signed intent already in the outbox is its entry: settled with it, its patch counted once.
+		const found = [
+			...sent.map((e) => ({ at: e.createdAt, ref: `outbox:${e.id}`, patch: e.jsonPatch! })),
+			...signed.map((e) => ({ at: e.createdAt, ref: `intent:${e.id}`, patch: inOutbox.has(e.id) ? null : (e.intent as ReadyRowIntent).jsonPatch! })),
+		].filter((w) => !listed.has(w.ref)).sort((a, b) => a.at - b.at);
+		let replaces = [...listed];
+		if (found.length) {
+			const replaced = found.reduce<Record<string, unknown> | null>((merged, w) => (w.patch ? mergeJsonPatch(merged, w.patch) : merged), null) ?? {};
+			const refs = found.map((w) => w.ref);
+			const next: StorageIntentPayload = current
+				? {
+					...current,
+					planAgainstLatest: true,
+					jsonPatch: current.jsonPatch ? mergeJsonPatch(replaced, current.jsonPatch) : replaced,
+					replaces: [...(current.replaces ?? []), ...refs],
+				}
+				: { kind: 'storage', relation: 'user_storage', userHash, uuid, deletedFlag: false, valueB64: '', jsonPatch: replaced, planAgainstLatest: true, replaces: refs, revision: 0 };
 			const id = waiting ? ((await updateIntent(waiting.id, next)) ? waiting.id : null) : await enqueueIntent(next, userHash, 'user_storage');
 			if (!id) return false;
 			const back = await getIntent<StorageIntentPayload>(id).catch(() => null);

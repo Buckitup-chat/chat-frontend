@@ -65,6 +65,10 @@
 		</div>
 
 		<div class="px-3 w-100 mb-3">
+			<button class="btn btn-outline-light w-100" data-test="restore-from-phrase" @click="setMode('phrase')">Restore from recovery phrase</button>
+		</div>
+
+		<div class="px-3 w-100 mb-3">
 			<button class="btn btn-outline-light w-100" @click="setMode('connect')">Sync with other device</button>
 		</div>
 
@@ -299,6 +303,7 @@ function setMode(m) {
 	mode.value = m;
 	if (m === 'create') $mitt.emit('modal::open', { id: 'account_create' });
 	if (m === 'restore') $mitt.emit('modal::open', { id: 'account_restore_local' });
+	if (m === 'phrase') $mitt.emit('modal::open', { id: 'account_restore_phrase' });
 	if (m === 'connect') $mitt.emit('modal::open', { id: 'account_link_device' });
 	if (m === 'friends') $mitt.emit('modal::open', { id: 'account_recover_friends' });
 }

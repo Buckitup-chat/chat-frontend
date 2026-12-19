@@ -30,6 +30,7 @@ const userPQ = reactive({
 	unsent: 0,
 	unsentWriteCount: vi.fn(async () => userPQ.unsent),
 	returnToMaster: vi.fn(async () => actAs(MASTER, 'Alice')),
+	makeMaster: vi.fn(async (_userHash: string) => ({ status: 'signed-in' }) as { status: string }),
 	dismissReturnedAfterReload: vi.fn(() => { userPQ.returnedAfterReload = false; userPQ.identityBeforeReload = null; }),
 	getMyUserByHash: (hash: string) => (hash === MASTER ? { user_hash: MASTER, name: 'Alice' } : undefined),
 });
@@ -43,6 +44,13 @@ const personas = reactive({
 	state: 'listed' as string,
 	activate: vi.fn(async (persona: Persona) => actAs(persona.userHash, persona.name)),
 	create: vi.fn(async (name: string) => ({ index: 9, userHash: 'u_9', name, created_at: 0, card: 'published', resumed: false })),
+	// as the store does: by user_hash, every other persona kept
+	rename: vi.fn(async (userHash: string, name: string) => {
+		personas.personas = personas.personas.map((p) => (p.userHash === userHash ? { ...p, name } : p));
+	}),
+	setHidden: vi.fn(async (userHash: string, hidden: boolean) => {
+		personas.personas = personas.personas.map((p) => (p.userHash === userHash ? { ...p, hidden } : p));
+	}),
 });
 vi.mock('@/store/personas.store', () => ({ usePersonasStore: () => personas }));
 
@@ -51,10 +59,11 @@ const keyring = reactive({
 	accounts: [] as Added[],
 	state: 'listed' as string,
 	activate: vi.fn(async (account: Added) => actAs(account.userHash, account.name)),
+	load: vi.fn(async () => {}),
 });
 vi.mock('@/store/keyring.store', () => ({ useKeyringStore: () => keyring }));
 
-type Node = { kind: string; userHash: string; name: string; label?: string; owner: string; depth: number; server?: string; damaged?: string };
+type Node = { kind: string; userHash: string; name: string; label?: string; owner: string; depth: number; server?: string; damaged?: string; promotable?: boolean };
 const identitySet = reactive({
 	nodes: [] as Node[],
 	state: 'listed' as string,
@@ -62,6 +71,7 @@ const identitySet = reactive({
 	byHash(hash: string | null): Node | null { return this.nodes.find((n: Node) => n.userHash === hash) ?? null; },
 	activate: vi.fn(async (node: Node) => actAs(node.userHash, node.name)),
 	retry: vi.fn(async () => {}),
+	detach: vi.fn(async (userHash: string) => ({ userHash, slot: 'synced' })),
 });
 vi.mock('@/store/identitySet.store', () => ({ useIdentitySetStore: () => identitySet }));
 vi.mock('@/lib/keyring/keyring', () => ({
@@ -153,7 +163,12 @@ beforeEach(() => {
 	identitySet.state = 'listed';
 	screen.phone = true;
 	newSession(MASTER);
-	for (const fn of [userPQ.unsentWriteCount, userPQ.returnToMaster, userPQ.dismissReturnedAfterReload, personas.activate, personas.create, keyring.activate, identitySet.activate, identitySet.retry, mitt.emit]) fn.mockClear();
+	userPQ.makeMaster.mockReset();
+	userPQ.makeMaster.mockImplementation(async (userHash: string) => { actAs(userHash, 'Work'); return { status: 'signed-in' }; });
+	for (const fn of [
+		userPQ.unsentWriteCount, userPQ.returnToMaster, userPQ.dismissReturnedAfterReload, personas.activate, personas.create, personas.rename, personas.setHidden,
+		keyring.activate, keyring.load, identitySet.activate, identitySet.retry, identitySet.detach, mitt.emit,
+	]) fn.mockClear();
 	swal.fire.mockReset();
 	swal.fire.mockImplementation(async () => ({ isConfirmed: false }));
 	resetSwitcher();
@@ -395,7 +410,9 @@ describe('switching identities', () => {
 		await openSwitcher(wrapper);
 		await wrapper.findAll('[data-test="switcher-row"]')[0].trigger('click');
 		await flushPromises();
-		expect(swal.fire.mock.calls[0][0]).toMatchObject({ text: expect.stringContaining('2 changes of Alice') });
+		expect(swal.fire.mock.calls[0][0]).toMatchObject({
+			text: expect.stringContaining('2 changes of Alice'), showConfirmButton: true, confirmButtonText: 'Switch anyway',
+		});
 		expect(personas.activate).not.toHaveBeenCalled();
 		expect(wrapper.find('[data-test="identity-switcher-dialog"]').exists()).toBe(true);
 
@@ -568,7 +585,7 @@ describe('an action chosen in a session that ended before it ran', () => {
 
 		// only the two name prompts: no "waiting for the server" note, no error
 		expect(swal.fire).toHaveBeenCalledTimes(2);
-		expect(swal.fire.mock.calls.every(([options]) => options.title === 'New persona')).toBe(true);
+		expect(swal.fire.mock.calls.every(([options]) => options.title === 'New persona' && options.showConfirmButton === true)).toBe(true);
 	});
 
 	it('the reload notice\'s switch back is dropped too, and the new session\'s notice stays', async () => {
@@ -676,6 +693,86 @@ describe('the switcher\'s states', () => {
 	});
 });
 
+describe('making an identity the master on this device', () => {
+	const makeMasterRow = (wrapper: VueWrapper) => wrapper.find('[data-test="switcher-make-master"]');
+	const confirmMaster = () => swal.fire.mockImplementation(async (options: Record<string, unknown>) =>
+		({ isConfirmed: String(options.title ?? '').includes('the master on this device') }));
+
+	it('is offered only while one of the master\'s personas is active, and online', async () => {
+		const wrapper = mountContacts();
+		await openSwitcher(wrapper);
+		expect(makeMasterRow(wrapper).exists()).toBe(false);
+		actAs(LEFT, 'Left');
+		await flushPromises();
+		expect(makeMasterRow(wrapper).exists()).toBe(false);
+		actAs(WORK, 'Work');
+		await flushPromises();
+		expect(makeMasterRow(wrapper).text()).toContain('Make master on this device');
+		userPQ.isOnline = false;
+		await flushPromises();
+		expect(makeMasterRow(wrapper).exists()).toBe(false);
+	});
+
+	it('is offered for an added account of the set, here or reached further, and never for a damaged one', async () => {
+		identitySet.nodes.push({ kind: 'account', userHash: LEFT, name: 'Carol', label: 'Carol', owner: BOB, depth: 2, server: 'https://partner.example' });
+		const wrapper = mountContacts();
+		await openSwitcher(wrapper);
+		for (const [hash, name, offered] of [[BOB, 'Bob', true], [LEFT, 'Carol', true], [BOB_P, 'Bob at work', false], [EVE, 'Eve', false]] as const) {
+			actAs(hash, name);
+			await flushPromises();
+			expect([name, makeMasterRow(wrapper).exists()]).toEqual([name, offered]);
+		}
+	});
+
+	it('makes an added account the master by its user_hash, after the same question', async () => {
+		actAs(BOB, 'Bob');
+		confirmMaster();
+		const wrapper = mountContacts();
+		await openSwitcher(wrapper);
+		await makeMasterRow(wrapper).trigger('click');
+		await flushPromises();
+		expect(swal.fire).toHaveBeenCalledWith(expect.objectContaining({ title: 'Make Bob the master on this device?' }));
+		expect(userPQ.makeMaster.mock.calls).toEqual([[BOB]]);
+	});
+
+	it('asks first, and changes nothing when declined', async () => {
+		actAs(WORK, 'Work');
+		const wrapper = mountContacts();
+		await openSwitcher(wrapper);
+		await makeMasterRow(wrapper).trigger('click');
+		await flushPromises();
+		expect(swal.fire).toHaveBeenCalledWith(expect.objectContaining({
+			title: 'Make Work the master on this device?', showConfirmButton: true, confirmButtonText: 'Make master',
+		}));
+		expect(userPQ.makeMaster).not.toHaveBeenCalled();
+	});
+
+	it('makes the active persona the master by its user_hash, of two at the same index, and says so', async () => {
+		const workV2: Persona = { index: 0, userHash: 'u_' + '3'.repeat(128), name: 'Work', created_at: 3 };
+		personas.personas = [work, workV2, home];
+		actAs(workV2.userHash, 'Work');
+		confirmMaster();
+		const wrapper = mountContacts();
+		await openSwitcher(wrapper);
+		await makeMasterRow(wrapper).trigger('click');
+		await flushPromises();
+		expect(userPQ.makeMaster.mock.calls).toEqual([[workV2.userHash]]);
+		expect(wrapper.get('[data-test="identity-switch-status"]').text()).toBe('Work is now the master on this device.');
+	});
+
+	it('shows a refusal and drops the status line', async () => {
+		actAs(WORK, 'Work');
+		confirmMaster();
+		userPQ.makeMaster.mockImplementation(async () => { throw new Error('This account cannot be the master: its keys do not check out.'); });
+		const wrapper = mountContacts();
+		await openSwitcher(wrapper);
+		await makeMasterRow(wrapper).trigger('click');
+		await flushPromises();
+		expect(swal.fire).toHaveBeenLastCalledWith(expect.objectContaining({ icon: 'error', title: 'Could not make it the master' }));
+		expect(wrapper.find('[data-test="identity-switch-status"]').exists()).toBe(false);
+	});
+});
+
 describe('after a reload', () => {
 	const reloadedFrom = (userHash: string | null) => {
 		userPQ.returnedAfterReload = true;
@@ -771,5 +868,157 @@ describe('where the marker sits', () => {
 		for (const name of ['chats', 'rooms', 'account']) {
 			expect(mountMenu(name).find('[data-test="identity-marker"]').exists()).toBe(false);
 		}
+	});
+});
+
+describe('managing the master\'s personas and added accounts from the switcher', () => {
+	const WORK_V2 = 'u_' + '3'.repeat(128);
+	const office: Persona = { index: 0, userHash: WORK_V2, name: 'Office', created_at: 3 };
+	const rowOf = (wrapper: VueWrapper, name: string) => wrapper.findAll('._item').find((item) => item.find('._name').text() === name)!;
+	const manageOf = (wrapper: VueWrapper, name: string) => rowOf(wrapper, name).find('[data-test="switcher-manage"]');
+	const openActions = async (wrapper: VueWrapper, name: string) => {
+		await manageOf(wrapper, name).trigger('click');
+		await flushPromises();
+		return wrapper.get('[data-test="switcher-actions"]');
+	};
+
+	it('renames and hides the persona chosen by its user_hash, of a v1 and a v2 at the same index, and lists both after each edit', async () => {
+		personas.personas = [work, office, home];
+		swal.fire.mockImplementation(async (options) => ({ isConfirmed: options.title === 'Rename persona', value: 'Desk' }));
+		const wrapper = mountContacts();
+		await openSwitcher(wrapper);
+
+		await (await openActions(wrapper, 'Office')).get('[data-test="switcher-rename"]').trigger('click');
+		await flushPromises();
+		expect(swal.fire).toHaveBeenCalledWith(expect.objectContaining({ title: 'Rename persona', inputValue: 'Office', showConfirmButton: true }));
+		expect(personas.rename.mock.calls).toEqual([[WORK_V2, 'Desk']]);
+		expect(rowNames(wrapper)).toEqual(['Work', 'Desk', 'Home', 'Bob', 'Bob at work']);
+
+		await (await openActions(wrapper, 'Work')).get('[data-test="switcher-hide"]').trigger('click');
+		await flushPromises();
+		expect(personas.setHidden.mock.calls).toEqual([[WORK, true]]);
+		expect(rowNames(wrapper)).toEqual(['Desk', 'Home', 'Bob', 'Bob at work']);
+		expect(wrapper.findAll('[data-test="switcher-hidden-persona"]').map((r) => r.find('._name').text())).toEqual(['Work']);
+
+		await wrapper.get('[data-test="switcher-unhide"]').trigger('click');
+		await flushPromises();
+		expect(personas.setHidden.mock.calls).toEqual([[WORK, true], [WORK, false]]);
+		expect(rowNames(wrapper)).toEqual(['Work', 'Desk', 'Home', 'Bob', 'Bob at work']);
+		expect(personas.personas.map((p) => [p.userHash, p.name, p.hidden ?? false])).toEqual([[WORK, 'Work', false], [WORK_V2, 'Desk', false], [HOME, 'Home', false]]);
+	});
+
+	it('renames nothing when the name is cancelled or left as it was', async () => {
+		const wrapper = mountContacts();
+		await openSwitcher(wrapper);
+		const rename = async () => {
+			await wrapper.get('[data-test="switcher-rename"]').trigger('click');
+			await flushPromises();
+		};
+		await openActions(wrapper, 'Work');
+		swal.fire.mockImplementation(async () => ({ isConfirmed: false, value: 'Other' }));
+		await rename();
+		swal.fire.mockImplementation(async () => ({ isConfirmed: true, value: ' Work ' }));
+		await rename();
+		expect(personas.rename).not.toHaveBeenCalled();
+	});
+
+	it('offers management only on the master, for its own personas and the added accounts whose entries open', async () => {
+		identitySet.nodes.push({ kind: 'account', userHash: LEFT, name: 'Carol', label: 'Carol', owner: BOB, depth: 2, server: 'https://partner.example' });
+		const wrapper = mountContacts();
+		await openSwitcher(wrapper);
+		const managed = () => wrapper.findAll('._item').filter((item) => item.find('[data-test="switcher-manage"]').exists()).map((item) => item.find('._name').text());
+		// not Eve (damaged), nor what Bob leads to: his persona and Carol
+		expect(managed()).toEqual(['Work', 'Home', 'Bob']);
+		expect(rowNames(wrapper)).toEqual(['Work', 'Home', 'Bob', 'Bob at work', 'Carol']);
+		const bobActions = await openActions(wrapper, 'Bob');
+		expect(bobActions.findAll('button').map((b) => b.text())).toEqual(['Export backup', 'Detach']);
+		const workActions = await openActions(wrapper, 'Work');
+		expect(workActions.findAll('button').map((b) => b.text())).toEqual(['Rename', 'Hide']);
+
+		actAs(WORK, 'Work');
+		await flushPromises();
+		expect(wrapper.find('[data-test="switcher-manage"]').exists()).toBe(false);
+		expect(wrapper.find('[data-test="switcher-actions"]').exists()).toBe(false);
+		expect(wrapper.find('[data-test="switcher-hidden-persona"]').exists()).toBe(false);
+	});
+
+	it('exports an added account through the backup-file export, by its user_hash', async () => {
+		const wrapper = mountContacts();
+		await openSwitcher(wrapper);
+		await (await openActions(wrapper, 'Bob')).get('[data-test="switcher-export"]').trigger('click');
+		await flushPromises();
+		expect(mitt.emit.mock.calls).toEqual([['modal::open', { id: 'account_backup_local', exportOf: BOB, name: 'Bob' }]]);
+		expect(identitySet.detach).not.toHaveBeenCalled();
+	});
+
+	describe('detaching an added account', () => {
+		const detach = async (answer: { isConfirmed?: boolean; isDenied?: boolean }) => {
+			swal.fire.mockImplementation(async () => answer as { isConfirmed: boolean });
+			const wrapper = mountContacts();
+			await openSwitcher(wrapper);
+			await (await openActions(wrapper, 'Bob')).get('[data-test="switcher-detach"]').trigger('click');
+			await flushPromises();
+			return wrapper;
+		};
+
+		it('asks first, offering a backup file, and detaches only on the explicit Detach', async () => {
+			const wrapper = await detach({ isConfirmed: true });
+			expect(swal.fire.mock.calls).toEqual([[expect.objectContaining({
+				icon: 'warning', title: 'Detach Bob?', confirmButtonText: 'Detach', showConfirmButton: true,
+				showDenyButton: true, denyButtonText: 'Save a backup first', showCancelButton: true,
+			})]]);
+			expect(identitySet.detach.mock.calls).toEqual([[BOB]]);
+			expect(keyring.load).toHaveBeenCalledTimes(1);
+			expect(wrapper.get('[data-test="identity-switch-status"]').text()).toBe('Bob is detached.');
+		});
+
+		it('detaches nothing when cancelled', async () => {
+			await detach({ isConfirmed: false });
+			expect(identitySet.detach).not.toHaveBeenCalled();
+			expect(keyring.load).not.toHaveBeenCalled();
+			expect(mitt.emit).not.toHaveBeenCalled();
+		});
+
+		it('opens the backup-file export instead, and detaches nothing, when the backup is chosen', async () => {
+			await detach({ isConfirmed: false, isDenied: true });
+			expect(mitt.emit.mock.calls).toEqual([['modal::open', { id: 'account_backup_local', exportOf: BOB, name: 'Bob' }]]);
+			expect(identitySet.detach).not.toHaveBeenCalled();
+		});
+
+		it('shows a refused detach', async () => {
+			identitySet.detach.mockImplementationOnce(async () => { throw new Error('The added accounts cannot be read now, so nothing was changed.'); });
+			await detach({ isConfirmed: true });
+			expect(swal.fire).toHaveBeenLastCalledWith(expect.objectContaining({ icon: 'error', title: 'Could not detach the account' }));
+		});
+	});
+
+	describe('a persona reached through an added account', () => {
+		const makeMasterRow = (wrapper: VueWrapper) => wrapper.find('[data-test="switcher-make-master"]');
+
+		it('is offered as the master only when the set\'s read verified its keys and lineage, and is made it by its user_hash', async () => {
+			actAs(BOB_P, 'Bob at work');
+			const wrapper = mountContacts();
+			await openSwitcher(wrapper);
+			expect(makeMasterRow(wrapper).exists()).toBe(false);
+
+			identitySet.nodes = identitySet.nodes.map((n) => (n.userHash === BOB_P ? { ...n, promotable: true } : n));
+			await flushPromises();
+			swal.fire.mockImplementation(async (options) => ({ isConfirmed: String(options.title ?? '').includes('the master on this device') }));
+			await makeMasterRow(wrapper).trigger('click');
+			await flushPromises();
+			expect(swal.fire).toHaveBeenCalledWith(expect.objectContaining({ title: 'Make Bob at work the master on this device?' }));
+			expect(userPQ.makeMaster.mock.calls).toEqual([[BOB_P]]);
+		});
+
+		it('is not offered offline, nor while the master is active', async () => {
+			identitySet.nodes = identitySet.nodes.map((n) => (n.userHash === BOB_P ? { ...n, promotable: true } : n));
+			const wrapper = mountContacts();
+			await openSwitcher(wrapper);
+			expect(makeMasterRow(wrapper).exists()).toBe(false);
+			actAs(BOB_P, 'Bob at work');
+			userPQ.isOnline = false;
+			await flushPromises();
+			expect(makeMasterRow(wrapper).exists()).toBe(false);
+		});
 	});
 });

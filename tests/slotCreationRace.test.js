@@ -33,6 +33,8 @@ vi.mock('@/lib/data/ingest', () => ({
 	sendMutationsAndAwaitShape: async () => ({ outboxId: 'test-outbox-id', phase: 'accepted', result: { ok: true }, acceptance: Promise.resolve({ kind: 'accepted' }) }),
 	drainPendingWrites: async () => {},
 	stopDrainLoop: () => {},
+	// EncryptionManagerPQ releases held writes as a session ends.
+	holdWrites: () => {},
 }));
 vi.mock('@/lib/data/userStorage', () => ({
 	getStorageRow: async (_userHash, uuid) =>

@@ -9,11 +9,12 @@ import { usePersonasStore } from '@/store/personas.store';
 import { useKeyringStore } from '@/store/keyring.store';
 import { useIdentitySetStore } from '@/store/identitySet.store';
 import { serverLine } from '@/lib/keyring/keyring';
+import type { SetNode } from '@/lib/identitySet/identitySet';
 import { shortUserId } from '@/lib/shortUserId';
 import { currentSessionToken, sameSessionToken } from '@/lib/data/outbox';
 import { SessionFencedError } from '@/lib/data/sessionGuard';
 
-type Swal = { fire: (options: Record<string, unknown>) => Promise<{ isConfirmed?: boolean; value?: unknown }> };
+type Swal = { fire: (options: Record<string, unknown>) => Promise<{ isConfirmed?: boolean; isDenied?: boolean; value?: unknown }> };
 type Mitt = { emit: (event: string, data?: unknown) => void };
 type LeftIdentity = { userHash: string; name: string; master: boolean; pendingWrites: number | null };
 
@@ -204,6 +205,7 @@ export function useIdentitySwitcher() {
 			icon: 'warning',
 			title: 'Some changes are not sent yet',
 			text: `${plural(unsent, 'change')} of ${active.value?.name ?? 'this identity'} wait on this device. They are sent when you switch back to it.`,
+			showConfirmButton: true,
 			showCancelButton: true,
 			confirmButtonText: 'Switch anyway',
 		});
@@ -250,7 +252,8 @@ export function useIdentitySwitcher() {
 		const stillCurrent = sessionFence();
 		try {
 			const { isConfirmed, value } = await $swal.fire({
-				title: 'New persona', input: 'text', inputPlaceholder: 'Its name', showCancelButton: true, confirmButtonText: 'Create',
+				title: 'New persona', input: 'text', inputPlaceholder: 'Its name',
+				showConfirmButton: true, showCancelButton: true, confirmButtonText: 'Create',
 				text: 'A separate name with its own contacts and chats. Contacts won’t know it’s you.',
 			});
 			const name = typeof value === 'string' ? value.trim() : '';
@@ -267,10 +270,147 @@ export function useIdentitySwitcher() {
 		}
 	};
 
+	/**
+	 * The active identity can be made the master on this device: one of the
+	 * master's personas, a persona reached further whose keys and lineage the
+	 * set's last read verified (`promotable`, EncryptionManagerPQ.listSet), or
+	 * an account of the set added to a keyring — here or reached further —
+	 * whose entry is not damaged. The manager checks again, against the set as
+	 * the server holds it, before anything changes.
+	 */
+	const canMakeMaster = computed(() => {
+		const userHash = active.value?.userHash;
+		if (!userHash || activeIsMaster.value || !online.value) return false;
+		if (personas.personas.some((p) => p.userHash === userHash)) return true;
+		const node = identitySet.byHash(userHash) as (SetNode & { promotable?: boolean }) | null;
+		if (node?.kind === 'persona' && node.depth > 1) return !!node.promotable;
+		const entry = entries.value.find((e) => e.userHash === userHash);
+		return entry?.kind === 'Added account' && !entry.damaged;
+	});
+
+	// The active identity, by its user_hash, becomes the master here
+	// ($userPQ.makeMaster): asked first, its unsent writes confirmed like a
+	// switch's, one change at a time.
+	const makeActiveMaster = async () => {
+		const target = active.value;
+		if (busy.value || !$swal || !target || !canMakeMaster.value) return false;
+		busy.value = true;
+		const stillCurrent = sessionFence();
+		try {
+			const { isConfirmed } = await $swal.fire({
+				icon: 'question',
+				title: `Make ${target.name} the master on this device?`,
+				text: `Your passkey will open ${target.name} on this device from now on. ${masterName.value} stays one switch away, and your other devices keep their own master.`,
+					showConfirmButton: true,
+				showCancelButton: true,
+				confirmButtonText: 'Make master',
+			});
+			if (!isConfirmed || !stillCurrent()) return false;
+			const unsent = await confirmLeaving(stillCurrent);
+			if (unsent === null || !stillCurrent()) return false;
+			open.value = false;
+			showStatus({ lead: 'Making ', name: target.name, tail: ' the master on this device…', busy: true });
+			let outcome: { status: string };
+			try {
+				outcome = await $userPQ.makeMaster(target.userHash);
+			} catch (e) {
+				showStatus(null);
+				if (!(e instanceof SessionFencedError)) failed('Could not make it the master', e);
+				return false;
+			}
+			if (outcome.status === 'signed-in') {
+				showStatus({ lead: '', name: target.name, tail: ' is now the master on this device.', busy: false });
+			} else {
+				showStatus(null);
+				$swal.fire({ icon: 'info', title: `${target.name} is the master now`, text: 'Sign in again with your passkey to open it.' });
+			}
+			return true;
+		} finally {
+			busy.value = false;
+		}
+	};
+
 	const addAccount = () => {
 		open.value = false;
 		$mitt?.emit('modal::open', { id: 'keyring_add' });
 	};
+
+	// What the master manages from the switcher, while it is the active identity:
+	// its own personas (rename, hide, show), and the accounts added directly to
+	// its keyring whose entries open (export, detach). Each by its user_hash.
+	const managedPersona = (userHash: string) => (activeIsMaster.value ? personas.personas.find((p) => p.userHash === userHash) ?? null : null);
+	const managedAccount = (userHash: string) =>
+		(activeIsMaster.value ? keyring.accounts.find((a) => a.userHash === userHash && !a.damaged) ?? null : null);
+	/** The master's hidden personas, listed apart while it is active so they can be shown again. */
+	const hiddenPersonas = computed(() => (activeIsMaster.value ? personas.personas.filter((p) => p.hidden) : []));
+
+	// One management action at a time, like a switch; dropped quietly when the session ended meanwhile.
+	const manage = async (title: string, run: (stillCurrent: () => boolean) => Promise<void>) => {
+		if (busy.value) return;
+		busy.value = true;
+		const stillCurrent = sessionFence();
+		try {
+			await run(stillCurrent);
+		} catch (e) {
+			if (stillCurrent() && !(e instanceof SessionFencedError)) failed(title, e);
+		} finally {
+			busy.value = false;
+		}
+	};
+
+	const renamePersona = (userHash: string) => manage('Could not rename the persona', async (stillCurrent) => {
+		const persona = managedPersona(userHash);
+		if (!persona || !$swal) return;
+		const { isConfirmed, value } = await $swal.fire({
+			title: 'Rename persona', input: 'text', inputValue: persona.name,
+			showConfirmButton: true, showCancelButton: true, confirmButtonText: 'Rename',
+		});
+		const name = typeof value === 'string' ? value.trim() : '';
+		if (!isConfirmed || !name || name === persona.name || !stillCurrent()) return;
+		await personas.rename(userHash, name);
+	});
+
+	const setPersonaHidden = (userHash: string, hide: boolean) => manage(hide ? 'Could not hide the persona' : 'Could not show the persona', async () => {
+		if (!managedPersona(userHash)) return;
+		await personas.setHidden(userHash, hide);
+	});
+
+	/** The existing backup-file export of an added account (Modal_Account_Backup_Local `exportOf`). */
+	const exportAccount = (userHash: string) => {
+		const account = managedAccount(userHash);
+		if (!account) return;
+		open.value = false;
+		$mitt?.emit('modal::open', { id: 'account_backup_local', exportOf: account.userHash, name: account.label || account.name });
+	};
+
+	// Asked first, with a backup file offered; only an explicit "Detach" detaches,
+	// through the keyring's detach and its tombstone (identitySet.detach).
+	const detachAccount = (userHash: string) => manage('Could not detach the account', async (stillCurrent) => {
+		const account = managedAccount(userHash);
+		if (!account || !$swal) return;
+		const name = account.label || account.name || shortUserId(account.userHash);
+		const answer = await $swal.fire({
+			icon: 'warning',
+			title: `Detach ${name}?`,
+			text: `${name} will no longer open from ${masterName.value}, here or on your other devices. Save a backup file of it first to be able to add it again.`,
+			showConfirmButton: true,
+			showCancelButton: true,
+			showDenyButton: true,
+			denyButtonText: 'Save a backup first',
+			confirmButtonText: 'Detach',
+			cancelButtonText: 'Cancel',
+		});
+		if (!stillCurrent()) return;
+		if (answer.isDenied) {
+			exportAccount(userHash);
+			return;
+		}
+		if (!answer.isConfirmed) return;
+		await identitySet.detach(account.userHash);
+		if (!stillCurrent()) return;
+		await keyring.load();
+		showStatus({ lead: '', name, tail: ' is detached.', busy: false });
+	});
 
 	return {
 		open,
@@ -293,5 +433,14 @@ export function useIdentitySwitcher() {
 		switchTo,
 		createPersona,
 		addAccount,
+		canMakeMaster,
+		makeActiveMaster,
+		hiddenPersonas,
+		/** Whether the master manages the identity with this user hash from here: 'persona', 'account', or null. */
+		manageable: (userHash: string) => (managedPersona(userHash) ? 'persona' : managedAccount(userHash) ? 'account' : null),
+		renamePersona,
+		setPersonaHidden,
+		exportAccount,
+		detachAccount,
 	};
 }

@@ -14,7 +14,15 @@ import { VitePWA } from 'vite-plugin-pwa';
 import { fileURLToPath, URL } from 'node:url';
 import { createRequire } from 'node:module';
 
-const pqClientPackage = createRequire(import.meta.url)('@buckitup/pq-client/package.json');
+const require = createRequire(import.meta.url);
+const pqClientPackage = require('@buckitup/pq-client/package.json');
+const appPackage = require('./package.json');
+// The SDK's dependencies the app uses too resolve to one copy, so both share
+// its module state (local-vault's cache, for one). One only the SDK uses keeps
+// the version the SDK pinned: deduped, it would resolve to whatever another
+// package hoisted (@scure/bip39 from viem, for one).
+const sharedWithSdk = Object.keys(pqClientPackage.dependencies)
+	.filter((name) => name in { ...appPackage.dependencies, ...appPackage.devDependencies });
 
 const DOMAIN = process.env.DOMAIN
 const isLocalhost = DOMAIN?.startsWith('localhost')
@@ -130,7 +138,7 @@ export default defineConfig(({ command, mode }) => {
 
 				// 'stream/promises': require.resolve('./src/polyfills/stream-promises.js'),
 			},
-			dedupe: Object.keys(pqClientPackage.dependencies),
+			dedupe: sharedWithSdk,
 		},
 		optimizeDeps: {
 			esbuildOptions: {

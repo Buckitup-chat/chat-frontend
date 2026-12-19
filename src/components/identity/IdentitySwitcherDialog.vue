@@ -29,6 +29,15 @@
 						stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>
 				</button>
 
+				<button v-if="canMakeMaster" type="button" class="_row _action" :disabled="busy" data-test="switcher-make-master"
+					@click="makeActiveMaster">
+					<span class="_tile"><i class="_icon_passkey" aria-hidden="true"></i></span>
+					<span class="_text">
+						<span class="_name">Make master on this device</span>
+						<span class="_detail">Your passkey opens {{ active.name }} here from now on</span>
+					</span>
+				</button>
+
 				<div v-if="masterOnly" class="_empty" data-test="switcher-master-only">
 					<div class="_empty-text">
 						<span class="_empty-title">Only your main account so far</span>
@@ -69,17 +78,46 @@
 								<button v-if="activeIsMaster" type="button" class="_link" data-test="switcher-add-again" @click="addAccount">Add it again</button>
 							</div>
 						</template>
-						<button v-else type="button" class="_row" :disabled="busy || !entry.activate"
-							:aria-label="rowLabel(entry)" data-test="switcher-row" @click="switchTo(entry)">
-							<span class="_avatar"><Avatar :name="entry.userHash" variant="bauhaus" :size="40" /></span>
+						<div v-else class="_item">
+							<button type="button" class="_row" :disabled="busy || !entry.activate"
+								:aria-label="rowLabel(entry)" data-test="switcher-row" @click="switchTo(entry)">
+								<span class="_avatar"><Avatar :name="entry.userHash" variant="bauhaus" :size="40" /></span>
+								<span class="_text">
+									<span class="_name">{{ entry.name }}</span>
+									<span class="_detail">{{ entry.detail }}</span>
+								</span>
+								<span v-if="entry.waiting" class="_badge" data-test="switcher-waiting">
+									<i class="_icon_msg_pending" aria-hidden="true"></i>{{ entry.waiting }} waiting to send
+								</span>
+							</button>
+							<button v-if="manageable(entry.userHash)" type="button" class="_manage" :aria-label="`Manage ${entry.name}`"
+								:aria-expanded="managing === entry.userHash" :disabled="busy" data-test="switcher-manage" @click="toggleManage(entry.userHash)">
+								<i class="_icon_edit" aria-hidden="true"></i>
+							</button>
+						</div>
+						<div v-if="managing === entry.userHash && manageable(entry.userHash)" class="_actions" data-test="switcher-actions">
+							<template v-if="manageable(entry.userHash) === 'persona'">
+								<button type="button" class="_link" :disabled="busy || !online" data-test="switcher-rename" @click="renamePersona(entry.userHash)">Rename</button>
+								<button type="button" class="_link" :disabled="busy" data-test="switcher-hide" @click="setPersonaHidden(entry.userHash, true)">Hide</button>
+							</template>
+							<template v-else>
+								<button type="button" class="_link" :disabled="busy" data-test="switcher-export" @click="exportAccount(entry.userHash)">Export backup</button>
+								<button type="button" class="_link _danger" :disabled="busy" data-test="switcher-detach" @click="detachAccount(entry.userHash)">Detach</button>
+							</template>
+						</div>
+					</template>
+
+					<template v-if="hiddenPersonas.length">
+						<div class="_section">Hidden personas</div>
+						<div v-for="persona in hiddenPersonas" :key="persona.userHash" class="_row _hidden-persona" data-test="switcher-hidden-persona">
+							<span class="_avatar"><Avatar :name="persona.userHash" variant="bauhaus" :size="40" /></span>
 							<span class="_text">
-								<span class="_name">{{ entry.name }}</span>
-								<span class="_detail">{{ entry.detail }}</span>
+								<span class="_name _muted">{{ persona.name }}</span>
+								<span class="_detail">Persona · hidden</span>
 							</span>
-							<span v-if="entry.waiting" class="_badge" data-test="switcher-waiting">
-								<i class="_icon_msg_pending" aria-hidden="true"></i>{{ entry.waiting }} waiting to send
-							</span>
-						</button>
+							<button type="button" class="_link" :disabled="busy" :aria-label="`Show ${persona.name}`" data-test="switcher-unhide"
+								@click="setPersonaHidden(persona.userHash, false)">Show</button>
+						</div>
 					</template>
 
 					<div v-if="pending" class="_row _pending" aria-disabled="true" data-test="switcher-pending-persona">
@@ -135,8 +173,15 @@ import { useIdentitySwitcher, type SwitcherEntry } from '@/composables/useIdenti
 const $breakpoint = useBreakpoint();
 const {
 	open, busy, status, dismissStatus, active, others, pending, activeIsMaster, loading, incomplete, online, masterOnly,
-	canRetry, retry, switchTo, createPersona, addAccount,
+	canRetry, retry, switchTo, createPersona, addAccount, canMakeMaster, makeActiveMaster,
+	hiddenPersonas, manageable, renamePersona, setPersonaHidden, exportAccount, detachAccount,
 } = useIdentitySwitcher();
+
+// The identity whose management actions are shown: one at a time.
+const managing = ref<string | null>(null);
+const toggleManage = (userHash: string) => {
+	managing.value = managing.value === userHash ? null : userHash;
+};
 
 // A bottom sheet on a phone, a panel by the Contacts column on a desktop.
 const sheet = computed(() => $breakpoint.lt('md'));
@@ -220,6 +265,7 @@ watch(open, async (isOpen) => {
 	if (isOpen) {
 		returnFocus = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
 		explained.value = null;
+		managing.value = null;
 		listen(true);
 		await nextTick();
 		closeButton.value?.focus();
@@ -450,6 +496,41 @@ onBeforeUnmount(() => listen(false));
 	font-size: var(--text-sm);
 	line-height: var(--leading-sm);
 }
+
+._item {
+	display: flex;
+	align-items: center;
+
+	._row { flex: 1; min-width: 0; }
+}
+
+._manage {
+	display: inline-flex;
+	flex: none;
+	align-items: center;
+	justify-content: center;
+	width: 40px;
+	height: 40px;
+	border: 0;
+	border-radius: 50%;
+	background: transparent;
+	cursor: pointer;
+
+	&:hover:not(:disabled) { background: var(--color-surface); }
+	&:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -2px; }
+	&:disabled { cursor: default; opacity: 0.6; }
+	i { width: 20px; height: 20px; background-color: var(--color-text-muted); }
+}
+
+._actions {
+	display: flex;
+	gap: var(--space-4);
+	margin: 0 var(--space-3) var(--space-2) 64px;
+	font-size: var(--text-sm);
+	line-height: var(--leading-sm);
+}
+
+._hidden-persona { cursor: default; }
 
 ._link {
 	padding: 0;
