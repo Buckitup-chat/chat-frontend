@@ -25,14 +25,17 @@ export class ShapeReadError extends Error {
  * committed seconds earlier. In trust mode a refused read opens the shape's
  * session and reads once more. `anonymous` reads as a client with no account
  * does — no bearer and no session opened — to learn what such a client gets.
+ * `auth` reads with another identity's session than the account's
+ * (fileReadAuth.ts: a note's files).
  */
 export const readShapeOnce = async <T>(
-	table: string, where: string, signal?: AbortSignal, { anonymous = false }: { anonymous?: boolean } = {},
+	table: string, where: string, signal?: AbortSignal,
+	{ anonymous = false, auth }: { anonymous?: boolean; auth?: { bearer(table: string): string; reopen(shape: string, table?: string): Promise<boolean> } } = {},
 ): Promise<T[]> => {
-	const read = () => transport.readShapeOnce<T>(table, where, { signal, authorization: (!anonymous && bearerFor(table)) || undefined });
+	const read = () => transport.readShapeOnce<T>(table, where, { signal, authorization: (!anonymous && (auth ? auth.bearer(table) : bearerFor(table))) || undefined });
 	let res = await read();
-	if (res.kind === 'read_session_required' && !anonymous
-		&& await handleShapeAuth401({ error: 'read_session_required', shape: res.shape }, table)) {
+	const reopen = (shape: string) => (auth ? auth.reopen(shape, table) : handleShapeAuth401({ error: 'read_session_required', shape }, table));
+	if (res.kind === 'read_session_required' && !anonymous && await reopen(res.shape)) {
 		res = await read();
 	}
 	if (res.kind === 'rows') return res.rows;

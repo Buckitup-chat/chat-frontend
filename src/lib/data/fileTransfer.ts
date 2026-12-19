@@ -16,9 +16,11 @@ import { decryptChunk, generateEncSecret, newFileId } from '@buckitup/pq-client/
 import { uploadFileChunks } from '@buckitup/pq-client/fileUpload';
 import { sendMutationsAndAwaitShape } from './ingest';
 import { getCachedChunk, pinCachedChunks, pinChunk, putCachedChunk, requestPersistentStorage } from './chunkCache';
-import { bearerFor, openSession } from './readSession';
 import { assertChunkBytes, FileVerificationError, isRefusedFile, readChunkRows, readVerifiedFile } from './fileIntegrity';
 import type { SignPkeyResolver } from './rowVerification';
+import type { DerivedSigner } from './sessionIdentities';
+import type { SigningKeySource } from './keyCustody';
+import { fileReadAuth } from './fileReadAuth';
 import { yieldToPage } from '@/lib/yieldToPage';
 
 declare const ELECTRIC_API_URL: string; // the chunk endpoints below are not shapes
@@ -72,19 +74,29 @@ export const uploadFile = async (opts: {
 	resuming?: boolean;
 	onProgress?: (p: UploadProgress) => void;
 	signal?: AbortSignal;
+	/**
+	 * A note's file: the uploader is the notes identity, which signs the
+	 * chunks (`signSkey`) and proves the manifest's ingest; the account's key
+	 * `outboxKey` runs the outbox that carries it (ingest.ts).
+	 */
+	note?: { signer: DerivedSigner; outboxKey: SigningKeySource; checkManifest: (row: Record<string, unknown>) => void };
 }): Promise<UploadResult> => {
-	const { fileId, signSkey, signal } = opts;
+	const { fileId, signSkey, signal, note, uploaderHash } = opts;
 	const { manifest, ...result } = await uploadFileChunks({
 		...opts,
 		apiUrl: ELECTRIC_API_URL,
-		readChunkRows,
+		// Read as the uploader's file: a note's with the notes identity's session.
+		readChunkRows: (id, chunkSignal) => readChunkRows(id, chunkSignal, uploaderHash),
 		onChunkStored: putCachedChunk,
 	});
 	signal?.throwIfAborted();
+	note?.checkManifest((manifest as { modified: Record<string, unknown> }).modified);
 
 	// Manifest commit: the trust anchor other devices use to accept chunks.
 	const committed = (async (): Promise<UploadResult> => {
-		const manifestHandle = await sendMutationsAndAwaitShape([manifest], signSkey);
+		const manifestHandle = note
+			? await sendMutationsAndAwaitShape([manifest], note.outboxKey, { signer: note.signer })
+			: await sendMutationsAndAwaitShape([manifest], signSkey);
 		signal?.throwIfAborted();
 		const manifestAccepted = manifestHandle.acceptance.then((outcome) => {
 			if (outcome.kind === 'accepted') return;
@@ -179,9 +191,10 @@ const readChunk = async (
 	fileId: string,
 	i: number,
 	expected: string,
-	opts: { signal?: AbortSignal; touch?: boolean } = {},
+	opts: { signal?: AbortSignal; touch?: boolean; uploaderHash: string },
 ): Promise<{ encrypted: Uint8Array; fromCache: boolean }> => {
 	const { signal } = opts;
+	const auth = fileReadAuth(opts.uploaderHash);
 	// Disk before network: chunks are immutable, so a cached one is
 	// exactly the one the device would serve — a reload or a lost uplink
 	// reassembles from here. The cache answers only for the signed hash; a
@@ -189,15 +202,15 @@ const readChunk = async (
 	const cached = await getCachedChunk(fileId, i, expected, { touch: opts.touch });
 	if (cached) return { encrypted: cached, fromCache: true };
 	const fetchChunk = () => {
-		const auth = bearerFor('file_chunk');
+		const bearer = auth.bearer('file_chunk');
 		return fetch(`${ELECTRIC_API_URL}/file_chunk/${fileId}/${i}`, {
 			signal,
-			headers: auth ? { Authorization: auth } : undefined,
+			headers: bearer ? { Authorization: bearer } : undefined,
 		});
 	};
 	let r = await fetchChunk();
 	if (r.status === 401) {
-		await openSession('file_chunk');
+		await auth.reopen('file_chunk');
 		r = await fetchChunk();
 	}
 	if (!r.ok) throw new Error(`chunk ${i} unavailable: HTTP ${r.status}`);
@@ -255,7 +268,7 @@ export const downloadFile = async (opts: {
 	for (let i = 0; i < total; i++) {
 		signal?.throwIfAborted();
 		const expected = await hashes.expected(i);
-		const { encrypted, fromCache } = await readChunk(fileId, i, expected, { signal });
+		const { encrypted, fromCache } = await readChunk(fileId, i, expected, { signal, uploaderHash: opts.uploaderHash });
 		const plain = await openChunk(fileId, i, secret, encrypted);
 		// Cached only once it is the signed chunk and decrypts: a bad fetch
 		// must not poison future loads.
@@ -304,7 +317,7 @@ export const pinFileChunks = async (opts: {
 	}
 	if (!total) return dataHashes;
 	// Read without the LRU touch, here and below: pinning the chunk writes its metadata anyway.
-	const last = await readChunk(fileId, total - 1, dataHashes[total - 1], { signal, touch: false });
+	const last = await readChunk(fileId, total - 1, dataHashes[total - 1], { signal, touch: false, uploaderHash: opts.uploaderHash });
 	await openChunk(fileId, total - 1, secret, last.encrypted);
 	const held = await pinCachedChunks(fileId, dataHashes, owner);
 	let done = held.size;
@@ -314,7 +327,7 @@ export const pinFileChunks = async (opts: {
 		signal?.throwIfAborted();
 		let encrypted = last.encrypted;
 		if (i < total - 1) {
-			encrypted = (await readChunk(fileId, i, dataHashes[i], { signal, touch: false })).encrypted;
+			encrypted = (await readChunk(fileId, i, dataHashes[i], { signal, touch: false, uploaderHash: opts.uploaderHash })).encrypted;
 			await openChunk(fileId, i, secret, encrypted);
 		}
 		await pinChunk(fileId, i, dataHashes[i], owner, encrypted);

@@ -14,6 +14,7 @@ import { accountNotes } from '@buckitup/pq-client/notes';
 import { noteDialogContext } from '@buckitup/pq-client/noteDialog';
 import * as harness from './helpers/twoClients';
 import type { Client } from './helpers/twoClients';
+import { installChunkEndpoint } from './helpers/chunkEndpoint';
 
 const { server, net, register, stopAll, newClient } = harness;
 
@@ -72,6 +73,32 @@ const draftInput = (w: VueWrapper) => w.find('.chat-footer input[type="text"]').
 const openNote = (noteId: string) => {
 	nav.route.name = 'note';
 	nav.route.params = { noteId };
+};
+
+// jsdom's File reads no bytes back: arrayBuffer is the browser's.
+const fileOf = (name: string, type: string, text: string) => {
+	const bytes = new TextEncoder().encode(text);
+	return Object.assign(new File([bytes], name, { type, lastModified: 1_700_000_000_000 }), { arrayBuffer: async () => bytes.buffer });
+};
+const blobText = (blob: Blob) => new Promise<string>((resolve) => {
+	const reader = new FileReader();
+	reader.onload = () => resolve(String(reader.result));
+	reader.readAsText(blob);
+});
+/** The rows of a note's dialog on the server. */
+const noteRows = (dialogHash: string) => [...server.table('dialog_messages').values()].filter((r) => r.dialog_hash === dialogHash);
+
+/** The notes list loses every entry, as another device's write would: each note is found unnamed. */
+const loseNotesList = async () => {
+	const { keys } = await notesOf();
+	const { _getStorageJsonCodecForTests } = await import('@/lib/data/storageIntent');
+	const { putStorageRow } = await import('@/lib/data/userStorage');
+	const codec = _getStorageJsonCodecForTests()!;
+	const rowOf = (uuid: string) => server.table('user_storage').get(`${A.hash}|${uuid}`) as { value_b64?: string } | undefined;
+	const root = await codec.decrypt(rowOf(deriveRootSlotUuid(fromBase64(keys.crypt_skey)))!.value_b64!);
+	const uuid = (root.slots as Record<string, string>).notes;
+	const { valueB64 } = await codec.encrypt({ notes: {} });
+	await putStorageRow({ userHash: A.hash, uuid, valueB64, hashB64: null, signSkey: fromBase64(keys.sign_skey) });
 };
 
 const send = async (w: VueWrapper, text: string) => {
@@ -216,7 +243,7 @@ describe('a note opened', () => {
 
 		// no checkpoint, guardian, photo or file actions; a notes tile, rename and delete instead
 		expect(chat.find('.checkpoint-btn').exists()).toBe(false);
-		expect(chat.find('.attach-btn').exists()).toBe(false);
+		expect(chat.find('.attach-btn').exists()).toBe(true);
 		expect(chat.find('.avatar').exists()).toBe(false);
 		expect(chat.find('.note-tile').exists()).toBe(true);
 		expect(chat.findAll('.note-action').length).toBe(2);
@@ -335,35 +362,96 @@ describe('a note opened', () => {
 	}, 90_000);
 });
 
-describe('attachments in a note (not supported by SDK 1.4.0)', () => {
-	const fileReads = () => fetched.filter((url) => /table=files|table=file_chunks|\/file_chunk\//.test(url));
-	let fetched: string[] = [];
-	beforeEach(() => {
-		fetched = [];
-		const route = server.route!;
-		server.route = (url, init) => { fetched.push(String(url)); return route(url, init); };
-	});
-
-	it('are offered nowhere: a file dropped or pasted into a note queues and uploads nothing', async () => {
+describe('attachments in a note', () => {
+	it('are offered in a named note: a file dropped or pasted there is queued for the note by its id', async () => {
 		await register(A);
 		const store = await notesStore();
 		const { note } = await store.create('Plans');
 		openNote(note.id);
 		const { useTransfersStore } = await import('@/store/transfers.store');
-		const enqueue = vi.spyOn(useTransfersStore(), 'enqueueBatch');
+		const enqueue = vi.spyOn(useTransfersStore(), 'enqueueBatch').mockResolvedValue('batch_test');
 		const chat = await chatScreen();
 		await waitFor(() => expect(chat.find('.chat-header').text()).toContain('Plans'));
-		expect(chat.find('.attach-btn').exists()).toBe(false);
+		expect(chat.find('.attach-btn').exists()).toBe(true);
 
 		const file = new File(['plan'], 'plan.txt', { type: 'text/plain' });
 		await chat.find('.chat-window').trigger('drop', { dataTransfer: { types: ['Files'], files: [file], items: [{ kind: 'file' }] } });
-		await chat.find('.chat-footer input[type="text"]').trigger('paste', { clipboardData: { files: [file], types: ['Files'] } });
 		await flushPromises();
-		expect(enqueue).not.toHaveBeenCalled();
-		expect(server.posts.filter((p) => String(p.relation) === 'files')).toEqual([]);
+		await waitFor(() => expect(enqueue).toHaveBeenCalled());
+		expect(enqueue.mock.calls.every(([target]) => JSON.stringify(target) === JSON.stringify({ noteId: note.id }))).toBe(true);
 	}, 60_000);
 
-	it('the transfer queue takes no note: nothing is stored or uploaded for one', async () => {
+	it('a file pasted into a named note is uploaded and sent to that note, and no other', async () => {
+		const endpoint = installChunkEndpoint(server);
+		await register(A);
+		const store = await notesStore();
+		const { note: other } = await store.create('Other');
+		const { note } = await store.create('Plans');
+		const { useTransfersStore } = await import('@/store/transfers.store');
+		await useTransfersStore().signedIn(A.hash);
+		openNote(note.id);
+		const chat = await chatScreen();
+		await waitFor(() => expect(chat.find('.chat-header').text()).toContain('Plans'));
+
+		const file = fileOf('pasted.txt', 'text/plain', 'pasted into the note');
+		await chat.find('.chat-footer input[type="text"]').trigger('paste', { clipboardData: { files: [file], types: ['Files'] } });
+		const { notes } = await notesOf();
+		const ctx = noteDialogContext(notes, note.id);
+		await waitFor(() => expect(noteRows(ctx.dialogHash)).toHaveLength(1), 30_000);
+		expect(noteRows(noteDialogContext(notes, other.id).dialogHash)).toEqual([]);
+		expect(endpoint.manifestPosts.map((p) => [p.row.uploader_hash, p.status])).toEqual([[ctx.authorHash, 'ok']]);
+		const opened = await A.app.$dialogs.decryptMessageRow(noteRows(ctx.dialogHash)[0]);
+		expect(opened.parts.find((p: { kind: string }) => p.kind === 'file')).toMatchObject({ name: 'pasted.txt', uploaderHash: ctx.authorHash });
+	}, 60_000);
+
+	it('an unnamed note opens the file it already carries, and offers no composer and no upload', async () => {
+		const endpoint = installChunkEndpoint(server);
+		await register(A);
+		const store = await notesStore();
+		const { note } = await store.create('Lost');
+		const { useTransfersStore } = await import('@/store/transfers.store');
+		const transfers = useTransfersStore();
+		await transfers.signedIn(A.hash);
+		await transfers.enqueueBatch({ noteId: note.id }, [fileOf('kept.pdf', 'application/pdf', 'kept before the list was lost')], 'kept');
+		const { notes } = await notesOf();
+		const ctx = noteDialogContext(notes, note.id);
+		await waitFor(() => expect(noteRows(ctx.dialogHash)).toHaveLength(1), 30_000);
+
+		await loseNotesList();
+		await waitFor(() => expect(store.recovered.map((n) => n.peerHash)).toEqual([ctx.peerHash]));
+		nav.route.name = 'note_unnamed';
+		nav.route.params = { peerHash: ctx.peerHash };
+		const enqueue = vi.spyOn(transfers, 'enqueueBatch');
+		const chat = await chatScreen();
+		await waitFor(() => expect(chat.find('.chat-header').text()).toContain('Unnamed note'));
+		await waitFor(() => expect(chat.find('.msg-file-name').exists()).toBe(true));
+		expect(chat.find('.msg-file-name').text()).toBe('kept.pdf');
+		expect(chat.find('.chat-footer').exists()).toBe(false);
+		expect(chat.find('.attach-btn').exists()).toBe(false);
+		await chat.find('.chat-window').trigger('drop', { dataTransfer: { types: ['Files'], files: [fileOf('new.txt', 'text/plain', 'x')], items: [{ kind: 'file' }] } });
+
+		// open it from the server, not from what the upload left on this device: verified
+		// against the notes identity's manifest, decrypted to the bytes that were uploaded
+		await (await import('@/lib/data/chunkCache')).clearChunkCache();
+		const readsBefore = endpoint.reads.length;
+		const saved: Blob[] = [];
+		const urls = { create: URL.createObjectURL, revoke: URL.revokeObjectURL };
+		URL.createObjectURL = (blob: Blob) => { saved.push(blob); return 'blob:kept'; };
+		URL.revokeObjectURL = () => {};
+		try {
+			await chat.find('button.msg-file-action[title="Download and decrypt"]').trigger('click');
+			await waitFor(() => expect(saved).toHaveLength(1), 20_000);
+			expect(await blobText(saved[0])).toBe('kept before the list was lost');
+			expect(endpoint.reads.slice(readsBefore).filter((r) => r.startsWith('file_chunk:')).length).toBeGreaterThan(0);
+		} finally {
+			URL.createObjectURL = urls.create;
+			URL.revokeObjectURL = urls.revoke;
+		}
+		expect(enqueue).not.toHaveBeenCalled();
+		expect(endpoint.manifestPosts).toHaveLength(1);
+	}, 90_000);
+
+	it('the transfer queue takes a note by its id alone, never by one of its identities', async () => {
 		await register(A);
 		const store = await notesStore();
 		const { note } = await store.create('Plans');
@@ -372,15 +460,16 @@ describe('attachments in a note (not supported by SDK 1.4.0)', () => {
 		const { useTransfersStore } = await import('@/store/transfers.store');
 		const transfers = useTransfersStore();
 		const file = new File(['plan'], 'plan.txt', { type: 'text/plain' });
-		await expect(transfers.enqueueBatch('', [file])).rejects.toThrow(/not supported/);
+		await expect(transfers.enqueueBatch('', [file])).rejects.toThrow(/contact's dialog or a named note/);
 		// the note's identities are known here once the note is opened (noteDialogs.ts)
 		A.app.$dialogs.getDialogIdentity({ noteId: note.id } as never);
-		await expect(transfers.enqueueBatch(ctx.peerHash, [file])).rejects.toThrow(/not supported/);
+		await expect(transfers.enqueueBatch(ctx.peerHash, [file])).rejects.toThrow(/contact's dialog or a named note/);
+		await expect(transfers.enqueueBatch({ noteId: 'not-a-note-id' }, [file])).rejects.toThrow(/contact's dialog or a named note/);
 		expect(transfers.items?.length ?? 0).toBe(0);
 		expect(server.posts.filter((p) => String(p.relation) === 'files')).toEqual([]);
 	}, 60_000);
 
-	it('a note message carrying a file, from another client, is named as unsupported and its file never read', async () => {
+	it('a note message carrying a file, from another client, is shown as the note\'s file', async () => {
 		await register(A);
 		const store = await notesStore();
 		const { note } = await store.create('Plans');
@@ -398,17 +487,9 @@ describe('attachments in a note (not supported by SDK 1.4.0)', () => {
 
 		openNote(note.id);
 		const chat = await chatScreen();
-		await waitFor(() => expect(chat.find('._note_attachment').exists()).toBe(true));
-		expect(chat.find('._note_attachment').text()).toContain('scan.pdf');
-		expect(chat.find('._note_attachment').text()).toContain('Attachments in notes are not supported yet');
-		expect(chat.findAll('.msg-file').length).toBe(1);
-		await new Promise((resolve) => setTimeout(resolve, 500));
-		expect(fileReads()).toEqual([]);
-
-		// and no read path goes out for it, whoever asks
-		const { readVerifiedFile, NoteAttachmentUnsupportedError } = await import('@/lib/data/fileIntegrity');
-		await expect(readVerifiedFile(part.fileId, ctx.authorHash)).rejects.toBeInstanceOf(NoteAttachmentUnsupportedError);
-		expect(fileReads()).toEqual([]);
+		await waitFor(() => expect(chat.findAll('.msg-file').length).toBe(1));
+		expect(chat.find('.msg-file').text()).toContain('scan.pdf');
+		expect(chat.text()).not.toContain('not supported');
 	}, 60_000);
 });
 

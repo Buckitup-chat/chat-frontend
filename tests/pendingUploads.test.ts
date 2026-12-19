@@ -41,7 +41,7 @@ const batch = (over: Partial<PendingBatch> = {}): PendingBatch => ({
 	}],
 	updatedAt: Date.now(),
 	...over,
-});
+}) as PendingBatch;
 
 describe('pending uploads', () => {
 	it('keeps the file key and names sealed, and reads them back for their account only', async () => {
@@ -76,6 +76,28 @@ describe('pending uploads', () => {
 		await savePendingBatch(owner, batch({ batchId: 'batch_empty', files: [] }));
 		await savePendingBatch(owner, batch({ batchId: 'batch_size', files: [{ ...batch().files[0], chunkSize: 1024 }] }));
 		await savePendingBatch(owner, { ...batch({ batchId: 'batch_bad' }), files: [{ order: 0 }] } as unknown as PendingBatch);
+		expect(await pendingBatches(owner)).toEqual([]);
+		expect(records.size).toBe(0);
+	});
+
+	it('keeps a named note\'s record by its note id alone, beside a contact\'s', async () => {
+		const NOTE_ID = '00112233445566778899aabbccddeeff';
+		const note = { ...batch({ batchId: 'batch_note' }), peerHash: undefined, noteId: NOTE_ID } as PendingBatch;
+		await savePendingBatch(owner, note);
+		await savePendingBatch(owner, batch({ batchId: 'batch_contact' }));
+		const read = await pendingBatches(owner);
+		expect(read.find((b) => b.batchId === 'batch_note')).toEqual({ ...note, peerHash: undefined, updatedAt: expect.any(Number) });
+		expect(read.find((b) => b.batchId === 'batch_note')!.peerHash).toBeUndefined();
+		expect(read.find((b) => b.batchId === 'batch_contact')).toMatchObject({ peerHash: 'u_peer' });
+		expect(read.find((b) => b.batchId === 'batch_contact')!.noteId).toBeUndefined();
+	});
+
+	it('drops a record that names no dialog, both kinds at once, or a note by anything but its id', async () => {
+		const NOTE_ID = '00112233445566778899aabbccddeeff';
+		await savePendingBatch(owner, { ...batch({ batchId: 'batch_none' }), peerHash: undefined } as unknown as PendingBatch);
+		await savePendingBatch(owner, { ...batch({ batchId: 'batch_empty_peer' }), peerHash: '' } as PendingBatch);
+		await savePendingBatch(owner, { ...batch({ batchId: 'batch_both' }), noteId: NOTE_ID } as unknown as PendingBatch);
+		await savePendingBatch(owner, { ...batch({ batchId: 'batch_bad_note' }), peerHash: undefined, noteId: 'u_peer' } as unknown as PendingBatch);
 		expect(await pendingBatches(owner)).toEqual([]);
 		expect(records.size).toBe(0);
 	});

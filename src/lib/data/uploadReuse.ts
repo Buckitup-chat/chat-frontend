@@ -14,12 +14,18 @@ export const uploadDigest = async (bytes: Uint8Array): Promise<string> => {
 	return Array.from(hash, (byte) => byte.toString(16).padStart(2, '0')).join('');
 };
 
+// The record is the account's, sealed with its key; the uploader may be an
+// identity of the account's notes, whose files are reused only by it.
+const entryOf = (digest: string, owner: string, uploader: string) => (uploader === owner ? digest : `${uploader}/${digest}`);
+
+/** An upload of these bytes by `uploader` (the account `owner` by default) that the device holds whole. */
 export const reusableUpload = async (
 	owner: string,
 	digest: string,
-	availability: (fileId: string, owner: string) => Promise<{ unknown: boolean; deleted: boolean; present: number; total: number }>,
+	availability: (fileId: string, uploader: string) => Promise<{ unknown: boolean; deleted: boolean; present: number; total: number }>,
+	uploader: string = owner,
 ): Promise<SavedUpload | null> => {
-	const key = store.keyOf(owner, digest);
+	const key = store.keyOf(owner, entryOf(digest, owner, uploader));
 	const stored = await store.sealed(owner).get(key);
 	if (!stored) return null;
 	let saved: SavedUpload;
@@ -31,7 +37,7 @@ export const reusableUpload = async (
 		return null;
 	}
 	try {
-		const available = await availability(saved.fileId, owner);
+		const available = await availability(saved.fileId, uploader);
 		if (!available.unknown && !available.deleted && available.total > 0 && available.present === available.total) return saved;
 		if (available.deleted) await store.raw.delete(key);
 	} catch {
@@ -40,7 +46,7 @@ export const reusableUpload = async (
 	return null;
 };
 
-export const rememberUpload = (owner: string, digest: string, upload: SavedUpload): Promise<void> =>
-	store.sealed(owner).set(store.keyOf(owner, digest), JSON.stringify(upload));
+export const rememberUpload = (owner: string, digest: string, upload: SavedUpload, uploader: string = owner): Promise<void> =>
+	store.sealed(owner).set(store.keyOf(owner, entryOf(digest, owner, uploader)), JSON.stringify(upload));
 
 export const forgetAccountUploads = (owner: string): Promise<void> => store.forgetAccount(owner);

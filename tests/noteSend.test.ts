@@ -302,12 +302,12 @@ describe('a text message in a note', () => {
 		expect(Object.keys(refs)).not.toContain(theirs.message_id);
 	}, 60_000);
 
-	it('takes text and replies, no attachment, and no checkpoint', async () => {
+	it('takes text, replies and files, no gallery grant, and no checkpoint', async () => {
 		await register(A);
 		const { $dialogs } = A.app;
 		const postsBefore = server.posts.length;
-		await expect($dialogs.sendMessage(NOTE, [{ kind: 'text', text: 'a' }, { kind: 'image', fileId: 'f' }], () => {}))
-			.rejects.toThrow(/text and replies only/);
+		await expect($dialogs.sendMessage(NOTE, [{ kind: 'text', text: 'a' }, { kind: 'avatar_gallery_access', galleryUuid: 'g', galleryKeyB64: 'k' }], () => {}))
+			.rejects.toThrow(/text, replies and files only/);
 		await expect($dialogs.sendMessage(NOTE, 'cp', () => {}, null, null, 'checkpoint')).rejects.toThrow(/messages only/);
 		expect(server.posts.length).toBe(postsBefore);
 		expect((await A.app.outbox.pendingEntries(A.hash)).length).toBe(0);

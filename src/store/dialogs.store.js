@@ -39,6 +39,7 @@ import { prepareUpload, uploadFile, fileAvailability } from '@/lib/data/fileTran
 import { openFile } from '@/lib/data/keptFiles';
 import { chunkCountOf } from '@buckitup/pq-client/fileCrypto';
 import { uploadDigest, reusableUpload, rememberUpload } from '@/lib/data/uploadReuse';
+import { prepareNoteUpload } from '@/lib/notes/noteUploads';
 import { buildImagePreview, buildVideoPreview, isImageMime, isVideoMime } from '@/lib/data/imageMeta';
 import { openVideo } from '@/lib/data/videoStream';
 import { getVerifiedSignPkey } from '@/lib/data/cardRegistry';
@@ -871,8 +872,8 @@ export const useDialogsStore = defineStore('dialogs', () => {
     };
 
     // `target` is a contact's peerHash, or `{ noteId }` for a note of the
-    // account: its message is the notes identity's, text and quotes of its own
-    // messages (dialogCapabilities.ts: no attachments in a note yet).
+    // account: its message is the notes identity's — text, quotes of its own
+    // messages, and files the notes identity uploaded (dialogCapabilities.ts).
      const captureMessageIntent = async (target, content, messageId = null, ownerTimestamp = null, kind = 'message') => {
         const parts = typeof content === 'string' ? [{ kind: 'text', text: content }] : content;
         const ownerHash = $userPQ.currentUserHash;
@@ -880,7 +881,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
         if (!note) contactPeer(target, 'message from the account');
         if (note && note.noteId === null) throw Object.assign(new Error('A recovered note takes no new message: it can only be read or deleted'), { permanent: true });
         if (note && kind !== 'message') throw new Error(`A note takes messages only, not ${kind}`);
-        if (note && !noteTakesParts(parts)) throw new Error('A note takes text and replies only for now');
+        if (note && !noteTakesParts(parts)) throw new Error('A note takes text, replies and files only');
         const peerHash = note ? note.peerHash : target;
         const dialogHash = note ? note.dialogHash : getDialogHash(target);
         if (!dialogHash) throw new Error('Not logged in');
@@ -1217,7 +1218,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
         const parts = typeof newText !== 'string' ? newText
             : note ? await currentPartsOf(current, token).then((current) => withEditedText(current, newText), () => [{ kind: 'text', text: newText }])
             : withEditedText(await currentPartsOf(current, token), newText);
-        if (note && !noteTakesParts(parts)) throw new Error('A note takes text and replies only for now');
+        if (note && !noteTakesParts(parts)) throw new Error('A note takes text, replies and files only');
         const chainKey = `msg:${messageId}`;
 
         const intentId = await serialized(captureLocks, chainKey, async () => {
@@ -1260,19 +1261,30 @@ export const useDialogsStore = defineStore('dialogs', () => {
      * not have. Previews are computed here, from the plaintext — the device
      * never sees it, so nowhere else can compute them.
      */
-    const uploadAttachment = async (fileMeta, { onProgress, signal, prepared: preparedIn, resuming = false, onAwaitingApproval } = {}) => {
+    // `noteId`: a file of that named note, uploaded by the notes identity
+    // (noteUploads.ts) — it signs the chunks and proves the manifest. The
+    // account owns the local side: the outbox, the reuse record, the cache.
+    // Fenced to the session it started in: an account or persona change
+    // stops it before anything more is sent under other keys.
+    const uploadAttachment = async (fileMeta, { onProgress, signal, prepared: preparedIn, resuming = false, onAwaitingApproval, noteId = null } = {}) => {
         const { name, mimeType, bytes, createdAt, blob } = fileMeta;
-        const uploaderHash = $userPQ.currentUserHash;
-        const signSkey = await getSignSkeyBytes();
-        const { sign_pkey: signPkey } = await EncryptionManagerPQ.getInstance().exportVaultKeys();
+        const owner = $userPQ.currentUserHash;
+        const token = pinActiveSession(owner, 'uploadAttachment:start');
+        const note = noteId === null ? null
+            : await prepareNoteUpload(EncryptionManagerPQ.getInstance(), owner, noteId, getSignSkeyBytes, signal);
+        assertSessionUnchanged(token, 'uploadAttachment:afterPrepare');
+        const uploaderHash = note ? note.uploaderHash : owner;
+        const signSkey = note ? await note.signSkey() : await getSignSkeyBytes();
+        const signPkey = note ? note.signPkey : (await EncryptionManagerPQ.getInstance().exportVaultKeys()).sign_pkey;
 
         // The transfer queue hashes the bytes already, to name them in its record.
         const digest = fileMeta.digest ?? await uploadDigest(bytes);
-        const existing = await reusableUpload(uploaderHash, digest, fileAvailability).catch((e) => {
+        const existing = await reusableUpload(owner, digest, fileAvailability, uploaderHash).catch((e) => {
             console.warn('[dialogs] upload reuse unavailable:', e);
             return null;
         });
-        if ($userPQ.currentUserHash !== uploaderHash) throw new Error('The account changed while preparing the file');
+        if ($userPQ.currentUserHash !== owner) throw new Error('The account changed while preparing the file');
+        assertSessionUnchanged(token, 'uploadAttachment:beforeUpload');
 
         // The transfer queue mints the pair up front and keeps it for the row's
         // life, so pause/resume re-enter with the same file_id + enc_secret: a
@@ -1285,16 +1297,23 @@ export const useDialogsStore = defineStore('dialogs', () => {
             const total = chunkCountOf(bytes.length);
             onProgress?.({ fileId: up.fileId, done: total, total });
         } else {
-            up = await uploadFile({
-                bytes, uploaderHash, signSkey, signPkey, ...prepared, resuming, onProgress, signal,
-            });
-            const save = () => rememberUpload(uploaderHash, digest, up).catch((e) =>
+            try {
+                up = await uploadFile({
+                    bytes, uploaderHash, signSkey, signPkey, ...prepared, resuming, onProgress, signal,
+                    ...(note ? { note: note.manifest } : {}),
+                });
+            } finally {
+                // A derived key is a copy made for this upload (sessionIdentities.ts).
+                if (note) signSkey.fill(0);
+            }
+            const save = () => rememberUpload(owner, digest, up, uploaderHash).catch((e) =>
                 console.warn('[dialogs] uploaded file reference not saved for reuse:', e));
             if (up.manifestAwaitingApproval) void up.manifestAwaitingApproval.then(save, () => {});
             else await save();
         }
 
         signal?.throwIfAborted();
+        assertSessionUnchanged(token, 'uploadAttachment:afterUpload');
         const common = {
             name,
             size: bytes.length,

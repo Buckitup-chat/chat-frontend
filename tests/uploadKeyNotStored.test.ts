@@ -20,10 +20,13 @@ vi.mock('@/lib/data/fileTransfer', async (importOriginal) => ({
 }));
 
 const { useDialogsStore } = await import('@/store/dialogs.store');
+const { _setActiveSessionForTests } = await import('@/lib/data/outbox');
 
 beforeEach(() => {
 	setActivePinia(createPinia());
 	localStorage.clear();
+	// an upload runs only under the session it is the account's (sessionGuard.ts)
+	_setActiveSessionForTests(MY_HASH);
 });
 
 describe('uploading a file', () => {

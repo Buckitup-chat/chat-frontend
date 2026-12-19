@@ -21,7 +21,7 @@
             @sendMessage="handleSendMessage"
             @toggleReaction="handleToggleReaction" @editMessage="handleEditMessage"
             @acknowledgeMessage="handleAcknowledge">
-            <template #above-input><TransferPanel v-if="capabilities.attachments" :current-peer="peerHash" /></template>
+            <template #above-input><TransferPanel v-if="capabilities.attachments" :current-peer="peerHash || draftKey" /></template>
             <template #header-actions>
                 <template v-if="isNote">
                     <!-- The header's own pill buttons (ChatWindow's guardian invitation). -->
@@ -114,7 +114,8 @@ const $notes = () => (notesStore ??= useNotesStore());
 // A note of the account (route `note`) or a recovered one (`note_unnamed`)
 // opens in this same screen: its writer is the notes identity, never the
 // account, and what only a contact's dialog takes — receipts, reactions,
-// quotes, files, checkpoints, guardians, the peer's photos — is not offered.
+// checkpoints, guardians, the peer's photos — is not offered. A named note
+// adds files; a recovered one opens the files it has and adds none.
 const noteTarget = computed(() => {
     if ($route.name === 'note') return { noteId: String($route.params.noteId) };
     if ($route.name === 'note_unnamed') return { notePeer: String($route.params.peerHash) };
@@ -851,9 +852,10 @@ const { avatarUrl, viewer, openGallery } = usePeerGallery({ peerHash, messages: 
 // One batch = one composed message (screen 02); the queue store owns the
 // rest — per-row pause/resume/cancel, ordering, and sending the message when
 // the last live row lands.
+// A note's files go to the note itself (`{ noteId }`), uploaded by the notes identity.
 const handleSendFile = (files, caption) => {
-    if (!capabilities.value.attachments) return; // ChatWindow offers none
-    $transfers.enqueueBatch(peerHash.value, files, caption).catch((e) => {
+    if (!capabilities.value.addAttachments) return; // ChatWindow offers none
+    $transfers.enqueueBatch(isNote.value ? noteTarget.value : peerHash.value, files, caption).catch((e) => {
         console.error('Failed to enqueue transfers:', e);
     });
 };
@@ -904,8 +906,8 @@ const fetchImage = async (part) => {
     }
 };
 
-// Kick off fetches for images that appeared in the rendered list.
-// A note's file is never fetched: attachments in notes are not supported yet (fileIntegrity.ts).
+// Kick off fetches for images that appeared in the rendered list. A note's
+// are read as the notes identity's files (fileReadAuth.ts).
 watch(() => decryptedMessages.value, (msgs) => {
     if (!capabilities.value.attachments) return;
     for (const m of msgs || []) {
