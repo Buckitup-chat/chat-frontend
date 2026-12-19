@@ -17,9 +17,7 @@ const routes = [
 
 	{
 		path: '/chats',
-		name: 'chats',
-		component: () => import('../views/Page_Empty.vue'),
-		meta: { auth: true, name: 'Chats' },
+		redirect: { name: 'users' },
 	},
 	{
 		path: '/chat/:address',
@@ -74,12 +72,13 @@ const routes = [
 		component: () => import('../views/contacts/Page_Contact.vue'),
 		meta: { auth: true, name: 'Contact' },
 	},
-	// {
-	// 	path: '/users',
-	// 	name: 'users',
-	// 	component: () => import('../views/users/Users_List.vue'),
-	// 	meta: { auth: true, name: 'Users' },
-	// },
+	// Everyone on the connected server: the list lives in the menu (Menu_Users), the page beside it is empty.
+	{
+		path: '/users',
+		name: 'users',
+		component: () => import('../views/Page_Empty.vue'),
+		meta: { auth: true, name: 'Server' },
+	},
 	{
 		path: '/storage-api-client',
 		name: 'storage_api_client',

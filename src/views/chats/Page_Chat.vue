@@ -3,6 +3,8 @@
         <ChatWindow ref="chatWindowRef" :title="chatName" :avatarUrl="avatarUrl" :avatarHash="avatarHash" :messages="displayMessages"
             :showAuthorName="false" :my-hash="selfHash" :peer-hash="peerHash" :reactions="displayReactions"
             :capabilities="capabilities" :avatar-icon="isNote ? 'notes' : ''" :draft-key="draftKey" :acting-as="actingAs"
+            :peer-status="peerStatus" :peer-short-id="peerShortId" :adding-contact="!!addingContact"
+            @open-profile="openPeerProfile" @add-contact="addPeerToContacts" @confirm-handshake="openHandshake"
             :version-counts="versionCountByMsgId"
             :downloads="downloadsByKey" :images="imagesByKey"
             :availability="availabilityByKey" :videos="videosByKey" :audios="audiosByKey" :refused="refusedFiles"
@@ -62,6 +64,7 @@ import { ref, computed, watch, inject, nextTick, onBeforeUnmount } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import ChatWindow from '@/components/chat/ChatWindow.vue';
 import { useActingAs } from '@/composables/useIdentitySwitcher';
+import { useAddContact } from '@/composables/useAddContact';
 import { userPQStore } from '@/store/userPQ.store';
 import { useDialogsStore } from '@/store/dialogs.store';
 import { useTransfersStore } from '@/store/transfers.store';
@@ -99,6 +102,7 @@ const { actingAs, openSwitcher } = useActingAs();
 const $route = useRoute();
 const $router = useRouter();
 const $swal = inject('$swal');
+const $mitt = inject('$mitt', null);
 const $userPQ = userPQStore();
 const $dialogs = useDialogsStore();
 const $transfers = useTransfersStore();
@@ -166,6 +170,25 @@ const chatName = computed(() => {
 
 
 const avatarHash = computed(() => peerHash.value || '');
+
+// Who the peer is to this account, from the stored contact alone: met in person (the QR handshake
+// set `confirmed`), saved without it, or not a contact. A note has no peer and keeps its header.
+const peerContact = computed(() => (peerHash.value ? $userPQ.contacts.find((e) => e.user_hash === peerHash.value) ?? null : null));
+const peerStatus = computed(() => {
+    if (isNote.value || !peerHash.value) return null;
+    if (!peerContact.value) return 'stranger';
+    return peerContact.value.confirmed === true ? 'confirmed' : 'contact';
+});
+const peerShortId = computed(() => (peerHash.value ? peerHash.value.slice(2, 7) : ''));
+
+const { adding: addingContact, addContact } = useAddContact();
+const addPeerToContacts = () => addContact(peerHash.value, chatName.value === peerHash.value ? '' : chatName.value);
+// Adding someone does not confirm them: the handshake is its own step, in person.
+const openHandshake = () => $mitt?.emit('modal::open', { id: 'add_contact_handshake' });
+// The profile, marked as opened from this dialog: its Back returns here.
+const openPeerProfile = () => {
+    if (peerHash.value) $router.push({ name: 'contact', params: { address: peerHash.value }, query: { from: 'chat' } });
+};
 
 const handleRenameNote = async () => {
     const target = noteTarget.value;

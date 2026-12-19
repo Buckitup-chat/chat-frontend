@@ -3,8 +3,8 @@
 	<div class="_notes_list">
 		<div class="d-flex align-items-center justify-content-between mb-1 w-100">
 			<!-- Notes sit inside Chats: back to the chats list. -->
-			<button type="button" class="_back btn btn-link btn-sm p-0 text-decoration-none d-inline-flex align-items-center" @click="backToChats">
-				<i class="_icon_back icon-inline me-1"></i>Chats
+			<button type="button" class="_back btn btn-link btn-sm p-0 text-decoration-none d-inline-flex align-items-center" @click="backToAccount">
+				<i class="_icon_back icon-inline me-1"></i>Account
 			</button>
 			<SyncStatus :state="sync" />
 		</div>
@@ -133,8 +133,8 @@ const subOf = (key: string, fallback: string) => {
 	return 'Deleting…';
 };
 
-const backToChats = () => {
-	void $router.push({ name: 'chats' });
+const backToAccount = () => {
+	void $router.push({ name: 'account_info' });
 };
 
 const open = (to: RouteLocationRaw) => {
@@ -157,7 +157,6 @@ const createNote = async () => {
 <style lang="scss" scoped>
 @import '@/scss/variables.scss';
 
-/* The chats and contacts lists' own layout (UserList.vue, Contacts_List.vue). */
 ._notes_list {
 	display: flex;
 	flex-direction: column;

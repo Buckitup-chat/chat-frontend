@@ -1,6 +1,4 @@
 <template>
-	<div class="fs-5 text-center mb-2 mt-2" v-if="!hasUsers">{{ emptyText }}</div>
-
 	<Users_List @select="select" :selected="selected" />
 </template>
 
@@ -8,45 +6,25 @@
 import { useMenu } from '@/composables/useMenu';
 
 import Users_List from '@/views/users/Users_List.vue';
-import { ref, inject, watch, onMounted, computed } from 'vue';
-import { userPQStore } from '@/store/userPQ.store';
+import { inject, computed } from 'vue';
 
 const $route = inject('$route');
 const $router = inject('$router');
-const { isOpen: $menuOpened, close: closeMenu } = useMenu();
-const $userPQ = userPQStore();
+const { close: closeMenu } = useMenu();
 
-const selected = ref([]);
-
-const select = (address) => {
-	selected.value = [address];
-	$router.push({ name: 'contact', params: { address } });
-	closeMenu();
-};
-
-const hasUsers = computed(() => $userPQ.allNetworkUsers.length > 0);
-const emptyText = computed(() => ($userPQ.userCardsFallback ? 'No cached users available offline' : 'Network users list is empty'));
-
-onMounted(async () => {
-	if ($menuOpened.value && $route.params.address) checkSelection();
+// The row of the profile (or dialog) open beside the list, by user hash.
+const selected = computed(() => {
+	const address = $route.params?.address;
+	return address && ($route.name === 'contact' || $route.name === 'chat') ? [address] : [];
 });
 
-watch(
-	() => $menuOpened.value,
-	async (newVal) => {
-		if (newVal && $route.params.address) checkSelection();
-	},
-);
-
-watch(
-	() => $route.params?.address,
-	async (newVal) => {
-		checkSelection();
-	},
-);
-
-const checkSelection = () => {
-    // Basic sync, ideally should check if it exists in users
-	selected.value = [$route.params.address];
+// Opening a person or their checkpoint keeps Server as the dialog's parent list.
+const select = (address, checkpoint) => {
+	$router.push({
+		name: 'chat',
+		params: { address },
+		...(checkpoint ? { query: { checkpoint } } : {}),
+	});
+	closeMenu();
 };
 </script>

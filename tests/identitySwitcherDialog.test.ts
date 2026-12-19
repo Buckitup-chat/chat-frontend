@@ -179,24 +179,30 @@ afterEach(() => {
 });
 
 describe('the active identity marker', () => {
+	// Ring: the main account's picture at 32px; any other identity's at 28px inside the accent ring.
+	const markerAvatarSize = (marker: ReturnType<ReturnType<typeof mountContacts>['get']>) =>
+		marker.get('[data-test="identity-marker-avatar"] svg').attributes('width');
+
 	it('names the main account plainly', () => {
 		const marker = mountContacts().get('[data-test="identity-marker"]');
 		expect(marker.get('[data-test="identity-marker-name"]').text()).toBe('Alice');
 		expect(marker.attributes('aria-label')).toBe('Active identity: Alice. Switch identity');
-		expect(marker.find('[data-test="identity-marker-kind"]').exists()).toBe(false);
 		expect(marker.classes()).not.toContain('_other');
+		expect(markerAvatarSize(marker)).toBe('32');
 	});
 
-	it('tints another identity and says what it is', () => {
+	it('rings another identity and says in its name that it is not the main account', () => {
 		actAs(WORK, 'Work');
 		let marker = mountContacts().get('[data-test="identity-marker"]');
 		expect(marker.classes()).toContain('_other');
-		expect(marker.get('[data-test="identity-marker-kind"]').text()).toBe('Persona');
+		expect(markerAvatarSize(marker)).toBe('28');
+		expect(marker.get('[data-test="identity-marker-name"]').text()).toBe('Work');
 		expect(marker.attributes('aria-label')).toBe('Active identity: Work, not your main account. Switch identity');
 
 		actAs(BOB, 'Bob');
 		marker = mountContacts().get('[data-test="identity-marker"]');
-		expect(marker.get('[data-test="identity-marker-kind"]').text()).toBe('Added account');
+		expect(marker.classes()).toContain('_other');
+		expect(marker.attributes('aria-label')).toBe('Active identity: Bob, not your main account. Switch identity');
 	});
 });
 
@@ -629,7 +635,7 @@ describe('the switcher\'s states', () => {
 		identitySet.nodes = [];
 		const wrapper = mountContacts();
 		await openSwitcher(wrapper);
-		expect(wrapper.findAll('[data-test="switcher-skeleton"]')).toHaveLength(3);
+		expect(wrapper.findAll('[data-test="switcher-skeleton"]')).toHaveLength(4);
 		expect(wrapper.find('[data-test="switcher-master-only"]').exists()).toBe(false);
 		expect(wrapper.get('[data-test="switcher-active"]').text()).toContain('Alice');
 	});

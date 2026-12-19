@@ -39,6 +39,10 @@ export interface SwitchStatus {
 	name: string;
 	tail: string;
 	busy: boolean;
+	/** What the line marks: a finished switch (`success`) or one that left writes behind (`pending`). */
+	tone?: 'success' | 'pending';
+	/** The identity a finished switch opened, for its picture. */
+	userHash?: string;
 }
 
 const open = ref(false);
@@ -65,6 +69,11 @@ const sessionFence = () => {
 };
 
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`;
+
+/** The switch's status line alone, for a list that shows it is reloading while a switch runs. */
+export function useSwitchStatus() {
+	return { switching: computed(() => !!status.value?.busy) };
+}
 
 /** Who the app acts as, for a chat's header and composer: null while no identity is open. */
 export interface ActingAs {
@@ -236,9 +245,12 @@ export function useIdentitySwitcher() {
 				return false;
 			}
 			const now = active.value?.name || entry.name;
+			// The count is of every write left in the outbox (messages, reactions, profile and contact edits): "changes", not "messages".
 			showStatus({
 				lead: 'You’re now ', name: now, busy: false,
 				tail: unsent ? `. ${plural(unsent, 'change')} from ${leaving} will send when you switch back.` : '',
+				tone: unsent ? 'pending' : 'success',
+				userHash: active.value?.userHash ?? entry.userHash,
 			});
 			return true;
 		} finally {

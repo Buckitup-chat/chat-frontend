@@ -141,18 +141,6 @@ describe('the notes list', () => {
 });
 
 describe('the notes entry', () => {
-	it('sits at the top of the chats list and opens the notes', async () => {
-		await register(A);
-		nav.route.name = 'chats';
-		const chats = await mountScreen((await import('@/views/menu/views/Menu_Chats.vue')).default);
-		const entry = chats.find('._notes_entry');
-		expect(entry.text()).toContain('Notes');
-		// a row of the chats list, before its people: here there are none yet, and it shows all the same
-		expect(chats.find('._list ._user._pinned ._notes_entry').exists()).toBe(true);
-		await entry.trigger('click');
-		await waitFor(() => expect(nav.pushed.at(-1)).toEqual({ name: 'notes' }));
-	}, 60_000);
-
 	it('a note\'s row opens the note', async () => {
 		await register(A);
 		const store = await notesStore();
@@ -163,12 +151,12 @@ describe('the notes entry', () => {
 		await waitFor(() => expect(nav.pushed.at(-1)).toEqual({ name: 'note', params: { noteId: note.id } }));
 	}, 60_000);
 
-	it('the notes list leads back to the chats', async () => {
+	it('the notes list leads back to Account', async () => {
 		await register(A);
 		await notesStore();
 		const list = await notesList();
 		await list.find('button._back').trigger('click');
-		await waitFor(() => expect(nav.pushed.at(-1)).toEqual({ name: 'chats' }));
+		await waitFor(() => expect(nav.pushed.at(-1)).toEqual({ name: 'account_info' }));
 	}, 60_000);
 });
 
@@ -490,14 +478,13 @@ describe('the people to chat with', () => {
 		const ctx = noteDialogContext(notes, note.id);
 		await waitFor(() => expect([ctx.authorHash, ctx.peerHash].every((h) => server.table('user_cards').has(h))).toBe(true));
 
-		const users = await mountScreen((await import('@/components/UserList.vue')).default);
-		await waitFor(() => expect(users.findAll('._user').length).toBeGreaterThan(0), 10_000).catch(() => undefined);
-		const html = users.html();
-		expect(html).not.toContain(ctx.authorHash.slice(2, 20));
-		expect(html).not.toContain(ctx.peerHash.slice(2, 20));
+		const users = await mountScreen((await import('@/views/users/Users_List.vue')).default);
 		const { userPQStore } = await import('@/store/userPQ.store');
 		const listed = userPQStore().allNetworkUsers.map((u: { user_hash: string }) => u.user_hash);
 		expect(listed).toEqual(expect.arrayContaining([ctx.authorHash, ctx.peerHash]));
+		for (const identity of [ctx.authorHash, ctx.peerHash]) {
+			expect(users.find(`[data-user-hash="${identity}"]`).exists()).toBe(false);
+		}
 	}, 60_000);
 
 	it('leave out a deleted note\'s peer after a reload too: never listed, never a contact, never recovered', async () => {
@@ -524,11 +511,11 @@ describe('the people to chat with', () => {
 		const { isNoteIdentity } = await import('@/lib/data/noteDialogs');
 		await waitFor(() => expect(isNoteIdentity(ctx.peerHash)).toBe(true));
 
-		const users = await mountScreen((await import('@/components/UserList.vue')).default);
+		const users = await mountScreen((await import('@/views/users/Users_List.vue')).default);
 		const { userPQStore } = await import('@/store/userPQ.store');
 		await waitFor(() => expect(userPQStore().allNetworkUsers.map((u: { user_hash: string }) => u.user_hash)).toContain(ctx.peerHash));
 		await flushPromises();
-		expect(users.html()).not.toContain(ctx.peerHash.slice(2, 20));
+		expect(users.find(`[data-user-hash="${ctx.peerHash}"]`).exists()).toBe(false);
 
 		const posts = server.posts.length;
 		await expect(A.app.$dialogs.sendMessage(ctx.peerHash as never, 'to a deleted note as a contact', () => {})).rejects.toThrow(/not a contact/);

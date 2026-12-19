@@ -5,7 +5,53 @@
     <!-- Files dropped anywhere over the dialog send as the attach button does. -->
     <div v-if="dropActive" class="drop-overlay">Drop to send to {{ title }}</div>
     <!-- Header -->
-    <div class="chat-header d-flex align-items-center justify-content-between px-3 py-2 border-bottom">
+    <!-- A person's dialog: who they are to this account (a contact met in person, a contact
+         without the handshake, or someone outside the contacts), and their profile one tap away. -->
+    <div v-if="peerDialog" class="chat-header peer-header" :class="`_${peerStatus}`" data-test="peer-header">
+      <UiBackToList />
+      <div class="peer-main">
+      <button type="button" class="peer-profile" :aria-label="`Open ${title}’s profile`" data-test="peer-profile"
+        @click="emit('openProfile')">
+        <span class="peer-avatar">
+          <img v-if="avatarUrl" :src="avatarUrl" alt="" @error="(event) => (event.target.src = defaultAvatar)" />
+          <Avatar v-else-if="avatarHash" :name="avatarHash" variant="bauhaus" :size="40" />
+        </span>
+        <span class="peer-names">
+          <span class="peer-name-line">
+            <span class="peer-name">{{ title }}</span>
+            <span class="peer-id" data-test="peer-short-id">[{{ peerShortId }}]</span>
+            <span v-if="peerStatus === 'confirmed'" class="peer-met-icon" role="img" aria-label="Met in person"><UiIcon name="shield" :size="20" /></span>
+          </span>
+          <span v-if="peerStatus === 'confirmed'" class="peer-status _met" data-test="peer-status">Met in person</span>
+          <span v-else-if="peerStatus === 'stranger'" class="peer-status" data-test="peer-status">Not in your contacts</span>
+          <!-- The handshake chip's line: the chip is a button of its own, laid over this space. -->
+          <span v-else-if="peerStatus === 'contact'" class="peer-status _chip-slot" aria-hidden="true"></span>
+        </span>
+      </button>
+      <!-- Saved without the in-person handshake: the way to do it, under the name but apart from the profile button. -->
+      <button v-if="peerStatus === 'contact'" type="button" class="handshake-chip" aria-label="Handshake not done. Scan to confirm"
+        data-test="peer-handshake" @click="emit('confirmHandshake')">
+        <UiIcon name="qr" :size="14" />Handshake not done<UiIcon name="chevronRight" :size="14" />
+      </button>
+      </div>
+      <button v-if="peerStatus === 'stranger'" type="button" class="peer-add" :disabled="addingContact" data-test="peer-add"
+        :aria-label="`Add ${title} to contacts`" @click="emit('addContact')">
+        <UiIcon name="personAdd" :size="18" />Add
+      </button>
+      <slot name="header-actions"></slot>
+      <button v-if="capabilities.checkpoints" type="button" class="checkpoint-btn" title="Sign a checkpoint of this dialog's history"
+        aria-label="Sign a checkpoint" :disabled="checkpointSigning" @click="emit('createCheckpoint')"><i class="_icon_checkpoint"></i></button>
+      <!-- Only a contact confirmed in person can be asked (pq_recovery_shares § Inviting). -->
+      <button v-if="canInvite" type="button" class="btn btn-light btn-sm rounded-pill" title="Ask to be your guardian"
+        aria-label="Ask to be your guardian" :disabled="inviting" @click="emit('inviteGuardian')">🛡</button>
+      <button v-if="actingAs" type="button" class="acting-as-btn" :class="{ _other: !actingAs.master }"
+        :aria-label="`You: ${actingAs.name}. Switch identity`" :title="`You: ${actingAs.name}`" data-test="chat-acting-as"
+        @click="emit('switchIdentity')">
+        <span class="acting-as-avatar"><Avatar :name="actingAs.userHash" variant="bauhaus" :size="28" /></span>
+        <span class="acting-as-label">You</span>
+      </button>
+    </div>
+    <div v-else class="chat-header d-flex align-items-center justify-content-between px-3 py-2 border-bottom">
       <div class="d-flex align-items-center text-dark overflow-hidden">
         <UiBackToList />
         <!-- Avatar -->
@@ -44,7 +90,13 @@
     </div>
 
     <!-- Messages Area -->
-    <div class="chat-body flex-grow-1 p-3 overflow-y-auto" ref="messagesContainer">
+    <div class="chat-body flex-grow-1 p-3 overflow-y-auto" :class="peerDialog ? `_peer _${peerStatus}` : ''" ref="messagesContainer">
+      <!-- The other side's key was never checked in person. -->
+      <div v-if="peerDialog && peerStatus !== 'confirmed'" class="handshake-notice" role="note" data-test="handshake-notice">
+        The counterparty is not confirmed by a handshake
+      </div>
+      <!-- A short dialog sits above the composer, under the notice. -->
+      <div v-if="peerDialog" class="chat-spacer" aria-hidden="true"></div>
       <template v-for="msg in visibleMessages" :key="msg.id">
         <div class="message-wrapper d-flex mb-3"
         :class="msg.isMine ? 'justify-content-end' : 'justify-content-start'">
@@ -383,7 +435,7 @@
     </div>
 
     <!-- Footer / Input: a recovered note is read, never written to. -->
-    <div v-if="capabilities.write" class="chat-footer p-2 border-top">
+    <div v-if="capabilities.write" class="chat-footer border-top">
       <!-- The transfer panel (screen 10) mounts here from the page, so the
            queue sits where the board puts it: above the input, inside the
            dialog. -->
@@ -397,26 +449,24 @@
         <button type="button" class="btn btn-sm btn-light rounded-circle" @click="cancelReply" title="Cancel reply">✕</button>
       </div>
       <div v-if="dropNotice" class="drop-notice">{{ dropNotice }}</div>
-      <form @submit.prevent="submitMessage" class="d-flex align-items-center m-0">
+      <form @submit.prevent="submitMessage" class="composer-row m-0">
         <template v-if="canSendFiles">
           <input ref="fileInput" type="file" multiple class="d-none" @change="onFilePicked" />
-          <button type="button" class="btn btn-light rounded-circle me-2 d-flex align-items-center justify-content-center border-0 attach-btn"
-            style="width: 40px; height: 40px; padding: 0; flex-shrink: 0;" title="Attach a file" @click="fileInput?.click()">
-            <i class="_icon_attach"></i>
+          <button type="button" class="composer-icon-btn attach-btn" title="Attach a file" aria-label="Attach" @click="fileInput?.click()">
+            <i class="_icon_attach" aria-hidden="true"></i>
           </button>
         </template>
-        <div class="composer-field me-2" :class="{ _identity: actingAs }">
+        <!-- The pill names who writes: the active identity's picture, ringed when it is not the main account. -->
+        <label class="composer-field" :class="{ _identity: actingAs }">
           <span v-if="actingAs" class="composer-avatar" :class="{ _other: !actingAs.master }" aria-hidden="true">
             <Avatar :name="actingAs.userHash" variant="bauhaus" :size="28" />
           </span>
-          <input type="text" class="form-control rounded-pill px-3" v-model="newMessage"
+          <input type="text" v-model="newMessage"
             :placeholder="actingAs ? `Message as ${actingAs.name}…` : 'Type a message...'"
             :aria-label="actingAs ? `Message as ${actingAs.name}` : 'Message'" data-test="chat-composer" @paste="onPaste" />
-        </div>
-        <button type="submit"
-          class="btn btn-primary rounded-circle d-flex align-items-center justify-content-center border-0"
-          style="width: 40px; height: 40px; padding: 0; flex-shrink: 0;">
-          &#10148;
+        </label>
+        <button type="submit" class="composer-send" aria-label="Send" title="Send" data-test="chat-send">
+          <UiIcon name="send" :size="20" />
         </button>
       </form>
     </div>
@@ -473,6 +523,7 @@ import { fileKey } from '@/lib/data/fileKey';
 import { fileSize } from '@/utils/formatBytes';
 import { contentToText, quoteSnapshot, canEditText } from '@buckitup/pq-client/content';
 import UiBackToList from '@/components/ui/UiBackToList.vue';
+import UiIcon from '@/components/ui/UiIcon.vue';
 import RecoveryInviteCard from './RecoveryInviteCard.vue';
 import RecoveryShareCard from './RecoveryShareCard.vue';
 import RecoveryHoldingLine from './RecoveryHoldingLine.vue';
@@ -496,6 +547,26 @@ const props = defineProps({
   title: {
     type: String,
     required: true,
+  },
+  /**
+   * Who the peer of a person's dialog is to this account: 'confirmed' (a contact met in person),
+   * 'contact' (saved, handshake not done) or 'stranger' (not a contact). Null in rooms and notes,
+   * which keep their own header.
+   */
+  peerStatus: {
+    type: String,
+    default: null,
+    validator: (value) => value === null || ['confirmed', 'contact', 'stranger'].includes(value),
+  },
+  /** The peer's short ID as the lists show it, "d2436". */
+  peerShortId: {
+    type: String,
+    default: ''
+  },
+  /** The peer is being added to contacts: the header's Add waits. */
+  addingContact: {
+    type: Boolean,
+    default: false
   },
   avatarUrl: {
     type: String,
@@ -618,7 +689,10 @@ const props = defineProps({
   }
 });
 
-const emit = defineEmits(['sendMessage', 'toggleReaction', 'editMessage', 'acknowledgeMessage', 'showHistory', 'deleteMessage', 'sendFile', 'downloadFile', 'showImage', 'playVideo', 'playAudio', 'showFileState', 'discardMessage', 'createCheckpoint', 'checkpointInfo', 'showAvatar', 'inviteGuardian', 'answerInvite', 'giveBackShare', 'switchIdentity']);
+const emit = defineEmits(['sendMessage', 'toggleReaction', 'editMessage', 'acknowledgeMessage', 'showHistory', 'deleteMessage', 'sendFile', 'downloadFile', 'showImage', 'playVideo', 'playAudio', 'showFileState', 'discardMessage', 'createCheckpoint', 'checkpointInfo', 'showAvatar', 'inviteGuardian', 'answerInvite', 'giveBackShare', 'switchIdentity', 'openProfile', 'addContact', 'confirmHandshake']);
+
+// A person's dialog with its own header: only where the page says who the peer is.
+const peerDialog = computed(() => !!(props.peerHash && props.capabilities.contact && props.peerStatus));
 
 const newMessage = ref('');
 const messagesContainer = ref(null);
@@ -1272,7 +1346,7 @@ watch(() => props.messages, () => {
 }
 .drop-notice { margin: 0 4px 6px; font-size: 12px; color: #a15c00; }
 .note-tile i { width: 22px; height: 22px; }
-.attach-btn ._icon_attach { width: 1.5rem; height: 1.5rem; background-color: #5a5a5a; }
+.attach-btn ._icon_attach { width: 22px; height: 22px; background-color: currentColor; }
 
 /* the header's "You" button: the identity the app acts as */
 .acting-as-btn {
@@ -1308,24 +1382,245 @@ watch(() => props.messages, () => {
   box-shadow: 0 0 0 2px var(--color-bg), 0 0 0 4px var(--color-accent);
 }
 
-.composer-field {
-  position: relative;
-  flex: 1;
-  min-width: 0;
-
-  &._identity input { padding-left: 44px !important; }
+.composer-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
 }
 
-.composer-avatar {
-  position: absolute;
-  top: 50%;
-  left: 8px;
-  transform: translateY(-50%);
-  pointer-events: none;
+.composer-icon-btn {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+
+  &:hover { background: var(--color-surface); }
+  &:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -2px; }
+}
+
+.composer-field {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  height: 44px;
+  margin: 0;
+  padding: 0 var(--space-4);
+  border-radius: var(--radius-pill);
+  background: var(--color-surface);
+  cursor: text;
+
+  &._identity { padding-left: 6px; }
+  &:focus-within { box-shadow: inset 0 0 0 1px var(--color-accent) !important; }
+
+  input {
+    flex: 1;
+    min-width: 0;
+    border: 0;
+    outline: 0;
+    background: transparent;
+    color: var(--color-text);
+    font-family: inherit;
+    font-size: var(--text-base);
+  }
+}
+
+.composer-send {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--color-accent);
+  color: var(--color-text-on-dark);
+  cursor: pointer;
+
+  &:hover { background: var(--color-accent-dark); }
+  &:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
 }
 
 .chat-header {
   background-color: #ffffff;
+}
+
+/* ---------- a person's dialog (identities design: dialogs) ---------- */
+.peer-header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--color-border);
+
+  // Outside the contacts: the header sits on the surface, like the lists.
+  &._stranger { background-color: var(--color-surface); }
+
+  @include media-breakpoint-up(md) { padding: var(--space-3) var(--space-6); }
+
+  :deep(.ui-back) { width: 44px; height: 44px; margin-left: 0; }
+}
+
+.peer-main {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+}
+
+.peer-profile {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-text);
+  text-align: left;
+  font-family: inherit;
+  cursor: pointer;
+
+  &:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; border-radius: var(--radius-xs); }
+}
+
+.peer-avatar {
+  display: inline-flex;
+  flex: none;
+  width: 40px;
+  height: 40px;
+  overflow: hidden;
+  border-radius: 50%;
+
+  img, :deep(svg) { width: 100%; height: 100%; object-fit: cover; }
+}
+
+.peer-names {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.peer-name-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--text-base);
+  line-height: var(--leading-base);
+  font-weight: var(--weight-semibold);
+}
+
+.peer-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.peer-id {
+  flex: none;
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
+  font-weight: var(--weight-regular);
+  color: var(--color-text-muted);
+}
+
+.peer-met-icon { display: inline-flex; flex: none; color: var(--color-accent); }
+
+.peer-status {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: var(--text-xs);
+  line-height: var(--leading-xs);
+  color: var(--color-text-secondary);
+
+  &._met { color: var(--color-accent); }
+  &._chip-slot { height: 22px; }
+}
+
+// Over the profile button's status line: avatar 40px + gap 10px in.
+.handshake-chip {
+  position: absolute;
+  left: 50px;
+  bottom: 0;
+  display: inline-flex;
+  max-width: calc(100% - 50px);
+  align-items: center;
+  gap: var(--space-1);
+  padding: 3px 6px 3px var(--space-2);
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: var(--color-danger-bg);
+  color: var(--color-danger);
+  font-family: inherit;
+  font-size: var(--text-xs);
+  line-height: var(--leading-xs);
+  font-weight: var(--weight-medium);
+  white-space: nowrap;
+  cursor: pointer;
+
+  &:focus-visible { outline: 2px solid var(--color-danger); outline-offset: 2px; }
+}
+
+.peer-add {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 var(--space-3);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-button);
+  background: var(--color-bg);
+  color: var(--color-text);
+  font-family: inherit;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+
+  &:disabled { opacity: 0.6; cursor: default; }
+  &:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+}
+
+.peer-header .checkpoint-btn { flex: none; padding: 0 var(--space-2); }
+
+.chat-body._peer {
+  display: flex;
+  flex-direction: column;
+  background: linear-gradient(120deg, #2b1f4f 0%, #55295c 55%, #793a4e 100%);
+
+  .chat-spacer { flex: 1 0 0; }
+
+  // Not confirmed in person: a muted, striped backdrop under the notice.
+  &._contact,
+  &._stranger {
+    background:
+      repeating-linear-gradient(135deg, rgba(255, 255, 255, 0.05) 0px, rgba(255, 255, 255, 0.05) 14px, rgba(255, 255, 255, 0) 14px, rgba(255, 255, 255, 0) 28px),
+      linear-gradient(120deg, #352f48 0%, #4f3f58 55%, #634a54 100%);
+  }
+}
+
+.handshake-notice {
+  width: fit-content;
+  max-width: 100%;
+  margin: 0 auto var(--space-2);
+  padding: 6px var(--space-3);
+  border-radius: var(--radius-pill);
+  background: rgba(255, 255, 255, 0.85);
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+  line-height: var(--leading-xs);
+  text-align: center;
 }
 
 .message-bubble {
@@ -1510,7 +1805,10 @@ watch(() => props.messages, () => {
 }
 
 .chat-footer {
+  padding: var(--space-2) var(--space-3) calc(var(--space-3) + env(safe-area-inset-bottom));
   background-color: #ffffff;
+
+  @include media-breakpoint-up(md) { padding: var(--space-3) var(--space-6); }
 }
 
 /* Custom scrollbar for better appearance */

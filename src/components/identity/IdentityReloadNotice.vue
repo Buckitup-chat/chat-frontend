@@ -58,8 +58,9 @@ const openSwitcher = () => {
 .identity-reload-notice {
 	display: flex;
 	align-items: flex-start;
+	flex: none;
 	gap: 10px;
-	margin: 0 0 var(--space-3);
+	margin: var(--space-1) var(--space-4) var(--space-2);
 	padding: var(--space-3) var(--space-3) var(--space-3) 14px;
 	border-radius: var(--radius-card);
 	background: var(--color-accent-tint);

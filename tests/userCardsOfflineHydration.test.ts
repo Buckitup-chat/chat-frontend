@@ -228,13 +228,11 @@ describe('user_cards offline reload: ShapeStream onError → ready → resolved 
 		await store.initialize();
 		await vi.waitFor(() => expect(store.userCardsFallback).toBe(true));
 
-		const MenuUsers = (await import('@/views/menu/views/Menu_Users.vue')).default;
-		const w = mount(MenuUsers, {
-			global: { provide: { $route: { params: {} }, $router: { push: () => {} } }, stubs: { Users_List: true } },
-		});
+		const UsersList = (await import('@/views/users/Users_List.vue')).default;
+		const w = mount(UsersList);
 		expect(store.allNetworkUsers).toEqual([]);
-		expect(w.text()).toContain('No cached users available offline');
-		expect(w.text()).not.toContain('Network users list is empty');
+		expect(w.text()).toContain('No people saved on this device');
+		expect(w.text()).not.toContain('No one else on this server yet');
 	});
 });
 
@@ -299,12 +297,12 @@ describe('the directory is checked card by card, when a card is used', () => {
 		await store.initialize();
 		await vi.waitFor(() => expect(names(store)).toEqual(['Alice', 'Mallory']));
 
-		const UserList = (await import('@/components/UserList.vue')).default;
-		const w = mount(UserList, { props: { selected: [] } });
+		const UsersList = (await import('@/views/users/Users_List.vue')).default;
+		const w = mount(UsersList, { props: { selected: [] } });
 		expect(w.text()).not.toContain('Alice');
 		expect(w.text()).not.toContain('Mallory');
 
-		await vi.waitFor(() => expect(w.findAll('._user')).toHaveLength(1));
+		await vi.waitFor(() => expect(w.findAll('[data-test="server-row"]')).toHaveLength(1));
 		expect(w.text()).toContain('Alice');
 		expect(w.text()).not.toContain('Mallory');
 		w.unmount();
@@ -326,8 +324,8 @@ describe('warm live rows outrank the cache', () => {
 describe('global chip on the user_cards cache fallback', () => {
 	const chipText = (w: VueWrapper) => w.find('.sync-status .status-text').text();
 	const mountList = async () => {
-		const UserList = (await import('@/components/UserList.vue')).default;
-		return mount(UserList, { props: { selected: [] }, global: { stubs: { Account_Item_PQ: true } } });
+		const UsersList = (await import('@/views/users/Users_List.vue')).default;
+		return mount(UsersList, { props: { selected: [] }, global: { stubs: { ServerUserRow: true } } });
 	};
 
 	it('backend unavailable, browser online: Syncing; confirmed live recovery: Synced', async () => {

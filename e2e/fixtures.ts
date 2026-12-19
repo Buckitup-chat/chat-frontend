@@ -118,16 +118,16 @@ export async function createAccount(context: BrowserContext, page: Page, role: s
 }
 
 /** Open the dialog with a peer by their visible name — the manual path a user
- * takes: chats list → search → tap the row. */
+ * takes: Server → search → tap the row. */
 export async function openDialogWith(page: Page, peerName: string): Promise<void> {
 	// In-app navigation only: a full page load drops the unlocked vault and
 	// lands on the login screen — reload/re-auth is its own scenario, not a
 	// side effect every test pays for.
-	await page.locator('._menu_btn').filter({ hasText: 'Chats' }).first().click();
-	const search = page.getByPlaceholder(/search/i).first();
+	await page.locator('[data-test="tab-server"]').click();
+	const search = page.getByRole('searchbox', { name: 'Name or ID' });
 	await search.fill(peerName);
 	// the peer's card must replicate from staging before the row exists
-	const row = page.locator('._user').filter({ hasText: peerName }).first();
+	const row = page.getByRole('button', { name: `Open chat with ${peerName}`, exact: true });
 	await expect(row).toBeVisible({ timeout: 90_000 });
 	await row.click();
 	await expect(page.locator('.chat-window')).toBeVisible();

@@ -1,31 +1,41 @@
 <template>
-	<div class="_storage_access mt-3" data-test="storage-access">
-		<div class="fw-bold mb-2">Storage access</div>
-		<div class="form-check form-switch mb-1">
-			<input
-				id="contact_storage_access"
-				class="form-check-input"
-				type="checkbox"
-				role="switch"
-				data-test="storage-access-toggle"
-				:checked="checked"
-				:disabled="!canToggle"
-				@change="onToggle"
-			/>
-			<label class="form-check-label" for="contact_storage_access">Allow access through my permissions</label>
+	<!-- The access this account grants the contact on the connected server, through its own permissions.
+	     Independent of meeting in person: the state and whether it can change come from the access records alone. -->
+	<div class="_storage_access" :class="{ _unavailable: !canToggle }" data-test="storage-access">
+		<div class="_top">
+			<div class="_text">
+				<label class="_title" for="contact_storage_access">Server access</label>
+				<div class="_desc">{{ description }}</div>
+			</div>
+			<span class="_switch">
+				<input
+					id="contact_storage_access"
+					type="checkbox"
+					role="switch"
+					data-test="storage-access-toggle"
+					:aria-label="canToggle ? `Server access for ${who}` : `Server access for ${who}, unavailable`"
+					:checked="checked"
+					:disabled="!canToggle"
+					@change="onToggle"
+				/>
+				<span class="_track" aria-hidden="true"><span class="_knob"></span></span>
+			</span>
 		</div>
-		<div class="small opacity-75">
-			Controls the storage access your account has granted this contact on the connected device. It does not remove the contact.
-			Someone else who can grant access may still give them access.
-		</div>
-		<div class="small mt-2" data-test="storage-access-status">
-			<span class="opacity-75">Status:</span> <span class="fw-bold">{{ confirmedLabel }}</span>
+		<div class="_status" data-test="storage-access-status">
+			<span class="_dot" :class="`_${tone}`" aria-hidden="true"></span>
+			<span>{{ confirmedLabel }}<template v-if="hostShown"> · {{ host }}</template></span>
 			<template v-if="pending">
-				· <span class="fw-bold" data-test="storage-access-pending">{{ pending.granted ? 'Granting…' : 'Revoking…' }}</span>
+				· <span data-test="storage-access-pending">{{ pending.granted ? 'Granting…' : 'Revoking…' }}</span>
 			</template>
 		</div>
-		<div v-if="notice" class="small text-warning mt-1" data-test="storage-access-notice">{{ notice }}</div>
-		<div v-if="error" class="small text-danger mt-1" data-test="storage-access-error">{{ error }}</div>
+		<div v-if="notice" class="_notice" data-test="storage-access-notice">{{ notice }}</div>
+		<div v-if="error" class="_error" data-test="storage-access-error">{{ error }}</div>
+		<!-- The in-person handshake is its own step; it does not depend on, or decide, this switch. -->
+		<button v-if="confirmed === false" type="button" class="_scan" data-test="storage-access-scan" @click="emit('handshake')">
+			<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"
+				stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="6" height="6" rx="1" /><rect x="14" y="4" width="6" height="6" rx="1" /><rect x="4" y="14" width="6" height="6" rx="1" /><path d="M14 14h2v2M20 14v2M14 20h2M18 18h2v2" /></svg>
+			Scan each other’s code
+		</button>
 	</div>
 </template>
 
@@ -33,6 +43,7 @@
 import { computed, inject, toRef } from 'vue';
 import { userPQStore } from '@/store/userPQ.store';
 import { useContactStorageAccess } from '@/composables/useContactStorageAccess';
+import { appServer } from '@/lib/keyring/keyring';
 
 interface SwalResult {
 	isConfirmed: boolean;
@@ -45,7 +56,23 @@ interface ContactAccessStore {
 	setContactStorageAccess: (issuerHash: string, userHash: string, granted: boolean, deviceId: string) => Promise<unknown>;
 }
 
-const props = defineProps<{ userHash: string }>();
+const props = withDefaults(defineProps<{
+	userHash: string;
+	/** Whether the contact was met in person; shown beside the access, never used to decide it. Null when the caller does not say. */
+	confirmed?: boolean | null;
+	/** The contact's name, for the description and the switch's label. */
+	name?: string;
+}>(), { confirmed: null, name: '' });
+const emit = defineEmits<{ handshake: [] }>();
+
+const who = computed(() => props.name || 'this contact');
+const host = computed(() => {
+	try {
+		return new URL(appServer()).host;
+	} catch {
+		return '';
+	}
+});
 
 const $userPQ = userPQStore() as unknown as ContactAccessStore;
 const $swal = inject<Swal>('$swal');
@@ -78,6 +105,21 @@ const confirmedLabel = computed(() => {
 		default:
 			return 'Unknown';
 	}
+});
+
+// The status dot: in effect, partly or on its way, or not given.
+const tone = computed(() => {
+	if (view.value.pending || view.value.confirmed === 'partial' || (view.value.confirmed === 'granted' && view.value.inEffect === false)) return 'warning';
+	if (view.value.confirmed === 'granted') return 'success';
+	if (view.value.confirmed === 'unavailable') return 'danger';
+	return 'muted';
+});
+// The host is named where access exists on it.
+const hostShown = computed(() => !!host.value && (view.value.confirmed === 'granted' || view.value.confirmed === 'partial'));
+
+const description = computed(() => {
+	const base = `${who.value} can use this server through your permissions while access is granted.`;
+	return props.confirmed === false ? `${base} You haven’t met ${who.value} in person: scan each other’s code to confirm who they are.` : base;
 });
 
 const NOTICES: Record<string, string> = {
@@ -119,5 +161,129 @@ const onToggle = async (event: Event) => {
 <style lang="scss" scoped>
 ._storage_access {
 	text-align: left;
+}
+
+._top {
+	display: flex;
+	align-items: flex-start;
+	gap: var(--space-3);
+}
+
+._text { flex: 1; min-width: 0; }
+
+._title {
+	display: block;
+	margin: 0;
+	font-size: var(--text-base);
+	line-height: var(--leading-base);
+	font-weight: var(--weight-medium);
+}
+
+._desc {
+	font-size: var(--text-sm);
+	line-height: var(--leading-sm);
+	color: var(--color-text-secondary);
+}
+
+._unavailable ._title { color: var(--color-text-secondary); }
+
+// A native checkbox, drawn as the design's 48×28 switch.
+._switch {
+	position: relative;
+	display: inline-flex;
+	flex: none;
+	width: 48px;
+	height: 28px;
+
+	input {
+		position: absolute;
+		inset: 0;
+		z-index: 1;
+		width: 100%;
+		height: 100%;
+		margin: 0;
+		opacity: 0;
+		cursor: pointer;
+
+		&:disabled { cursor: not-allowed; }
+	}
+}
+
+._track {
+	position: relative;
+	width: 100%;
+	height: 100%;
+	border-radius: var(--radius-pill);
+	background: var(--color-border-strong);
+	transition: background 0.15s ease;
+}
+
+._knob {
+	position: absolute;
+	top: 3px;
+	left: 3px;
+	width: 22px;
+	height: 22px;
+	border-radius: 50%;
+	background: var(--color-bg);
+	box-shadow: 0 1px 2px rgba(28, 23, 32, 0.2);
+	transition: left 0.15s ease;
+}
+
+input:checked + ._track { background: var(--color-accent); }
+input:checked + ._track ._knob { left: 23px; }
+input:disabled + ._track { opacity: 0.4; }
+input:focus-visible + ._track { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+
+._status {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px;
+	margin-top: var(--space-2);
+	font-size: var(--text-xs);
+	line-height: var(--leading-xs);
+	color: var(--color-text-secondary);
+}
+
+._dot {
+	flex: none;
+	width: 8px;
+	height: 8px;
+	border-radius: 50%;
+	background: var(--color-border-strong);
+
+	&._success { background: var(--color-success-solid); }
+	&._warning { background: var(--color-warning-solid); }
+	&._danger { background: var(--color-danger-solid); }
+}
+
+._notice, ._error {
+	margin-top: var(--space-1);
+	font-size: var(--text-xs);
+	line-height: var(--leading-xs);
+}
+
+._notice { color: var(--color-warning); }
+._error { color: var(--color-danger); }
+
+._scan {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: var(--space-2);
+	width: 100%;
+	height: var(--control-h);
+	margin-top: var(--space-3);
+	border: 1px solid var(--color-border-strong);
+	border-radius: var(--radius-button);
+	background: var(--color-bg);
+	color: var(--color-text);
+	font-family: inherit;
+	font-size: var(--text-base);
+	font-weight: var(--weight-medium);
+	cursor: pointer;
+
+	&:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
 }
 </style>

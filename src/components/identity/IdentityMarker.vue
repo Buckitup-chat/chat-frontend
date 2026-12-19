@@ -2,15 +2,14 @@
 	<!-- Who the app acts as, in the Contacts header; it opens the switcher. -->
 	<button v-if="active" type="button" class="identity-marker" :class="{ _other: !active.master }" :aria-label="label"
 		aria-haspopup="dialog" :aria-expanded="open" data-test="identity-marker" @click="open = true">
-		<span class="_avatar">
+		<!-- Ring: the main account shows a plain picture; any other identity a smaller one ringed in the accent. -->
+		<span class="_avatar" data-test="identity-marker-avatar">
 			<img v-if="avatarSrc" :src="avatarSrc" alt="" />
-			<Avatar v-else :name="active.userHash" variant="bauhaus" :size="active.master ? 32 : 34" />
+			<Avatar v-else :name="active.userHash" variant="bauhaus" :size="active.master ? 32 : 28" />
 		</span>
-		<span class="_text">
-			<span class="_name" data-test="identity-marker-name">{{ active.name }}</span>
-			<span v-if="!active.master" class="_kind" data-test="identity-marker-kind">{{ active.kind }}</span>
-		</span>
-		<i class="_icon_arrow_down _chevron" aria-hidden="true"></i>
+		<span class="_name" data-test="identity-marker-name">{{ active.name }}</span>
+		<svg class="_chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"
+			stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>
 	</button>
 </template>
 
@@ -55,35 +54,34 @@ const label = computed(() => {
 	&:hover { border-color: var(--color-border-strong); }
 	&:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
 
-	// Not the main account: tinted, with what the identity is under its name.
+	// Not the main account: the same white pill, a smaller picture inside an accent ring.
 	&._other {
-		height: 44px;
-		border-color: transparent;
-		background: var(--color-accent-tint);
+		gap: 10px;
+		padding-left: 6px;
 		color: var(--color-accent-dark);
 
-		._name { font-weight: var(--weight-semibold); line-height: 18px; }
+		._avatar {
+			width: 28px;
+			height: 28px;
+			box-shadow: 0 0 0 2px var(--color-bg), 0 0 0 4px var(--color-accent);
+		}
+
+		._chevron { color: var(--color-accent-dark); }
 	}
 }
 
 ._avatar {
 	display: inline-flex;
 	flex: none;
-	overflow: hidden;
+	width: 32px;
+	height: 32px;
 	border-radius: 50%;
 
-	img { width: 32px; height: 32px; object-fit: cover; }
-}
-
-._text {
-	display: flex;
-	flex-direction: column;
-	align-items: flex-start;
-	min-width: 0;
+	img, svg { width: 100%; height: 100%; border-radius: 50%; object-fit: cover; }
 }
 
 ._name {
-	max-width: 100%;
+	min-width: 0;
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
@@ -92,16 +90,8 @@ const label = computed(() => {
 	font-weight: var(--weight-medium);
 }
 
-._kind {
-	font-size: var(--text-xs);
-	line-height: 14px;
-}
-
 ._chevron {
 	flex: none;
-	width: 16px;
-	min-width: 16px;
-	height: 16px;
-	background-color: currentColor;
+	color: var(--color-text-muted);
 }
 </style>
