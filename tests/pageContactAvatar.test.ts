@@ -50,15 +50,17 @@ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 const slotStub = (name: string): Component => ({ name, setup: (_p, { slots }) => () => h('div', [slots.header?.(), slots.content?.()]) });
 
-const mountPage = () => mount(PageContact, {
+let router = { push: vi.fn(), go: vi.fn() };
+let mitt = { emit: vi.fn(), on: vi.fn(), off: vi.fn() };
+const mountPage = (query: Record<string, string> = {}) => mount(PageContact, {
 	attachTo: document.body,
 	global: {
 		provide: {
 			$swal: { fire: vi.fn() },
-			$route: { params: { address: PEER } },
-			$router: { push: vi.fn(), go: vi.fn() },
+			$route: { params: { address: PEER }, query },
+			$router: router,
 			$swalModal: { value: { open: vi.fn() } },
-			$mitt: { emit: vi.fn(), on: vi.fn(), off: vi.fn() },
+			$mitt: mitt,
 		},
 		mocks: { $filters: { txHashShort: (v: string) => v.slice(0, 8) }, $mitt: { emit: vi.fn() } },
 		directives: { tooltip: {} },
@@ -70,6 +72,8 @@ const avatarImg = (w: ReturnType<typeof mountPage>) => w.find('._img_wrap img');
 
 beforeEach(() => {
 	setActivePinia(createPinia());
+	router = { push: vi.fn(), go: vi.fn() };
+	mitt = { emit: vi.fn(), on: vi.fn(), off: vi.fn() };
 	checks.length = 0;
 	follows.length = 0;
 	fullSize.clear();
@@ -133,5 +137,44 @@ describe('Page_Contact: the contact\'s photo', () => {
 		expect(avatarImg(w).attributes('src')).toBe('full:f_2');
 		w.unmount();
 		expect(follows[1].stopped).toBe(true);
+	});
+});
+
+describe('Page_Contact: the profile around the photo', () => {
+	const contactWith = (fields: Record<string, unknown>) => {
+		(user.contacts as Record<string, unknown>[])[0] = { user_hash: PEER, name: 'Peer', notes: '', ...fields };
+	};
+
+	it('opened from a dialog\'s header, leads back to that dialog', async () => {
+		const w = mountPage({ from: 'chat' });
+		const back = w.get('[data-test="profile-back"]');
+		expect(back.attributes('aria-label')).toBe('Back to chat');
+		await back.trigger('click');
+		expect(router.push).toHaveBeenCalledWith({ name: 'chat', params: { address: PEER } });
+		w.unmount();
+	});
+
+	it('shows a handshake done in person with its date, and offers no handshake then', () => {
+		contactWith({ confirmed: true, confirmedAt: Date.UTC(2026, 10, 12, 12) / 1000 });
+		const w = mountPage();
+		const label = w.get('[data-test="profile-handshake"]');
+		expect(label.element.tagName).toBe('SPAN');
+		expect(label.text()).toMatch(/^Met in person · 12 Nov/);
+		w.unmount();
+	});
+
+	it('for a contact saved without the handshake, offers the in-person scan', async () => {
+		const w = mountPage();
+		const cta = w.get('[data-test="profile-handshake"]');
+		expect(cta.text()).toBe('Handshake not done');
+		await cta.trigger('click');
+		expect(mitt.emit).toHaveBeenCalledWith('modal::open', { id: 'add_contact_handshake' });
+		w.unmount();
+	});
+
+	it('shows Add to room as unavailable: no flow adds a person to a room', () => {
+		const w = mountPage();
+		expect(w.get('[data-test="profile-add-to-room"]').attributes('disabled')).toBeDefined();
+		w.unmount();
 	});
 });

@@ -29,7 +29,7 @@ const mountMenu = (fake: StorageEnv, pinia = createPinia()) => {
 	_useStorageEnvForTests(fake);
 	return mount(Menu, {
 		global: {
-			provide: { $route: { name: 'chats' }, $mitt: { emit: () => {} } },
+			provide: { $route: { name: 'account_info' }, $mitt: { emit: () => {} } },
 			stubs: { RouterLink: RouterLinkStub },
 		},
 	});
@@ -67,6 +67,12 @@ describe('the storage row of the account menu', () => {
 
 	it('keeps its second line while the browser has not answered yet', () => {
 		expect(subOf(mountMenu(env())).text()).toBe('Checking…');
+	});
+
+	it('offers Notes without a duplicate directory link', () => {
+		const titles = mountMenu(env()).findAll('.ui-row ._title').map((row) => row.text());
+		expect(titles).toContain('Notes');
+		expect(titles).not.toContain('Chats');
 	});
 
 	it('reads the status again when the menu mounts again', async () => {

@@ -22,10 +22,9 @@ test('a renamed profile reaches the peer through the replicated card', async () 
 	await alice.page.getByRole('button', { name: /Save Changes/i }).click();
 
 	// bob finds her under the new name — the card update replicated
-	await bob.page.locator('._menu_btn').filter({ hasText: 'Chats' }).first().click();
-	await bob.page.getByPlaceholder(/search/i).first().fill(newName);
-	await expect(bob.page.locator('._user').filter({ hasText: newName }).first())
-		.toBeVisible({ timeout: 90_000 });
+	await bob.page.locator('[data-test="tab-server"]').click();
+	await bob.page.getByRole('searchbox', { name: 'Name or ID' }).fill(newName);
+	await expect(bob.page.getByRole('button', { name: `Open chat with ${newName}`, exact: true })).toBeVisible({ timeout: 90_000 });
 
 	alice.name = newName; // later specs search by the current name
 });

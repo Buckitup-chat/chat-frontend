@@ -53,11 +53,12 @@ test('the diff modal shows the concrete change and the future marker', async () 
 
 test('the dialogs list grows an alert dot and the dot opens the comparison', async () => {
 	// alice returns to the list; the sweep finds her checkpoint outrun
-	await alice.page.locator('._menu_btn').filter({ hasText: 'Chats' }).first().click();
-	const bobRow = alice.page.locator('._user').filter({ hasText: bob.name }).first();
-	await expect(bobRow.locator('._checkpoint_dot')).toBeVisible({ timeout: 90_000 });
+	await alice.page.locator('[data-test="tab-server"]').click();
+	const bobRow = alice.page.locator('[data-test="server-row"]').filter({ hasText: bob.name }).first();
+	const alert = bobRow.locator('[data-test="server-row-checkpoint"]');
+	await expect(alert).toBeVisible({ timeout: 90_000 });
 
-	await bobRow.locator('._checkpoint_dot').click();
+	await alert.click();
 	// lands in the dialog with the comparison already open
 	await expect(alice.page.locator('.cd-card')).toBeVisible({ timeout: 90_000 });
 	await alice.page.locator('.cd-close').click();

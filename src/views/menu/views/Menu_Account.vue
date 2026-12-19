@@ -15,9 +15,9 @@
 	<template v-for="group in groups" :key="group.label">
 		<div class="ui-group-label">{{ group.label }}</div>
 		<div class="_group" :class="{ 'ui-card': $breakpoint.lt('md') }">
-			<UiRow v-for="item in group.items" :key="item.title" v-bind="item" :bare="!$breakpoint.lt('md')"
+			<UiRow v-for="item in group.items" :key="item.title" v-bind="rowProps(item)" :bare="!$breakpoint.lt('md')"
 				:chevron="$breakpoint.lt('md')" :selected="!$breakpoint.lt('md') && isActive(item.to)"
-				@click="closeMenu()" />
+				@click="item.list ? undefined : closeMenu()" />
 		</div>
 	</template>
 
@@ -56,7 +56,14 @@ const shortId = computed(() => shortUserId(me.value.user_hash));
 
 const isActive = (to) => !!to && $route.name === to.name;
 
+// `list`: keep the menu open when the Notes list replaces Account on a phone.
+const rowProps = ({ list: _list, ...props }) => props;
+
 const groups = computed(() => [
+	{
+		label: 'Messages',
+		items: [{ title: 'Notes', sub: 'Chats with yourself', icon: 'notes', to: { name: 'notes' }, list: true }],
+	},
 	...($breakpoint.lt('md')
 		? []
 		: [{ label: 'You', items: [{ title: 'Identity', sub: 'Name, devices, ID', icon: 'profile', to: { name: 'account_info' } }] }]),
@@ -67,7 +74,7 @@ const groups = computed(() => [
 	{
 		label: 'App',
 		items: [
-			// The dot is what the dialogs list's sweep already found this session.
+			// The dot is what the Server list's sweep already found this session.
 			{
 				title: 'Checkpoints', sub: 'Changes in signed history', icon: 'checkpoint', to: { name: 'account_checkpoints' },
 				dot: $dialogs.alertingPeers.size ? 'accent' : '',

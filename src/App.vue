@@ -1,7 +1,7 @@
 <template>
 	<!-- The app runs offline (vault login, persisted history, outbox) — the
 	     banner only names the state, nothing below it is disabled. -->
-	<div v-if="!$userPQ.isOnline" class="_offline_banner">
+	<div v-if="!$userPQ.isOnline" ref="offlineBanner" class="_offline_banner">
 		Offline — showing local data; sending resumes when the network returns
 	</div>
 
@@ -82,20 +82,24 @@
 	/* vertically center items */
 }
 
+// The offline banner is fixed over the top of the screen: the shell starts under it,
+// however many lines it wraps to (--offline-inset, measured in the script below).
 .wrapper {
 	display: flex;
+	box-sizing: border-box;
 	height: 100vh;
 	height: 100dvh;
+	padding-top: var(--offline-inset, 0px);
 	flex-direction: row;
 }
 
 ._menu {
 	z-index: 10;
 	white-space: nowrap;
-	height: 100%;
+	height: calc(100% - var(--offline-inset, 0px));
 	flex-shrink: 0;
 	position: fixed;
-	top: 0;
+	top: var(--offline-inset, 0px);
 	left: 0;
 	width: 100%;
 	transform: translateX(-100%);
@@ -108,6 +112,7 @@
 	@include media-breakpoint-up(md) {
 		position: unset;
 		width: unset;
+		height: 100%;
 		transform: none;
 	}
 
@@ -215,6 +220,21 @@ provide('$modal', $modal);
 
 const $swalModal = ref();
 provide('$swalModal', $swalModal);
+
+// The offline banner's height, wrapped or not, for everything laid out under it (--offline-inset).
+const offlineBanner = ref(null);
+let bannerObserver = null;
+watch(offlineBanner, (banner) => {
+	bannerObserver?.disconnect();
+	bannerObserver = null;
+	const root = document.documentElement.style;
+	if (!banner) {
+		root.removeProperty('--offline-inset');
+		return;
+	}
+	bannerObserver = new ResizeObserver(() => root.setProperty('--offline-inset', `${banner.offsetHeight}px`));
+	bannerObserver.observe(banner);
+}, { flush: 'post' });
 
 $userPQ.setLegacyLockConsent(() => $swalModal.value?.open({
 	id: 'confirm',

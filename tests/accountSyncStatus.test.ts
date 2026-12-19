@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 import { reactive, nextTick, watch } from 'vue';
-import { mount } from '@vue/test-utils';
+import { enableAutoUnmount, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import {
 	_setStorageForTests, enqueue, recordFailure, markServerAccepted, markReconciled, resolveEntry,
@@ -20,6 +20,7 @@ const PEER = 'u_' + 'a'.repeat(128);
 
 const userPQ = reactive({
 	allNetworkUsers: [{ user_hash: PEER, name: 'Peer' }],
+	contacts: [],
 	currentUserHash: ME,
 	isOnline: true,
 });
@@ -35,7 +36,8 @@ vi.mock('@/store/transfers.store', () => ({
 	useTransfersStore: () => ({ transferPeers: new Set() }),
 }));
 
-const UserList = (await import('@/components/UserList.vue')).default;
+const UsersList = (await import('@/views/users/Users_List.vue')).default;
+enableAutoUnmount(afterEach);
 
 const memoryStore = () => ({
 	_map: new Map<string, string>(),
@@ -50,7 +52,7 @@ const message = { type: 'insert', modified: { message_id: 'm1' }, syncMetadata: 
 
 const mountList = () => {
 	setActivePinia(createPinia());
-	return mount(UserList, { props: { selected: [] }, global: { stubs: { Account_Item_PQ: true } } });
+	return mount(UsersList, { props: { selected: [] }, global: { stubs: { ServerUserRow: true } } });
 };
 const statusText = (w: ReturnType<typeof mountList>) => w.find('.sync-status .status-text').text();
 const statusDot = (w: ReturnType<typeof mountList>) => w.find('.sync-status .status-dot');

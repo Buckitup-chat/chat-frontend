@@ -1,58 +1,31 @@
 <template>
-	<!-- <div class="fs-5 text-center mb-2 mt-2" v-if="!hasContacts">Your contacts list is empty</div> -->
-
-	<Contacts_List @select="select" :selected="selected" />
+	<Contacts_List @select="openChat" @profile="openProfile" :selected="selected" />
 </template>
 
 <script setup>
-import { userStore } from '@/store/user.store';
-
-
 import { useMenu } from '@/composables/useMenu';
 
 import Contacts_List from '@/views/contacts/Contacts_List.vue';
-import { ref, inject, watch, onMounted } from 'vue';
+import { inject, computed } from 'vue';
 
 const $route = inject('$route');
 const $router = inject('$router');
-const $user = userStore();
-const { isOpen: $menuOpened, close: closeMenu } = useMenu();
+const { close: closeMenu } = useMenu();
 
-const selected = ref([]);
+// The row of the dialog or profile open beside the list.
+const selected = computed(() => {
+	const address = $route.params?.address;
+	return address && ($route.name === 'chat' || $route.name === 'contact') ? [address] : [];
+});
 
-const select = (address) => {
-	selected.value = [address];
-	$router.push({ name: 'contact', params: { address } });
+// A contact's row opens the dialog with them; their profile is one tap away in its header.
+const openChat = (address) => {
+	$router.push({ name: 'chat', params: { address } });
 	closeMenu();
 };
 
-onMounted(async () => {
-	if ($menuOpened.value && $route.params.address) checkSelection();
-});
-
-watch(
-	() => $menuOpened.value,
-	async (newVal) => {
-		if (newVal && $route.params.address) checkSelection();
-	},
-);
-
-watch(
-	() => $user.account?.address,
-	async (newVal) => {
-		selected.value = [];
-	},
-);
-
-watch(
-	() => $route.params?.address,
-	async (newVal) => {
-		checkSelection();
-	},
-);
-
-const checkSelection = () => {
-	const contact = $user.contacts.find((c) => c.address === $route.params.address);
-	if (contact) selected.value = [$route.params.address];
+const openProfile = (address) => {
+	$router.push({ name: 'contact', params: { address } });
+	closeMenu();
 };
 </script>
