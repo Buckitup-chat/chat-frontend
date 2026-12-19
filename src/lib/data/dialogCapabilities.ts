@@ -13,8 +13,10 @@ export interface DialogCapabilities {
 	reactions: boolean;
 	/** Spec: a note's peer never reads, and no receipt is ever written in a note. */
 	receipts: boolean;
-	/** SDK 1.4.0: `checkNoteWrite` refuses `files` for a note (task-notes-client.md, PR 6). */
+	/** Showing and opening the files the dialog's messages carry. */
 	attachments: boolean;
+	/** Adding files: picker, drop and paste. False for a recovered note, which opens its files and takes none. */
+	addAttachments: boolean;
 	/**
 	 * Checkpoints. Not prohibited for a note, but the checkpoint engine
 	 * (dialogs.store createDialogCheckpoint, checkpointComparison.ts) addresses
@@ -26,16 +28,21 @@ export interface DialogCapabilities {
 }
 
 export const CONTACT_DIALOG: Readonly<DialogCapabilities> = Object.freeze({
-	write: true, replies: true, reactions: true, receipts: true, attachments: true, checkpoints: true, contact: true,
+	write: true, replies: true, reactions: true, receipts: true, attachments: true, addAttachments: true, checkpoints: true, contact: true,
 });
 
 /** A note of the account; `recovered`: found on the server with no list entry. */
 export const noteDialog = (recovered: boolean): Readonly<DialogCapabilities> => Object.freeze({
-	write: !recovered, replies: !recovered, reactions: false, receipts: false, attachments: false, checkpoints: false, contact: false,
+	write: !recovered, replies: !recovered, reactions: false, receipts: false,
+	attachments: true, addAttachments: !recovered, checkpoints: false, contact: false,
 });
 
-/** The content parts a note's message may carry: text, and quotes of its own messages (replies). */
-const NOTE_PART_KINDS = new Set(['text', 'quote']);
+/**
+ * The content parts a note's message may carry: text, quotes of its own
+ * messages (replies), and files the notes identity uploaded — pictures,
+ * videos, and any other file, audio included.
+ */
+const NOTE_PART_KINDS = new Set(['text', 'quote', 'image', 'video', 'file']);
 
 export const noteTakesParts = (parts: ReadonlyArray<{ kind?: unknown }>): boolean =>
 	parts.every((p) => NOTE_PART_KINDS.has(String(p?.kind)));

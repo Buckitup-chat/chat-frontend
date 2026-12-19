@@ -20,6 +20,8 @@ import { FileVerificationError, type ChunkHashes } from './fileIntegrity';
 import { fileKey } from './fileKey';
 import { getCachedMedia, putCachedMedia } from './mediaCache';
 import { bearerFor, openSession } from './readSession';
+import { fileReadAuth } from './fileReadAuth';
+import { isNoteIdentity } from './noteDialogs';
 import { readKeptCopy } from './keptFiles';
 
 declare const ELECTRIC_API_URL: string;
@@ -45,7 +47,20 @@ interface Session {
 	registration: Record<string, unknown> & { chunkHashes: Record<number, string> };
 	hashes: ChunkHashes;
 	onFailed?: (e: unknown) => void;
+	/** A token for the worker's chunk reads, the uploader's session (fileReadAuth.ts): asked when the worker's is refused. */
+	freshToken: () => Promise<string>;
 }
+
+/** The worker's chunk token for a file of `uploaderHash`: the account's session, a note's notes identity's. */
+const tokenSource = (uploaderHash: string) => {
+	if (!isNoteIdentity(uploaderHash)) {
+		return { now: () => bearerFor('file_chunk'), fresh: async () => (await openSession('file_chunk')) || '' };
+	}
+	const auth = fileReadAuth(uploaderHash);
+	const now = () => auth.bearer('file_chunk');
+	return { now, fresh: async () => ((await auth.reopen('file_chunk')) ? now() : '') };
+};
+const bare = (bearer: string) => (bearer ? bearer.replace('Bearer ', '') : '');
 
 /** Every live session, keyed by session id. */
 const active = new Map<string, Session>();
@@ -79,8 +94,8 @@ const installListeners = () => {
 			// The worker held a chunk's bytes to their verified hash and they failed.
 			session.onFailed?.(new FileVerificationError(String(session.registration.fileId), 'invalid', 'its bytes are not the ones the uploader signed', msg.index));
 		} else if (msg?.type === 'need-token' && session) {
-			void openSession('file_chunk').then((token) => {
-				post({ type: 'token', sessionId: msg.sessionId, token: token || '' });
+			void session.freshToken().then((token) => {
+				post({ type: 'token', sessionId: msg.sessionId, token: bare(token) });
 			});
 		}
 	});
@@ -163,7 +178,7 @@ export const openVideo = async (
 		const file = await readLiveFile(video.fileId, video.uploaderHash, { signal: opts.signal });
 		const first = await file.hashes.expected(0);
 		const sessionId = crypto.randomUUID();
-		const bearer = bearerFor('file_chunk');
+		const tokens = tokenSource(video.uploaderHash);
 		const registration = {
 			type: 'register',
 			sessionId,
@@ -173,10 +188,10 @@ export const openVideo = async (
 			totalSize: video.size,
 			mimeType: video.mimeType,
 			baseUrl: ELECTRIC_API_URL,
-			token: bearer ? bearer.replace('Bearer ', '') : '',
+			token: bare(tokens.now()),
 			chunkHashes: { 0: first } as Record<number, string>,
 		};
-		active.set(sessionId, { registration, hashes: file.hashes, onFailed: opts.onFailed });
+		active.set(sessionId, { registration, hashes: file.hashes, onFailed: opts.onFailed, freshToken: tokens.fresh });
 		post(registration);
 		return {
 			url: `/encrypted-video/${sessionId}`,

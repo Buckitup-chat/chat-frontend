@@ -161,13 +161,6 @@
             <!-- §1.4 video: ThumbHash frame with a play button; playback
                  starts on the first chunk. The bar underneath is two-layer —
                  played over the buffer the browser has actually decrypted. -->
-            <div v-for="a in noteAttachmentsOf(msg)" :key="a.fileId" class="msg-file _note_attachment">
-              <span class="msg-file-icon">📄</span>
-              <div class="msg-file-body">
-                <div class="msg-file-name">{{ a.name }}</div>
-                <div class="msg-file-meta">Attachments in notes are not supported yet</div>
-              </div>
-            </div>
             <div v-for="v in videosOf(msg)" :key="v.fileId" class="msg-video">
               <div class="msg-video-frame" :style="{ aspectRatio: v.widthAspect + ' / ' + v.heightAspect }"
                 :role="videos[fileKey(v)]?.url ? undefined : 'button'"
@@ -849,13 +842,6 @@ const filesOf = (msg) => (!props.capabilities.attachments ? [] : msg._deleted
   ? props.keptByMessage[msg.id] || []
   : (msg.parts || []).filter((p) => p.kind === 'file'));
 
-// A dialog that takes no attachments (a note: SDK 1.4.0) shows none of its
-// own: one written by another client is named, never fetched.
-const NOTE_ATTACHMENT_KINDS = new Set(['file', 'image', 'video']);
-const noteAttachmentsOf = (msg) => (!props.capabilities.attachments && !msg._deleted
-  ? (msg.parts || []).filter((p) => NOTE_ATTACHMENT_KINDS.has(p.kind))
-  : []);
-
 const audioElements = new Map();
 const playWhenReady = new Set();
 const audioErrors = ref({});
@@ -1030,9 +1016,11 @@ const isPhotoOnly = (msg) => {
 const isControlOnly = (msg) => (msg.parts || []).length > 0 && msg.parts.every(isControlPart);
 const visibleMessages = computed(() => props.messages.filter((msg) => !isPhotoOnly(msg) && !isControlOnly(msg)));
 
-// Only a dialog takes files: a room mounts this window with no peer and no
-// handler, and a file sent there would vanish.
-const canSendFiles = computed(() => !!props.peerHash && props.capabilities.attachments && props.capabilities.write);
+// Only a dialog takes files: a contact's, which has a peer, or a named note,
+// which has none and no contact. A room mounts this window with no peer and
+// no handler, and a file sent there would vanish.
+const canSendFiles = computed(() => props.capabilities.addAttachments && props.capabilities.write
+  && (!!props.peerHash || !props.capabilities.contact));
 
 // Everything picked, dropped or pasted at once travels as ONE composed
 // message, captioned by whatever sits in the input (board screen 02: the

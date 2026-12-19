@@ -64,12 +64,12 @@ import { useTransfersStore } from '@/store/transfers.store';
 import { fileSize } from '@/utils/formatBytes';
 
 const props = defineProps({
-  /** Peer of the dialog the panel is shown in; rows going elsewhere dim. */
+  /** The dialog the panel is shown in: a contact's peer hash, or `note:<id>`; rows going elsewhere dim. */
   currentPeer: { type: String, default: '' },
 });
 
 const $transfers = useTransfersStore();
-const isForeign = (it) => !!props.currentPeer && it.peerHash && it.peerHash !== props.currentPeer;
+const isForeign = (it) => !!props.currentPeer && !!it.target && it.target !== props.currentPeer;
 
 const MAX_ROWS = 4;
 const expanded = ref(false);
@@ -136,7 +136,7 @@ const captionOf = (it) => {
     case 'waiting':
       return `Waiting · ${fileSize(it.size)}`;
     case 'error':
-      return 'Interrupted — will retry on Start';
+      return it.reason ? `${it.reason} · Retry once it has` : 'Interrupted — will retry on Start';
     case 'awaiting_approval':
       return 'Uploaded · goes out with its message once the device owner approves your account — it cannot be cancelled';
     case 'rejected':

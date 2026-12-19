@@ -55,9 +55,10 @@ export function isNoteIdentity(userHash: string): boolean {
 }
 
 // What each identity of a note writes: the notes identity its card, the
-// note's dialog key and its messages; a note peer only its card.
+// note's dialog key, its messages and the manifests of its attachments; a
+// note peer only its card. Chunks go over the chunk endpoint, not ingest.
 const NOTE_SIGNER_RELATIONS: Record<string, readonly string[]> = {
-	notes: ['user_cards', 'dialog_keys', 'dialog_messages'],
+	notes: ['user_cards', 'dialog_keys', 'dialog_messages', 'files'],
 	'note-peer': ['user_cards'],
 };
 // A persona's only write from its account's session is its card, at creation
@@ -94,7 +95,7 @@ export function accountRowInNote(row: { dialog_hash?: unknown; peer_hash?: unkno
 		|| (typeof row?.peer_hash === 'string' && isNoteIdentity(row.peer_hash));
 }
 
-type SignedRow = { dialog_hash?: unknown; user_hash?: unknown; peer_hash?: unknown; sender_hash?: unknown };
+type SignedRow = { dialog_hash?: unknown; user_hash?: unknown; peer_hash?: unknown; sender_hash?: unknown; uploader_hash?: unknown };
 
 /**
  * Marks the dialogs and identities of rows signed by an identity derived from
@@ -108,7 +109,7 @@ export function markSignedRows(mutations: readonly unknown[], signer: unknown): 
 	for (const m of mutations) {
 		const row = (m as { modified?: SignedRow; changes?: SignedRow } | null)?.modified
 			?? (m as { changes?: SignedRow } | null)?.changes;
-		const identities = [row?.user_hash, row?.peer_hash, row?.sender_hash].filter((h): h is string => typeof h === 'string');
+		const identities = [row?.user_hash, row?.peer_hash, row?.sender_hash, row?.uploader_hash].filter((h): h is string => typeof h === 'string');
 		if (typeof row?.dialog_hash === 'string') markNoteDialog(row.dialog_hash, identities);
 		else for (const hash of identities) markNoteIdentity(hash);
 	}

@@ -24,6 +24,11 @@
 // sign-in brings it back with its unfinished files paused, or stores the
 // message if every file had landed. The browser keeps no file across a
 // reload, so such a row resumes only from the same file picked again.
+//
+// A batch goes to one dialog, named explicitly: a contact's (`peerHash`) or a
+// named note of the account (`noteId`). The queue and its records are the
+// signed-in account's; a note's files are uploaded by the notes identity
+// (dialogs.store uploadAttachment), and its message is the note's.
 
 import { defineStore } from 'pinia';
 import { ref, computed } from 'vue';
@@ -36,12 +41,32 @@ import { serialized } from '@/lib/data/serialized';
 import { useDialogsStore } from '@/store/dialogs.store';
 import { userPQStore } from '@/store/userPQ.store';
 import { isNoteIdentity } from '@/lib/data/noteDialogs';
+import { isNoteId } from '@buckitup/pq-client/notes';
+import { NotesCardHeldError } from '@/lib/notes/noteUploads';
 
 let seq = 0;
 
+/**
+ * The dialog a batch goes to: `{ peerHash }` for a contact, `{ noteId }` for a
+ * named note. An identity of the account's notes is no contact, and a
+ * recovered note (`{ notePeer }`) takes no file: refused before anything is
+ * stored or sent.
+ */
+const destinationOf = (target) => {
+	if (typeof target === 'string' && target && !isNoteIdentity(target)) return { peerHash: target };
+	if (target && typeof target === 'object' && isNoteId(target.noteId)) return { noteId: target.noteId };
+	throw new Error('Files go to a contact\'s dialog or a named note');
+};
+
+/** The key the panel compares rows by: a contact's peer hash, or `note:<id>` (Page_Chat draftKey). */
+const targetKeyOf = (destination) => destination.peerHash ?? `note:${destination.noteId}`;
+
+/** What the dialog store takes: a contact's peer hash, or the note. */
+const dialogTargetOf = (batch) => (batch.noteId ? { noteId: batch.noteId } : batch.peerHash);
+
 export const useTransfersStore = defineStore('transfers', () => {
 	const items = ref([]);   // ordered; the worker takes the first 'waiting'
-	const batches = ref(new Map()); // batchId -> { owner, kept (has a record), restored (from a record), peerHash, caption, status, parts }
+	const batches = ref(new Map()); // batchId -> { owner, kept (has a record), restored (from a record), peerHash | noteId, caption, status, parts }
 	const collapsed = ref(false);
 
 	const aborts = new Map();      // itemId -> AbortController
@@ -67,18 +92,18 @@ export const useTransfersStore = defineStore('transfers', () => {
 		}
 	};
 
-	// A row of a batch; `blob` is null for one a reload brought back.
-	const newRow = (batchId, peerHash, fields) => ({
-		id: `tr_${++seq}`, batchId, peerHash, status: 'waiting', done: 0, speed: 0, digest: null, part: null, ...fields,
+	// A row of a batch; `blob` is null for one a reload brought back. `peerHash`
+	// is a contact's, '' for a note's row; `target` names its dialog either way.
+	const newRow = (batchId, destination, fields) => ({
+		id: `tr_${++seq}`, batchId, peerHash: destination.peerHash ?? '', target: targetKeyOf(destination),
+		status: 'waiting', done: 0, speed: 0, digest: null, part: null, reason: null, ...fields,
 	});
 
 	// ---------- queueing ----------
 
-	const enqueueBatch = async (peerHash, files, caption = '') => {
-		// Files go to a contact's dialog only. A note takes none (SDK 1.4.0
-		// defines no note attachments), and the account must never upload one
-		// for it: refused before anything is stored or sent.
-		if (!peerHash || isNoteIdentity(peerHash)) throw new Error('Attachments in notes are not supported yet');
+	// `target`: a contact's peer hash, or `{ noteId }` of a named note.
+	const enqueueBatch = async (target, files, caption = '') => {
+		const destination = destinationOf(target);
 		const { v7 } = await import('uuid');
 		// Unique beyond this page: it names the batch's record and lock.
 		const batchId = `batch_${v7()}`;
@@ -87,11 +112,11 @@ export const useTransfersStore = defineStore('transfers', () => {
 		// parts live ON the batch, not derived from the row list: rows leave
 		// the list on their own 3s after finishing, and a batch whose slowest
 		// upload lands later than that must still send every finished part.
-		batches.value = new Map(batches.value).set(batchId, { owner, kept, peerHash, caption, status: 'open', parts: [] });
+		batches.value = new Map(batches.value).set(batchId, { owner, kept, ...destination, caption, status: 'open', parts: [] });
 
 		const newItems = [];
 		for (const file of files) {
-			newItems.push(newRow(batchId, peerHash, {
+			newItems.push(newRow(batchId, destination, {
 				order: newItems.length, // compose order, stable across reorder/removal
 				name: file.name,
 				size: file.size,
@@ -156,6 +181,7 @@ export const useTransfersStore = defineStore('transfers', () => {
 			patch(id, { digest });
 			await writeRecord(item.batchId);
 			assertActsAsOwner(item.batchId);
+			const noteId = batches.value.get(item.batchId)?.noteId ?? null;
 			const upload = (prepared, resuming) => dialogs.uploadAttachment({
 				name: item.name,
 				mimeType: item.mimeType,
@@ -166,6 +192,7 @@ export const useTransfersStore = defineStore('transfers', () => {
 			}, {
 				prepared,
 				resuming,
+				noteId,
 				signal: ctrl.signal,
 				onProgress: (p) => {
 					const now = Date.now();
@@ -222,7 +249,8 @@ export const useTransfersStore = defineStore('transfers', () => {
 				await maybeSendBatch(item.batchId);
 			} else {
 				console.error('[transfers]', item.name, e);
-				patch(id, { status: 'error', speed: 0 });
+				// A note's card held on the server is a wait, said as such; Retry asks again.
+				patch(id, { status: 'error', speed: 0, reason: e instanceof NotesCardHeldError ? `Notes are kept on this device: ${e.reason}` : null });
 			}
 		} finally {
 			aborts.delete(id);
@@ -287,7 +315,7 @@ export const useTransfersStore = defineStore('transfers', () => {
 			// A restored batch's message may be stored by an earlier page already: the intent outbox carries it.
 			if (!batch.restored || !(await hasMessageIntent(batch.owner, messageId))) {
 				assertActsAsOwner(batchId);
-				captured = await dialogs.captureMessageIntent(batch.peerHash, parts, messageId);
+				captured = await dialogs.captureMessageIntent(dialogTargetOf(batch), parts, messageId);
 			}
 		} catch (e) {
 			console.error('[transfers] could not store the composed message for sending; its record keeps it for the next sign-in:', e);
@@ -326,12 +354,12 @@ export const useTransfersStore = defineStore('transfers', () => {
 	const start = (id) => {
 		const item = byId(id);
 		if (!item || !startable(item)) return;
-		patch(id, { status: 'waiting' });
+		patch(id, { status: 'waiting', reason: null });
 		drain();
 	};
 
 	const startAll = () => {
-		items.value = items.value.map((it) => (startable(it) ? { ...it, status: 'waiting' } : it));
+		items.value = items.value.map((it) => (startable(it) ? { ...it, status: 'waiting', reason: null } : it));
 		drain();
 	};
 
@@ -409,7 +437,7 @@ export const useTransfersStore = defineStore('transfers', () => {
 
 	const recordOf = (batchId, batch) => ({
 		batchId,
-		peerHash: batch.peerHash,
+		...(batch.noteId ? { noteId: batch.noteId } : { peerHash: batch.peerHash }),
 		caption: batch.caption,
 		parts: batch.parts,
 		files: liveOf(batchId).map((it) => ({
@@ -473,7 +501,8 @@ export const useTransfersStore = defineStore('transfers', () => {
 		void syncRecord(batchId);
 	};
 
-	const restoredRow = (record, f) => newRow(record.batchId, record.peerHash, {
+	const destinationOfRecord = (record) => (record.noteId ? { noteId: record.noteId } : { peerHash: record.peerHash });
+	const restoredRow = (record, f) => newRow(record.batchId, destinationOfRecord(record), {
 		order: f.order,
 		name: f.name,
 		size: f.size,
@@ -501,7 +530,7 @@ export const useTransfersStore = defineStore('transfers', () => {
 				return;
 			}
 			batches.value = new Map(batches.value).set(record.batchId, {
-				owner: who, kept: true, restored: true, peerHash: record.peerHash, caption: record.caption, status: 'open', parts: record.parts,
+				owner: who, kept: true, restored: true, ...destinationOfRecord(record), caption: record.caption, status: 'open', parts: record.parts,
 			});
 			items.value = [...items.value, ...record.files.map((f) => restoredRow(record, f))];
 			// Every file had landed: only the message is left to store.
@@ -583,13 +612,13 @@ export const useTransfersStore = defineStore('transfers', () => {
 		};
 	});
 
-	/** Peers with transfers still in flight — the chats list marks them (screen 11). */
+	/** Contacts with transfers still in flight — the chats list marks them (screen 11). */
 	const transferPeers = computed(() => {
 		const peers = new Set();
 		for (const it of items.value) {
 			if (it.status === 'done') continue;
 			const batch = batches.value.get(it.batchId);
-			if (batch) peers.add(batch.peerHash);
+			if (batch?.peerHash) peers.add(batch.peerHash);
 		}
 		return peers;
 	});

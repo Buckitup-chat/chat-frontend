@@ -525,7 +525,13 @@ async function materializeNoteMessage(payload: MessageIntentPayload, token: Sess
 		ownerTimestamp: payload.ownerTimestamp,
 	}, dialogRowCrypto);
 	assertSessionUnchanged(token, 'materializeNoteMessage:afterEncrypt');
-	const readyRow: ReadyRowIntent = { kind: 'ready-row', relation: 'dialog_messages', mutationType: 'insert', signer: NOTES_SIGNER, row: unsignedRow(message) };
+	// A message goes after the manifests of the files it carries (coordinator.ts), as in any dialog.
+	const fileIds = fileIdsOf(payload.parts);
+	const readyRow: ReadyRowIntent = {
+		kind: 'ready-row', relation: 'dialog_messages', mutationType: 'insert', signer: NOTES_SIGNER,
+		...(fileIds.length ? { fileIds } : {}),
+		row: unsignedRow(message),
+	};
 	requireNoteRow(ctx, readyRow);
 	return readyRow;
 }
@@ -559,7 +565,12 @@ async function materializeNoteRevision(payload: MessageRevisionIntentPayload, to
 		? await buildNoteEditRow(ctx, revisionBase, { parts: payload.parts ?? [], refs: payload.observedTails, ownerTimestamp }, dialogRowCrypto)
 		: await buildNoteRetractionRow(ctx, revisionBase, { refs: payload.observedTails, ownerTimestamp }, dialogRowCrypto);
 	assertSessionUnchanged(token, 'materializeNoteRevision:afterEncrypt');
-	const readyRow: ReadyRowIntent = { kind: 'ready-row', relation: 'dialog_messages', mutationType: 'update', signer: NOTES_SIGNER, row: unsignedRow(revision) };
+	const fileIds = payload.kind === 'edit' ? fileIdsOf(payload.parts) : [];
+	const readyRow: ReadyRowIntent = {
+		kind: 'ready-row', relation: 'dialog_messages', mutationType: 'update', signer: NOTES_SIGNER,
+		...(fileIds.length ? { fileIds } : {}),
+		row: unsignedRow(revision),
+	};
 	requireNoteRow(ctx, readyRow);
 	return readyRow;
 }

@@ -1,5 +1,6 @@
 // Uploads that outlive the page (pq_files §4.1). The transfer queue keeps one
-// record per composed message: its peer and caption, the parts already
+// record per composed message: its dialog (a contact's peer, or a named note)
+// and caption, the parts already
 // uploaded, and per file still uploading the file_id and enc_secret, written
 // before the file's first chunk PUT. After a reload the queue shows those files
 // paused, and the same file picked again resumes where the device stopped; a
@@ -10,6 +11,7 @@
 import { accountSealedStore } from './accountSealedStore';
 import type { StringStore } from './secureStore';
 import { CHUNK_SIZE } from '@buckitup/pq-client/fileCrypto';
+import { isNoteId } from '@buckitup/pq-client/notes';
 
 /** The server drops the chunks of an upload left uncommitted for 48 hours (pq_files §8). */
 export const PENDING_UPLOAD_TTL_MS = 48 * 60 * 60 * 1000;
@@ -29,15 +31,17 @@ export interface PendingFile {
 	digest?: string;
 }
 
-export interface PendingBatch {
+/** Where the composed message goes: exactly one of a contact's `peerHash` and a named note's `noteId`. */
+export type PendingDestination = { peerHash: string; noteId?: undefined } | { noteId: string; peerHash?: undefined };
+
+export type PendingBatch = PendingDestination & {
 	batchId: string;
-	peerHash: string;
 	caption: string;
 	/** Files uploaded already, as the message will carry them. */
 	parts: { order: number; part: Record<string, unknown> }[];
 	files: PendingFile[];
 	updatedAt: number;
-}
+};
 
 const store = accountSealedStore('buckitup-pending-uploads');
 
@@ -78,8 +82,13 @@ const isPendingFile = (f: PendingFile): boolean =>
 	&& f.chunkSize === CHUNK_SIZE
 	&& (f.digest === undefined || typeof f.digest === 'string');
 
+// A note's record names it by its id alone: no peer hash that could open it as a contact's dialog.
+const hasOneDestination = (b: PendingBatch): boolean => (b.noteId === undefined
+	? typeof b.peerHash === 'string' && b.peerHash.length > 0
+	: b.peerHash === undefined && isNoteId(b.noteId));
+
 const isPendingBatch = (b: PendingBatch): boolean =>
-	typeof b?.batchId === 'string' && typeof b.peerHash === 'string' && typeof b.caption === 'string'
+	typeof b?.batchId === 'string' && hasOneDestination(b) && typeof b.caption === 'string'
 	&& Array.isArray(b.parts) && Array.isArray(b.files)
 	// A record is kept only while its message has something to send (transfers.store.js).
 	&& (b.files.length > 0 || b.parts.length > 0) && b.files.every(isPendingFile);

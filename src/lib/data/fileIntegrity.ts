@@ -25,7 +25,7 @@ import { wireBool } from '@buckitup/pq-client/schema';
 import { verifyReplicatedRow, verifyRowWithKey, type SignPkeyResolver } from './rowVerification';
 import { readShapeOnce } from './shapeRead';
 import { fileKey } from './fileKey';
-import { isNoteIdentity } from './noteDialogs';
+import { fileReadAuth } from './fileReadAuth';
 
 type Row = Record<string, unknown>;
 
@@ -55,6 +55,8 @@ export const isRefusedFile = (e: unknown): boolean => e instanceof FileVerificat
 
 export interface VerifiedManifest {
 	fileId: string;
+	/** Whose the file is: the sender of the message carrying it. Its reads carry this identity's session (fileReadAuth.ts). */
+	uploaderHash: string;
 	/** The uploader's verified signing key; the chunk rows are checked under it. */
 	signPkey: string;
 	chunkCount: number;
@@ -66,9 +68,10 @@ export interface VerifiedManifest {
 const defaultResolver: SignPkeyResolver = async (userHash) =>
 	(await import('./cardRegistry')).getVerifiedSignPkey(userHash);
 
-/** The file's chunk rows by index, as the shape has them now. */
-export const readChunkRows = async (fileId: string, signal?: AbortSignal): Promise<Map<number, Row>> => {
-	const rows = await readShapeOnce<Row>('file_chunks', `file_id='${fileId}'`, signal);
+/** The file's chunk rows by index, as the shape has them now, read as `uploaderHash`'s file (fileReadAuth.ts). */
+export const readChunkRows = async (fileId: string, signal?: AbortSignal, uploaderHash?: string): Promise<Map<number, Row>> => {
+	const auth = uploaderHash ? fileReadAuth(uploaderHash) : undefined;
+	const rows = await readShapeOnce<Row>('file_chunks', `file_id='${fileId}'`, signal, { auth });
 	return new Map(rows.map((r) => [Number(r.chunk_index), r]));
 };
 
@@ -98,7 +101,7 @@ export const verifyManifest = async (
 	if (!deleted && (!Number.isInteger(chunkCount) || chunkCount < 1 || listed.length !== chunkCount)) {
 		throw refuse(`the manifest lists ${listed.length} chunk signatures for ${row.chunk_count} chunks`);
 	}
-	return { fileId, signPkey, chunkCount, deleted, chunkSignHashes: listed.map(toBytes) };
+	return { fileId, uploaderHash, signPkey, chunkCount, deleted, chunkSignHashes: listed.map(toBytes) };
 };
 
 /** True when the row carries the signature the manifest lists at `index`: a hash comparison, no signature check. */
@@ -153,7 +156,7 @@ export class ChunkHashes {
 	private rereadRows(): Promise<void> {
 		const wait = Math.max(0, this.rowsReadAt + ROW_REREAD_MS - Date.now());
 		this.reread ??= new Promise((r) => setTimeout(r, wait))
-			.then(() => readChunkRows(this.manifest.fileId, this.signal))
+			.then(() => readChunkRows(this.manifest.fileId, this.signal, this.manifest.uploaderHash))
 			.then((rows) => { this.rows = rows; this.rowsReadAt = Date.now(); })
 			.finally(() => { this.reread = null; });
 		return this.reread;
@@ -187,9 +190,9 @@ const readVerifiedFileNow = async (
 	opts: { signal?: AbortSignal; resolveSignPkey?: SignPkeyResolver },
 ): Promise<VerifiedFile | null> => {
 	const [manifests, rows] = await Promise.all([
-		readShapeOnce<Row>('files', `file_id='${fileId}'`, opts.signal),
+		readShapeOnce<Row>('files', `file_id='${fileId}'`, opts.signal, { auth: fileReadAuth(uploaderHash) }),
 		// Rows that cannot be read now are looked for again when a chunk needs one.
-		readChunkRows(fileId, opts.signal).catch(() => new Map<number, Row>()),
+		readChunkRows(fileId, opts.signal, uploaderHash).catch(() => new Map<number, Row>()),
 	]);
 	const row = manifests.find((r) => r.file_id === fileId);
 	if (!row) return null;
@@ -197,33 +200,20 @@ const readVerifiedFileNow = async (
 	return { manifest, hashes: new ChunkHashes(manifest, rows, opts.signal) };
 };
 
-/**
- * A file uploaded by an identity of a note. SDK 1.4.0 defines no attachments
- * for a note (`checkNoteWrite` refuses `files`), so this client neither
- * writes nor reads one: a read would go out with the account's read session
- * and tie the account to the note.
- */
-export class NoteAttachmentUnsupportedError extends Error {
-	constructor(readonly fileId: string) {
-		super(`file ${fileId} belongs to a note: attachments in notes are not supported yet`);
-		this.name = 'NoteAttachmentUnsupportedError';
-	}
-}
-
 /** Reads in flight, so an image's availability check and its download verify it once. */
 const inFlight = new Map<string, Promise<VerifiedFile | null>>();
 
 /**
  * The file's verified manifest and its chunk rows, read together; null when
  * the manifest has not arrived. Refuses before anything is fetched. Callers
- * asking at the same time without a signal of their own share one read.
+ * asking at the same time without a signal of their own share one read. A
+ * note's file is read as the notes identity (fileReadAuth.ts).
  */
 export const readVerifiedFile = (
 	fileId: string,
 	uploaderHash: string,
 	opts: { signal?: AbortSignal; resolveSignPkey?: SignPkeyResolver } = {},
 ): Promise<VerifiedFile | null> => {
-	if (isNoteIdentity(uploaderHash)) return Promise.reject(new NoteAttachmentUnsupportedError(fileId));
 	if (opts.signal || opts.resolveSignPkey) return readVerifiedFileNow(fileId, uploaderHash, opts);
 	const key = fileKey({ uploaderHash, fileId });
 	let read = inFlight.get(key);

@@ -22,8 +22,10 @@ your other devices.").
 | PR 4: UI | Implemented; manual visual and performance acceptance pending |
 | PR 5: guarded mode | Implemented: guarded/trust access; live-server acceptance pending |
 
-The frontend now uses SDK 1.4.0. Notes attachments and voice notes remain
-blocked on SDK support. Reactions are also disabled in notes because the
+Photos, videos, audio files and documents in a named note are uploaded by the
+notes identity and need the pq-client release whose `checkNoteWrite` admits a
+note's `files` and `file_chunks` rows; a recovered note opens its files and
+takes none. Voice notes remain blocked on SDK support. Reactions are also disabled in notes because the
 server rejects reactions to the author's own messages. Final acceptance must
 cover actual delivery and loading latency, multi-device synchronization,
 backup restoration and the server access modes. Concurrent slot writes
@@ -84,7 +86,8 @@ Item 1 was merged in #151; the notes UI notice is implemented.
 
 - Route `/note/:noteId`, served by `Page_Chat`.
 - For notes hide receipts ("saved", not "delivered"), gallery, guardian
-  invites, checkpoints; files come later.
+  invites, checkpoints. Files are attached by picker, drop and paste, and the
+  transfer queue addresses a note by its id.
 - "Notes" entry in the chats menu; list, new, rename, delete, search per the
   design.
 - `UserList` and contact search hide derived cards.

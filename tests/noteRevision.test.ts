@@ -190,10 +190,11 @@ describe('editing a note\'s message', () => {
 		await expectRevision(A, messageId, signHash, { decrypted: true, text: 'still mine', isMine: true });
 	}, 60_000);
 
-	it('takes text and replies, no attachment', async () => {
+	it('takes text, replies and files, no gallery grant', async () => {
 		await register(A);
 		const { messageId } = await delivered(A, 'plain');
-		await expect(A.app.$dialogs.editMessage(NOTE, messageId, [{ kind: 'image', fileId: 'f' }])).rejects.toThrow(/text and replies only/);
+		await expect(A.app.$dialogs.editMessage(NOTE, messageId, [{ kind: 'avatar_gallery_access', galleryUuid: 'g', galleryKeyB64: 'k' }]))
+			.rejects.toThrow(/text, replies and files only/);
 	}, 60_000);
 });
 
