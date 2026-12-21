@@ -52,6 +52,18 @@ const check = (label, ok, detail = '') => {
 	console.log(`${ok ? 'ok  ' : 'FAIL'} ${label}${detail ? ` — ${detail}` : ''}`);
 	if (!ok) failed = true;
 };
+// The shell's markup alone is not the app: a script that fails offline leaves
+// an empty #app behind, so a page counts only once the app has mounted into it.
+let pageErrors = [];
+page.on('pageerror', (e) => pageErrors.push(e.message));
+const appMounted = async () => {
+	const mounted = await page
+		.waitForFunction(() => document.querySelector('#app')?.childElementCount > 0, null, { timeout: 15_000 })
+		.then(() => true, () => false);
+	const errors = pageErrors;
+	pageErrors = [];
+	return { ok: mounted && !errors.length, detail: errors.join('; ') || (mounted ? '' : 'nothing mounted into #app') };
+};
 
 try {
 	await page.goto(`${origin}/`, NAV);
@@ -76,13 +88,15 @@ try {
 	await page.waitForFunction((base) => location.pathname !== base, BASE, { timeout: 15_000 }).catch(() => {});
 	const appPath = new URL(page.url()).pathname;
 	await context.setOffline(true);
+	pageErrors = [];
 	const reloaded = await page.reload(NAV).then(() => true, () => false);
-	check(`offline, a reload of the page the app is on (${appPath}) keeps the app`, reloaded && (await page.locator('#app').count()) === 1);
+	const kept = reloaded ? await appMounted() : { ok: false, detail: 'the reload failed' };
+	check(`offline, a reload of the page the app is on (${appPath}) keeps the app`, kept.ok, kept.detail);
 
 	for (const route of ['account/info', 'chats', 'chat/u_example']) {
 		const response = await page.goto(`${origin}${BASE}${route}`, NAV).catch((e) => e);
-		const loaded = !(response instanceof Error) && (await page.locator('#app').count()) === 1;
-		check(`offline, ${BASE}${route} loads from the service worker`, loaded, response instanceof Error ? response.message.split('\n')[0] : '');
+		const loaded = response instanceof Error ? { ok: false, detail: response.message.split('\n')[0] } : await appMounted();
+		check(`offline, ${BASE}${route} loads from the service worker`, loaded.ok, loaded.detail);
 	}
 } finally {
 	await browser.close();
