@@ -54,15 +54,19 @@ const check = (label, ok, detail = '') => {
 };
 // The shell's markup alone is not the app: a script that fails offline leaves
 // an empty #app behind, so a page counts only once the app has mounted into it.
+// Errors are collected per navigation, from its start until shortly after the
+// mount, so each one is charged to the page that threw it.
 let pageErrors = [];
 page.on('pageerror', (e) => pageErrors.push(e.message));
-const appMounted = async () => {
-	const mounted = await page
+const loadsApp = async (navigate) => {
+	pageErrors = [];
+	const failed = await navigate().then(() => null, (e) => e.message.split('\n')[0]);
+	const mounted = !failed && await page
 		.waitForFunction(() => document.querySelector('#app')?.childElementCount > 0, null, { timeout: 15_000 })
 		.then(() => true, () => false);
-	const errors = pageErrors;
-	pageErrors = [];
-	return { ok: mounted && !errors.length, detail: errors.join('; ') || (mounted ? '' : 'nothing mounted into #app') };
+	if (mounted) await page.waitForTimeout(1_000);
+	const errors = pageErrors.join('; ');
+	return { ok: mounted && !errors, detail: failed ?? (errors || (mounted ? '' : 'nothing mounted into #app')) };
 };
 
 try {
@@ -88,14 +92,11 @@ try {
 	await page.waitForFunction((base) => location.pathname !== base, BASE, { timeout: 15_000 }).catch(() => {});
 	const appPath = new URL(page.url()).pathname;
 	await context.setOffline(true);
-	pageErrors = [];
-	const reloaded = await page.reload(NAV).then(() => true, () => false);
-	const kept = reloaded ? await appMounted() : { ok: false, detail: 'the reload failed' };
+	const kept = await loadsApp(() => page.reload(NAV));
 	check(`offline, a reload of the page the app is on (${appPath}) keeps the app`, kept.ok, kept.detail);
 
 	for (const route of ['account/info', 'chats', 'chat/u_example']) {
-		const response = await page.goto(`${origin}${BASE}${route}`, NAV).catch((e) => e);
-		const loaded = response instanceof Error ? { ok: false, detail: response.message.split('\n')[0] } : await appMounted();
+		const loaded = await loadsApp(() => page.goto(`${origin}${BASE}${route}`, NAV));
 		check(`offline, ${BASE}${route} loads from the service worker`, loaded.ok, loaded.detail);
 	}
 } finally {
