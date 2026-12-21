@@ -21,7 +21,7 @@ export interface HiddenAfter {
 export interface FutureAdded {
 	count: number;
 	firstMessageId?: string | null;
-	hidden?: HiddenAfter[];
+	hidden: HiddenAfter[];
 }
 
 export interface CheckpointCounts {
@@ -58,8 +58,17 @@ export const countCheckpointChanges = (
 		counts.signed += 1;
 	}
 	counts.newAfter = futureAdded?.count ?? 0;
-	counts.hiddenAfter = futureAdded?.hidden?.length ?? 0;
+	counts.hiddenAfter = futureAdded?.hidden.length ?? 0;
 	return counts;
+};
+
+/** Anything to show: a change to the signed history, or a message after it, shown or hidden. */
+export const hasCheckpointChanges = (
+	changes: CheckpointChange[] = [],
+	futureAdded: FutureAdded | null = null,
+): boolean => {
+	const c = countCheckpointChanges(changes, futureAdded);
+	return c.signed + c.newAfter + c.hiddenAfter > 0;
 };
 
 /**

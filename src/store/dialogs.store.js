@@ -93,6 +93,9 @@ export const useDialogsStore = defineStore('dialogs', () => {
     // Decrypted refs of a specific revision never change; cache by
     // (message_id, sign_hash). An edit produces a new sign_hash → new entry.
     const decryptedRefsCache = new Map();
+    // A revision's hidden-message label (hiddenMessages.ts), or 'shown', by
+    // the same (message_id, sign_hash); only decrypted verdicts are kept.
+    const hiddenLabelCache = new Map();
 
     // --- session fencing of reads ---
     // A key, and content decrypted with one, belongs to the session it was
@@ -111,6 +114,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
             senderMsgKeys.value = {};
             for (const key of Object.keys(peerKeyRowSigns)) delete peerKeyRowSigns[key];
             decryptedRefsCache.clear();
+            hiddenLabelCache.clear();
             firstRevisions.clear();
             noteIdentities.clear();
             for (const key of Object.keys(pendingKeys)) delete pendingKeys[key];
@@ -1666,6 +1670,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
         noteIdentities.clear();
         for (const key of Object.keys(peerKeyRowSigns)) delete peerKeyRowSigns[key];
         decryptedRefsCache.clear();
+        hiddenLabelCache.clear();
         firstRevisions.clear();
         dialogGates.clear();
         ownSentMessageIds.clear();
@@ -2238,6 +2243,19 @@ export const useDialogsStore = defineStore('dialogs', () => {
         }
     };
 
+    /** A revision's hidden-message label, or null; cached once decrypted. */
+    const hiddenLabelOf = async (row) => {
+        sessionCaches(currentSessionToken());
+        const cacheKey = `${row.message_id}|${row.sign_hash}`;
+        const cached = hiddenLabelCache.get(cacheKey);
+        if (cached !== undefined) return cached === 'shown' ? null : cached;
+        const decoded = await decryptMessageRow(row);
+        if (!decoded.decrypted) return null;
+        const label = hiddenMessageLabel(decoded.parts || []);
+        hiddenLabelCache.set(cacheKey, label ?? 'shown');
+        return label;
+    };
+
     /**
      * diffDialogCheckpoint hydrated for display: each change carries the
      * concrete before/after content (or attachment label) alongside the
@@ -2277,8 +2295,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
         const hiddenAfter = [];
         for (const c of futureAdds) {
             const row = msgColl.get(c.messageId) || null;
-            const decoded = row && !row.deleted_flag && row.content_b64 ? await decryptMessageRow(row) : null;
-            const label = decoded?.decrypted ? hiddenMessageLabel(decoded.parts || []) : null;
+            const label = row && !row.deleted_flag && row.content_b64 ? await hiddenLabelOf(row) : null;
             if (label) hiddenAfter.push({ messageId: c.messageId, senderHash: row.sender_hash, label });
             else shownAfter.push(c);
         }

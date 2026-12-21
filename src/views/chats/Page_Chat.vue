@@ -82,7 +82,7 @@ import { fileKey } from '@/lib/data/fileKey';
 import FileStateModal from '@/components/chat/FileStateModal.vue';
 import EditHistoryModal from '@/components/chat/EditHistoryModal.vue';
 import CheckpointDiffModal from '@/components/chat/CheckpointDiffModal.vue';
-import { loadCheckpointComparison } from '@/lib/data/checkpointComparison';
+import { loadCheckpointComparison, withAuthors } from '@/lib/data/checkpointComparison';
 import { shortDayTime } from '@/lib/shortDate';
 import { getUserCardsCollection } from '@/lib/data/collections';
 import { reconcileOptimisticReactions } from '@/lib/data/reactionReconcile';
@@ -1174,18 +1174,13 @@ watch(dialogHash, (dh) => {
 }, { immediate: true });
 
 const chatWindowRef = ref(null);
-const checkpointDiff = ref(null); // { createdAt, changes } → CheckpointDiffModal
+const checkpointDiff = ref(null); // { createdAt, changes, futureAdded } → CheckpointDiffModal
 
 const handleCheckpointInfo = async ({ part, messageId }) => {
     try {
         const result = await loadCheckpointComparison($dialogs, peerHash.value, part, messageId);
         if (result.kind === 'diff') {
-            const authored = (c) => ({ ...c, authorName: c.senderHash === $userPQ.currentUserHash ? 'Me' : chatName.value });
-            checkpointDiff.value = {
-                createdAt: result.createdAt,
-                futureAdded: { ...result.futureAdded, hidden: (result.futureAdded.hidden ?? []).map(authored) },
-                changes: result.changes.map(authored),
-            };
+            checkpointDiff.value = withAuthors(result, $userPQ.currentUserHash, chatName.value);
             return;
         }
         $swal.fire({ title: `Checkpoint · ${shortDayTime(part.createdAt)}`, text: result.text });

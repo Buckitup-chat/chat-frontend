@@ -18,7 +18,7 @@ import { bytesToHex } from '@noble/hashes/utils';
 import { signFields, deriveSignHash, toBase64, fromBase64 } from '@buckitup/pq-client/signature';
 import { v7 } from 'uuid';
 import { resetCardRegistry } from '@/lib/data/cardRegistry';
-import { makeTestIdentity, signedDialogKeyRow } from './helpers/signedFixtures';
+import { makeTestIdentity, signRow, signedDialogKeyRow } from './helpers/signedFixtures';
 import { startLeaderElection, stopLeaderElection, enqueue, _setStorageForTests } from '@/lib/data/outbox';
 import { _setOwnObservedTailsStorageForTests } from '@/lib/data/ownObservedTails';
 import { _setProjectionStorageForTests } from '@/lib/data/messageProjections';
@@ -26,10 +26,11 @@ import { _setStoreForTests } from '@/lib/data/localStore';
 import { _setAcceptedSnapshotStorageForTests } from '@/lib/data/acceptedSnapshot';
 import { loadPointer } from '@/lib/data/checkpointAlerts';
 import { deriveFrontierRoot, CHECKPOINT_VERSION, REDUCER_VERSION, TREE_VERSION } from '@buckitup/pq-client/checkpoint';
-import { decodeContent, encodeContent, AVATAR_GALLERY_ACCESS_VERSION } from '@buckitup/pq-client/content';
+import { decodeContent, encodeContent } from '@buckitup/pq-client/content';
 import { createGrantDelivery } from '@/lib/avatars/galleryGrants';
 import { loadCheckpointComparison } from '@/lib/data/checkpointComparison';
-import { countCheckpointChanges, checkpointChangesLine, checkpointSummaryText } from '@/lib/data/checkpointSummary';
+import { HIDDEN_MESSAGE_LABEL } from '@/lib/data/hiddenMessages';
+import { GRANT } from './helpers/galleryGrant';
 import { recoverIntents } from '@/lib/data/intentRecovery';
 import { materializeMessageIntent } from '@/lib/data/messageIntent';
 import { intentsOf, getIntent } from '@/lib/data/intents';
@@ -532,13 +533,24 @@ describe('checkpoint through the store', () => {
 	// message is the checkpoint, and the grant lands right after it. The feed
 	// shows no row for it; the dot lights, and the report says what it is.
 	describe('messages the feed hides, after the checkpoint', () => {
-		const GRANT = { kind: 'avatar_gallery_access', version: AVATAR_GALLERY_ACCESS_VERSION, galleryUuid: '01234567-89ab-cdef-0123-456789abcdef', galleryKeyB64: 'A'.repeat(43) };
-		let grantLanded;
+		/** Sends, and resolves with the message id once the send has synced. */
+		const sendSynced = async (peerHash, content) => {
+			let synced;
+			const done = new Promise((resolve) => { synced = resolve; });
+			const id = await store.sendMessage(peerHash, content, (status) => { if (status === 'synced') synced(); });
+			await done;
+			return id;
+		};
 
-		// Wired the way avatars.store.js wires its delivery to the dialogs store.
-		const deliverGrants = () => {
+		const reportOf = async (messageId) => {
+			const part = await store.readCheckpointPart(peer, messageId);
+			return loadCheckpointComparison(store, peer, part, messageId);
+		};
+
+		it('a lone checkpoint in an empty dialog: the grant after it is named in the report', async () => {
+			// Wired the way avatars.store.js wires its delivery to the dialogs store.
 			let landed;
-			grantLanded = new Promise((resolve) => { landed = resolve; });
+			const grantLanded = new Promise((resolve) => { landed = resolve; });
 			const granted = {};
 			const delivery = createGrantDelivery({
 				grant: async () => GRANT,
@@ -554,22 +566,12 @@ describe('checkpoint through the store', () => {
 					if (!read.carries) return 'none';
 					return read.confirmed ? 'confirmed' : 'pending';
 				},
-				send: async (peerHash, parts) => {
-					await store.sendMessage(peerHash, parts, (status) => { if (status === 'synced') landed(); });
-				},
+				send: async (peerHash, parts) => { landed(await sendSynced(peerHash, parts)); },
 			});
 			store.onOwnSend((peerHash, parts) => { void delivery.onOwnSend(peerHash, parts); });
-		};
 
-		const reportOf = async (messageId) => {
-			const part = await store.readCheckpointPart(peer, messageId);
-			return loadCheckpointComparison(store, peer, part, messageId);
-		};
-
-		it('a lone checkpoint in an empty dialog: the grant after it is named in the report', async () => {
-			deliverGrants();
 			const { messageId } = await store.createDialogCheckpoint(peer);
-			await grantLanded;
+			const grantId = await grantLanded;
 			expect(collections.dialog.messages.rows.size).toBe(2); // the carrier and the grant
 
 			const alert = await store.refreshCheckpointAlert(peer);
@@ -581,11 +583,8 @@ describe('checkpoint through the store', () => {
 			expect(report.futureAdded).toEqual({
 				count: 0,
 				firstMessageId: null,
-				hidden: [{ messageId: expect.any(String), senderHash: author.userHash, label: 'Hidden message: access to profile photos' }],
+				hidden: [{ messageId: grantId, senderHash: author.userHash, label: HIDDEN_MESSAGE_LABEL.galleryAccess }],
 			});
-			const counts = countCheckpointChanges(report.changes, report.futureAdded);
-			expect(checkpointChangesLine(counts)).toBe('1 hidden message after');
-			expect(checkpointSummaryText(counts)).toBe('1 hidden message after');
 		});
 
 		it('a peer\'s profile-photo update after the checkpoint is named in the report', async () => {
@@ -598,7 +597,7 @@ describe('checkpoint through the store', () => {
 			collections.dialog.keys.rows.set(`${dialogHash}|${peer}`, signedDialogKeyRow(peerIdentity, {
 				dialog_hash: dialogHash, peer_hash: author.userHash, ...wrapped,
 			}));
-			const fields = {
+			const update = signRow(peerIdentity, {
 				message_id: 'dmsg_' + v7(),
 				dialog_hash: dialogHash,
 				sender_hash: peer,
@@ -607,9 +606,8 @@ describe('checkpoint through the store', () => {
 				refs_map_b64: await encryptContent(peerKey, JSON.stringify({ [messageId]: carrier.sign_hash })),
 				parent_sign_hash: null,
 				owner_timestamp: part.createdAt + 5,
-			};
-			const sign_b64 = signFields(fields, peerIdentity.signSkey);
-			seed({ ...fields, sign_b64, sign_hash: deriveSignHash('dms_', sign_b64) });
+			}, 'dms_');
+			seed(update);
 
 			expect((await store.refreshCheckpointAlert(peer))?.changed).toBe(true);
 			const report = await reportOf(messageId);
@@ -617,23 +615,21 @@ describe('checkpoint through the store', () => {
 			expect(report.futureAdded).toEqual({
 				count: 0,
 				firstMessageId: null,
-				hidden: [{ messageId: fields.message_id, senderHash: peer, label: 'Hidden message: profile photo update' }],
+				hidden: [{ messageId: update.message_id, senderHash: peer, label: HIDDEN_MESSAGE_LABEL.photoUpdate }],
 			});
 		});
 
 		it('a message the feed shows is still counted, beside the named grant', async () => {
-			deliverGrants();
 			const { messageId } = await store.createDialogCheckpoint(peer);
-			await grantLanded;
-			let sent;
-			const synced = new Promise((resolve) => { sent = resolve; });
-			const textId = await store.sendMessage(peer, 'after the checkpoint', (status) => { if (status === 'synced') sent(); });
-			await synced;
+			const grantId = await sendSynced(peer, [GRANT]);
+			const textId = await sendSynced(peer, 'after the checkpoint');
 
 			const report = await reportOf(messageId);
-			expect(report.futureAdded).toMatchObject({ count: 1, firstMessageId: textId });
-			expect(report.futureAdded.hidden.map((h) => h.label)).toEqual(['Hidden message: access to profile photos']);
-			expect(checkpointChangesLine(countCheckpointChanges(report.changes, report.futureAdded))).toBe('1 new after · 1 hidden message after');
+			expect(report.futureAdded).toEqual({
+				count: 1,
+				firstMessageId: textId,
+				hidden: [{ messageId: grantId, senderHash: author.userHash, label: HIDDEN_MESSAGE_LABEL.galleryAccess }],
+			});
 		});
 	});
 

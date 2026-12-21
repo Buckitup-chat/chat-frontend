@@ -40,7 +40,7 @@
     </div>
 
     <!-- Hidden after the pointer: the feed has no row to jump to, so each is named here. -->
-    <div v-for="h in futureAdded?.hidden || []" :key="'hidden' + h.messageId" class="cd-change _hidden_after" data-test="checkpoint-hidden-after">
+    <div v-for="h in futureAdded?.hidden" :key="'hidden' + h.messageId" class="cd-change _hidden_after" data-test="checkpoint-hidden-after">
       <div class="cd-meta">
         <span class="cd-tag _future_tag">after</span>
         <span v-if="h.authorName" class="cd-author">{{ h.authorName }}</span>
@@ -48,7 +48,7 @@
       <div class="cd-text _hidden">{{ h.label }}</div>
     </div>
 
-    <div v-if="!changes.length && !(futureAdded && (futureAdded.count || futureAdded.hidden?.length))" class="cd-text _old">Nothing changed.</div>
+    <div v-if="!hasCheckpointChanges(changes, futureAdded)" class="cd-text _old">Nothing changed.</div>
 
     <p class="cd-fine">A checkpoint fixes what this device had verified when you signed it. It does not prove nothing else existed elsewhere.</p>
   </div>
@@ -56,7 +56,7 @@
 
 <script setup>
 import { computed } from 'vue';
-import { CHANGE_KIND } from '@/lib/data/checkpointSummary';
+import { CHANGE_KIND, hasCheckpointChanges } from '@/lib/data/checkpointSummary';
 import { diffWords } from '@/lib/data/textDiff';
 
 const props = defineProps({

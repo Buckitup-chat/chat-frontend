@@ -82,8 +82,8 @@
 						</div>
 						<button type="button" class="ui-btn _outline _sm" @click="openDialog(panelPeer)">Open dialog</button>
 					</div>
-					<CheckpointDiffBody v-if="panelComparison?.state === 'ready' && panelComparison.result.kind === 'diff'"
-						:changes="panelChanges" :future-added="panelFutureAdded"
+					<CheckpointDiffBody v-if="panelDiff"
+						:changes="panelDiff.changes" :future-added="panelDiff.futureAdded"
 						@jump="openDialog(panelPeer, panelEntry.messageId)" />
 					<template v-else-if="panelComparison?.state === 'ready'">
 						<p class="ui-notice _verdict">{{ panelComparison.result.text }}</p>
@@ -113,6 +113,7 @@ import { useDialogsStore } from '@/store/dialogs.store';
 import { useBreakpoint } from '@/composables/useBreakpoint';
 import { useCheckpointOverview } from '@/composables/useCheckpointOverview';
 import { checkpointChangesLine, countCheckpointChanges } from '@/lib/data/checkpointSummary';
+import { withAuthors } from '@/lib/data/checkpointComparison';
 import { shortDayTime } from '@/lib/shortDate';
 import { shortUserId } from '@/lib/shortUserId';
 
@@ -175,22 +176,17 @@ const panelEntry = computed(() => groups.value.changed.find((e) => e.peerHash ==
 const panelComparison = computed(() => (panelPeer.value ? comparisonOf(panelPeer.value) : null));
 watch(panelPeer, (peerHash) => { if (peerHash) wantComparison(peerHash); }, { immediate: true });
 
-const authored = (x) => ({ ...x, authorName: x.senderHash === $userPQ.currentUserHash ? 'Me' : nameOf(panelPeer.value) });
-const panelChanges = computed(() => {
-	const c = panelComparison.value;
-	if (c?.state !== 'ready' || c.result.kind !== 'diff') return [];
-	return c.result.changes.map(authored);
-});
-const panelFutureAdded = computed(() => {
+/** The panel's diff with its authors named, once it is ready; null for a verdict or while loading. */
+const panelDiff = computed(() => {
 	const c = panelComparison.value;
 	if (c?.state !== 'ready' || c.result.kind !== 'diff') return null;
-	return { ...c.result.futureAdded, hidden: (c.result.futureAdded.hidden ?? []).map(authored) };
+	return withAuthors(c.result, $userPQ.currentUserHash, nameOf(panelPeer.value));
 });
 const panelSub = computed(() => {
 	const when = panelEntry.value ? shortDayTime(panelEntry.value.createdAt) : '';
-	const c = panelComparison.value;
-	if (c?.state !== 'ready' || c.result.kind !== 'diff') return when;
-	return `${when} · ${checkpointChangesLine(countCheckpointChanges(c.result.changes, c.result.futureAdded))}`;
+	const d = panelDiff.value;
+	if (!d) return when;
+	return `${when} · ${checkpointChangesLine(countCheckpointChanges(d.changes, d.futureAdded))}`;
 });
 
 /** The dialog; with a checkpoint, opened on its comparison (as the dialogs list's dot does). */

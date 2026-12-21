@@ -4,6 +4,7 @@
 import { describe, it, expect } from 'vitest';
 import { mount } from '@vue/test-utils';
 import CheckpointDiffModal from '@/components/chat/CheckpointDiffModal.vue';
+import { HIDDEN_MESSAGE_LABEL } from '@/lib/data/hiddenMessages';
 
 const M1 = 'dmsg_1';
 const M2 = 'dmsg_2';
@@ -86,7 +87,7 @@ describe('CheckpointDiffModal', () => {
 			props: {
 				createdAt: 1788470000,
 				changes: [{ type: 'MESSAGE_EDITED', messageId: M1, oldText: 'a', newText: 'b' }],
-				futureAdded: { count: 57, firstMessageId: M2 },
+				futureAdded: { count: 57, firstMessageId: M2, hidden: [] },
 			},
 		});
 		const future = w.find('.cd-change._future');
@@ -107,16 +108,16 @@ describe('CheckpointDiffModal', () => {
 				futureAdded: {
 					count: 0, firstMessageId: null,
 					hidden: [
-						{ messageId: M1, senderHash: 'u_me', authorName: 'Me', label: 'Hidden message: access to profile photos' },
-						{ messageId: M2, senderHash: 'u_peer', authorName: 'Ирина', label: 'Hidden message: profile photo update' },
+						{ messageId: M1, senderHash: 'u_me', authorName: 'Me', label: HIDDEN_MESSAGE_LABEL.galleryAccess },
+						{ messageId: M2, senderHash: 'u_peer', authorName: 'Ирина', label: HIDDEN_MESSAGE_LABEL.photoUpdate },
 					],
 				},
 			},
 		});
 		const rows = w.findAll('[data-test="checkpoint-hidden-after"]');
-		expect(rows.map((r) => r.text())).toEqual([
-			'afterMeHidden message: access to profile photos',
-			'afterИринаHidden message: profile photo update',
+		expect(rows.map((r) => [r.find('.cd-author').text(), r.find('.cd-text').text()])).toEqual([
+			['Me', HIDDEN_MESSAGE_LABEL.galleryAccess],
+			['Ирина', HIDDEN_MESSAGE_LABEL.photoUpdate],
 		]);
 		expect(w.find('.cd-change._future').exists()).toBe(false);
 		expect(w.text()).not.toContain('Nothing changed.');
@@ -124,8 +125,8 @@ describe('CheckpointDiffModal', () => {
 	});
 
 	it('a hidden message in the signed history is named, not shown as an empty one', () => {
-		const w = mountWith([{ type: 'MESSAGE_ADDED', messageId: M1, newText: '', authorName: 'Ирина', hidden: 'Hidden message: profile photo update' }]);
-		expect(w.find('[data-test="checkpoint-hidden"]').text()).toBe('Hidden message: profile photo update');
+		const w = mountWith([{ type: 'MESSAGE_ADDED', messageId: M1, newText: '', authorName: 'Ирина', hidden: HIDDEN_MESSAGE_LABEL.photoUpdate }]);
+		expect(w.find('[data-test="checkpoint-hidden"]').text()).toBe(HIDDEN_MESSAGE_LABEL.photoUpdate);
 		expect(w.text()).not.toContain('…');
 	});
 });
