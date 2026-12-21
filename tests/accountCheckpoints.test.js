@@ -189,6 +189,23 @@ describe('the Checkpoints screen', () => {
 		expect(push).toHaveBeenLastCalledWith({ name: 'chat', params: { address: MILO }, query: { checkpoint: 'dmsg_cp_milo' } });
 	});
 
+	// A checkpoint signed in an empty dialog is followed by this account's
+	// gallery grant: the dialog moved, and the screen says by what.
+	it('names a hidden message after the checkpoint in the row and the panel, with its sender', async () => {
+		world.set(OLENA, {
+			messageId: 'dmsg_cp_olena', createdAt: at(9, 3, 9, 12), changed: true,
+			futureAdded: { count: 0, firstMessageId: null, hidden: [{ messageId: 'dmsg_grant', senderHash: ME, label: 'Hidden message: access to profile photos' }] },
+		});
+		const w = render();
+		await settle();
+
+		expect(row(w, OLENA).text()).toContain('1 hidden message after');
+		const panel = w.find('[data-test="checkpoints-panel"]');
+		expect(panel.text()).toContain('3 Oct, 09:12 · 1 hidden message after');
+		expect(panel.find('[data-test="checkpoint-hidden-after"]').text()).toBe('afterMeHidden message: access to profile photos');
+		expect(panel.text()).not.toContain('Nothing changed.');
+	});
+
 	it('on a phone opens the dialog on its comparison instead', async () => {
 		setWidth(390);
 		milo();

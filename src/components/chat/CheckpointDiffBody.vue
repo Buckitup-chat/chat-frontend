@@ -11,7 +11,8 @@
         <span v-if="c.authorName" class="cd-author">{{ c.authorName }}</span>
       </div>
 
-      <template v-if="c.type === 'MESSAGE_EDITED'">
+      <div v-if="c.hidden" class="cd-text _hidden" data-test="checkpoint-hidden">{{ c.hidden }}</div>
+      <template v-else-if="c.type === 'MESSAGE_EDITED'">
         <div class="cd-text _old">
           <template v-for="(p, i) in c.words" :key="i"><del
               v-if="p.kind === 'removed'" class="cd-removed">{{ p.text }}</del><template
@@ -38,7 +39,16 @@
       <span class="cd-text">{{ futureAdded.count }} new {{ futureAdded.count === 1 ? 'message' : 'messages' }} since the checkpoint</span>
     </div>
 
-    <div v-if="!changes.length && !(futureAdded && futureAdded.count)" class="cd-text _old">Nothing changed.</div>
+    <!-- Hidden after the pointer: the feed has no row to jump to, so each is named here. -->
+    <div v-for="h in futureAdded?.hidden || []" :key="'hidden' + h.messageId" class="cd-change _hidden_after" data-test="checkpoint-hidden-after">
+      <div class="cd-meta">
+        <span class="cd-tag _future_tag">after</span>
+        <span v-if="h.authorName" class="cd-author">{{ h.authorName }}</span>
+      </div>
+      <div class="cd-text _hidden">{{ h.label }}</div>
+    </div>
+
+    <div v-if="!changes.length && !(futureAdded && (futureAdded.count || futureAdded.hidden?.length))" class="cd-text _old">Nothing changed.</div>
 
     <p class="cd-fine">A checkpoint fixes what this device had verified when you signed it. It does not prove nothing else existed elsewhere.</p>
   </div>
@@ -52,7 +62,7 @@ import { diffWords } from '@/lib/data/textDiff';
 const props = defineProps({
   /** Hydrated PAST changes only: revisions of what the checkpoint attested. */
   changes: { type: Array, required: true },
-  /** New messages ahead of the pointer, collapsed: { count, firstMessageId }. */
+  /** New messages ahead of the pointer: { count, firstMessageId } collapsed, `hidden` named. */
   futureAdded: { type: Object, default: null },
 });
 const emit = defineEmits(['jump']);
@@ -77,6 +87,14 @@ const rows = computed(() => props.changes.map((c) => (c.type === 'MESSAGE_EDITED
 
   &:hover { background: var(--color-accent-tint); }
   &:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+
+  &._hidden_after {
+    cursor: default;
+    background: var(--color-bg);
+    border: 1px dashed var(--color-border-strong);
+
+    &:hover { background: var(--color-bg); }
+  }
 
   &._future {
     display: flex;
@@ -115,6 +133,7 @@ const rows = computed(() => props.changes.map((c) => (c.type === 'MESSAGE_EDITED
   word-break: break-word;
 
   &._old { color: var(--color-text-secondary); }
+  &._hidden { color: var(--color-text-secondary); font-style: italic; }
 }
 .cd-added { background: var(--color-accent-tint); color: var(--color-accent-dark); }
 .cd-removed { color: var(--color-text-muted); }

@@ -525,7 +525,7 @@ import { playableAudioType } from '@/composables/useAudioPlayback';
 import Avatar from 'vue-boring-avatars';
 import GalleryViewer from '@/components/GalleryViewer.vue';
 import { thumbDataUrl } from '@/lib/data/imageMeta';
-import { isAvatarPart, isControlPart } from '@buckitup/pq-client/content';
+import { isControlOnlyContent, isPhotoOnlyContent } from '@/lib/data/hiddenMessages';
 
 const defaultAvatar = '/img/profile.webp';
 
@@ -1007,13 +1007,10 @@ const lightboxFrames = computed(() =>
 // ---------- profile-photo messages (pq_avatars) ----------
 
 // A verified photo-only message updates the header but has no visible chat row.
-const isPhotoOnly = (msg) => {
-  const parts = msg.parts || [];
-  return !msg._deleted && msg._syncStatus !== 'error'
-    && (msg._verify === 'verified' || msg._verify === 'waiting' || msg.isMine)
-    && parts.length > 0 && parts.every((part) => isAvatarPart(part) || isControlPart(part));
-};
-const isControlOnly = (msg) => (msg.parts || []).length > 0 && msg.parts.every(isControlPart);
+const isPhotoOnly = (msg) => !msg._deleted && msg._syncStatus !== 'error'
+  && (msg._verify === 'verified' || msg._verify === 'waiting' || msg.isMine)
+  && isPhotoOnlyContent(msg.parts || []);
+const isControlOnly = (msg) => isControlOnlyContent(msg.parts || []);
 const visibleMessages = computed(() => props.messages.filter((msg) => !isPhotoOnly(msg) && !isControlOnly(msg)));
 
 // Only a dialog takes files: a contact's, which has a peer, or a named note,

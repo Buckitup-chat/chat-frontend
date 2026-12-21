@@ -14,7 +14,15 @@ describe('checkpoint summary', () => {
 			[change('MESSAGE_EDITED', 1), change('MESSAGE_EDITED', 2), change('MESSAGE_DELETED', 3), change('MESSAGE_REMOVED', 4)],
 			{ count: 3, firstMessageId: 'dmsg_x' },
 		);
-		expect(counts).toEqual({ edited: 2, deleted: 1, added: 0, restored: 0, missing: 1, signed: 4, newAfter: 3 });
+		expect(counts).toEqual({ edited: 2, deleted: 1, added: 0, restored: 0, missing: 1, signed: 4, newAfter: 3, hiddenAfter: 0 });
+	});
+
+	it('counts the hidden messages after the checkpoint apart from the shown ones', () => {
+		const hidden = (n: number) => ({ messageId: 'dmsg_h' + n, senderHash: null, label: 'Hidden message: access to profile photos' });
+		const counts = countCheckpointChanges([], { count: 2, firstMessageId: 'dmsg_x', hidden: [hidden(1)] });
+		expect(counts).toMatchObject({ newAfter: 2, hiddenAfter: 1 });
+		expect(checkpointSummaryText(counts)).toBe('2 new after · 1 hidden message after');
+		expect(checkpointChangesLine(countCheckpointChanges([], { count: 0, hidden: [hidden(1), hidden(2)] }))).toBe('2 hidden messages after');
 	});
 
 	it('names only the parts that are there', () => {

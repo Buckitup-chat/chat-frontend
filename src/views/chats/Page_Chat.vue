@@ -1180,13 +1180,11 @@ const handleCheckpointInfo = async ({ part, messageId }) => {
     try {
         const result = await loadCheckpointComparison($dialogs, peerHash.value, part, messageId);
         if (result.kind === 'diff') {
+            const authored = (c) => ({ ...c, authorName: c.senderHash === $userPQ.currentUserHash ? 'Me' : chatName.value });
             checkpointDiff.value = {
                 createdAt: result.createdAt,
-                futureAdded: result.futureAdded,
-                changes: result.changes.map((c) => ({
-                    ...c,
-                    authorName: c.senderHash === $userPQ.currentUserHash ? 'Me' : chatName.value,
-                })),
+                futureAdded: { ...result.futureAdded, hidden: (result.futureAdded.hidden ?? []).map(authored) },
+                changes: result.changes.map(authored),
             };
             return;
         }

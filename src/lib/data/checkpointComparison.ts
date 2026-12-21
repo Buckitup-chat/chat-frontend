@@ -2,6 +2,8 @@
 // dialog's feed (tap on a checkpoint marker) and the Checkpoints screen both
 // ask the same three questions of the dialogs store in the same order.
 
+import type { FutureAdded } from './checkpointSummary';
+
 /** The dialogs store's checkpoint calls this needs. */
 export interface CheckpointComparer {
 	verifyDialogCheckpoint(peerHash: string, part: CheckpointPart): Promise<{ status: string; missingEventIds?: string[] }>;
@@ -9,7 +11,7 @@ export interface CheckpointComparer {
 	describeCheckpointDiff(peerHash: string, part: CheckpointPart, opts: { pointerMessageId: string }): Promise<{
 		status: string;
 		changes?: Array<{ type: string; messageId: string; senderHash?: string | null }>;
-		futureAdded?: { count: number; firstMessageId: string | null };
+		futureAdded?: FutureAdded;
 	}>;
 }
 
@@ -23,7 +25,7 @@ export type CheckpointComparison =
 		kind: 'diff';
 		createdAt: number;
 		changes: Array<{ type: string; messageId: string; senderHash?: string | null }>;
-		futureAdded: { count: number; firstMessageId: string | null };
+		futureAdded: FutureAdded;
 	}
 	| { kind: 'verdict'; createdAt: number; text: string };
 
@@ -45,7 +47,7 @@ export const loadCheckpointComparison = async (
 	]);
 	if (verify.status === 'valid' && compare.verdict === 'VIEW_CHANGED') {
 		const diff = await dialogs.describeCheckpointDiff(peerHash, part, { pointerMessageId: messageId });
-		if (diff.status === 'ok' && diff.changes && diff.futureAdded && (diff.changes.length || diff.futureAdded.count)) {
+		if (diff.status === 'ok' && diff.changes && diff.futureAdded && (diff.changes.length || diff.futureAdded.count || diff.futureAdded.hidden?.length)) {
 			return { kind: 'diff', createdAt: part.createdAt, changes: diff.changes, futureAdded: diff.futureAdded };
 		}
 	}

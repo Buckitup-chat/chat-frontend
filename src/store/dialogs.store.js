@@ -27,6 +27,7 @@ import {
 import { compareFeedOrder } from '@/lib/data/feedOrder';
 import { serialized } from '@/lib/data/serialized';
 import { loadPointer, savePointer, viewMoved, pointerDialogs, rememberPointerDialog } from '@/lib/data/checkpointAlerts';
+import { hiddenMessageLabel } from '@/lib/data/hiddenMessages';
 import { createDialogGate } from '@/lib/data/dialogGate';
 import { verifyReplicatedRow } from '@/lib/data/rowVerification';
 import { projectionReplacement, readAcceptedEvidence } from '@/lib/data/operationLifecycle';
@@ -2212,7 +2213,8 @@ export const useDialogsStore = defineStore('dialogs', () => {
 
     // What a specific revision looked like — for showing the change itself,
     // not just naming it. Archived revisions come from the versions shape;
-    // decryption follows the same path the feed uses.
+    // decryption follows the same path the feed uses. `hidden`: the label of
+    // a revision the feed shows no row for (hiddenMessages.ts), else null.
     const revisionPreview = async (dialogHash, signHash) => {
         const { current, versions } = await loadDialogRows(dialogHash);
         const row = [...current, ...versions].find((r) => r.sign_hash === signHash);
@@ -2229,7 +2231,8 @@ export const useDialogsStore = defineStore('dialogs', () => {
             const key = await getSenderMsgKey(row.dialog_hash, row.sender_hash);
             if (!key) return { text: 'Waiting for keys…', decrypted: false };
             const json = await decryptContent(key, row.content_b64);
-            return { text: json ? previewText(decodeContent(json)) : '', decrypted: true };
+            const parts = json ? decodeContent(json) : [];
+            return { text: previewText(parts), decrypted: true, hidden: hiddenMessageLabel(parts) };
         } catch {
             return { text: 'Undecryptable content', decrypted: false };
         }
@@ -2245,7 +2248,12 @@ export const useDialogsStore = defineStore('dialogs', () => {
      * revision of it — a late insert, an edit, a delete — is history changing
      * under the user's feet, detailed one by one. Ahead of it the dialog just
      * continues without limit, so new messages collapse into `futureAdded`
-     * (a count and the first id to jump to), never a list.
+     * (a count and the first id to jump to), never a list — except the ones
+     * the feed shows no row for (a gallery grant, a profile-photo update):
+     * each is named in `futureAdded.hidden` ({ messageId, senderHash, label }),
+     * as nothing in the feed would explain why the dialog moved. The first
+     * message an account writes into a dialog brings its gallery grant
+     * along, so a checkpoint signed in an empty dialog is followed by one.
      */
     const describeCheckpointDiff = async (peerHash, part, { pointerMessageId } = {}) => {
         const dialogHash = getDialogHash(peerHash);
@@ -2265,26 +2273,42 @@ export const useDialogsStore = defineStore('dialogs', () => {
         futureAdds.sort((a, b) => compareFeedOrder(a.messageId, 0, b.messageId, 0));
 
         const msgColl = getDialogCollections(dialogHash).messages;
+        const shownAfter = [];
+        const hiddenAfter = [];
+        for (const c of futureAdds) {
+            const row = msgColl.get(c.messageId) || null;
+            const decoded = row && !row.deleted_flag && row.content_b64 ? await decryptMessageRow(row) : null;
+            const label = decoded?.decrypted ? hiddenMessageLabel(decoded.parts || []) : null;
+            if (label) hiddenAfter.push({ messageId: c.messageId, senderHash: row.sender_hash, label });
+            else shownAfter.push(c);
+        }
+
         const changes = [];
         for (const c of past) {
             const currentRow = msgColl.get(c.messageId) || null;
             const entry = { ...c, senderHash: currentRow?.sender_hash ?? null };
+            let shown = null;
             if (c.type === 'MESSAGE_ADDED') {
-                entry.newText = currentRow ? (await revisionPreview(dialogHash, currentRow.sign_hash)).text : '';
+                shown = currentRow ? await revisionPreview(dialogHash, currentRow.sign_hash) : null;
+                entry.newText = shown?.text ?? '';
             } else if (c.type === 'MESSAGE_EDITED') {
                 entry.oldText = (await revisionPreview(dialogHash, c.oldVersion)).text;
-                entry.newText = (await revisionPreview(dialogHash, c.newVersion)).text;
+                shown = await revisionPreview(dialogHash, c.newVersion);
+                entry.newText = shown.text;
             } else if (c.type === 'MESSAGE_DELETED') {
-                entry.oldText = (await revisionPreview(dialogHash, c.oldVersion)).text;
+                shown = await revisionPreview(dialogHash, c.oldVersion);
+                entry.oldText = shown.text;
             } else if (c.type === 'MESSAGE_RESTORED') {
-                entry.newText = (await revisionPreview(dialogHash, c.newVersion)).text;
+                shown = await revisionPreview(dialogHash, c.newVersion);
+                entry.newText = shown.text;
             }
+            entry.hidden = shown?.hidden ?? null;
             changes.push(entry);
         }
         return {
             ...diff,
             changes,
-            futureAdded: { count: futureAdds.length, firstMessageId: futureAdds[0]?.messageId ?? null },
+            futureAdded: { count: shownAfter.length, firstMessageId: shownAfter[0]?.messageId ?? null, hidden: hiddenAfter },
         };
     };
 

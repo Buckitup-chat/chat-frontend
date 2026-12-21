@@ -83,7 +83,7 @@
 						<button type="button" class="ui-btn _outline _sm" @click="openDialog(panelPeer)">Open dialog</button>
 					</div>
 					<CheckpointDiffBody v-if="panelComparison?.state === 'ready' && panelComparison.result.kind === 'diff'"
-						:changes="panelChanges" :future-added="panelComparison.result.futureAdded"
+						:changes="panelChanges" :future-added="panelFutureAdded"
 						@jump="openDialog(panelPeer, panelEntry.messageId)" />
 					<template v-else-if="panelComparison?.state === 'ready'">
 						<p class="ui-notice _verdict">{{ panelComparison.result.text }}</p>
@@ -175,11 +175,16 @@ const panelEntry = computed(() => groups.value.changed.find((e) => e.peerHash ==
 const panelComparison = computed(() => (panelPeer.value ? comparisonOf(panelPeer.value) : null));
 watch(panelPeer, (peerHash) => { if (peerHash) wantComparison(peerHash); }, { immediate: true });
 
+const authored = (x) => ({ ...x, authorName: x.senderHash === $userPQ.currentUserHash ? 'Me' : nameOf(panelPeer.value) });
 const panelChanges = computed(() => {
 	const c = panelComparison.value;
 	if (c?.state !== 'ready' || c.result.kind !== 'diff') return [];
-	const me = $userPQ.currentUserHash;
-	return c.result.changes.map((x) => ({ ...x, authorName: x.senderHash === me ? 'Me' : nameOf(panelPeer.value) }));
+	return c.result.changes.map(authored);
+});
+const panelFutureAdded = computed(() => {
+	const c = panelComparison.value;
+	if (c?.state !== 'ready' || c.result.kind !== 'diff') return null;
+	return { ...c.result.futureAdded, hidden: (c.result.futureAdded.hidden ?? []).map(authored) };
 });
 const panelSub = computed(() => {
 	const when = panelEntry.value ? shortDayTime(panelEntry.value.createdAt) : '';

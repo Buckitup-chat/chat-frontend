@@ -97,4 +97,35 @@ describe('CheckpointDiffModal', () => {
 		await future.trigger('click');
 		expect(w.emitted('jump')[0]).toEqual([M2]);
 	});
+	// The feed shows no row for a gallery grant or a photo update, so the
+	// report names each one, with its sender, instead of counting it as new.
+	it('names each hidden message after the checkpoint, with who sent it', () => {
+		const w = mount(CheckpointDiffModal, {
+			props: {
+				createdAt: 1788470000,
+				changes: [],
+				futureAdded: {
+					count: 0, firstMessageId: null,
+					hidden: [
+						{ messageId: M1, senderHash: 'u_me', authorName: 'Me', label: 'Hidden message: access to profile photos' },
+						{ messageId: M2, senderHash: 'u_peer', authorName: 'Ирина', label: 'Hidden message: profile photo update' },
+					],
+				},
+			},
+		});
+		const rows = w.findAll('[data-test="checkpoint-hidden-after"]');
+		expect(rows.map((r) => r.text())).toEqual([
+			'afterMeHidden message: access to profile photos',
+			'afterИринаHidden message: profile photo update',
+		]);
+		expect(w.find('.cd-change._future').exists()).toBe(false);
+		expect(w.text()).not.toContain('Nothing changed.');
+		expect(w.find('.cd-sub').text()).toContain('2 hidden messages after');
+	});
+
+	it('a hidden message in the signed history is named, not shown as an empty one', () => {
+		const w = mountWith([{ type: 'MESSAGE_ADDED', messageId: M1, newText: '', authorName: 'Ирина', hidden: 'Hidden message: profile photo update' }]);
+		expect(w.find('[data-test="checkpoint-hidden"]').text()).toBe('Hidden message: profile photo update');
+		expect(w.text()).not.toContain('…');
+	});
 });
