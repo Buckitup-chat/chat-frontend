@@ -51,7 +51,15 @@ const walcBundleUnderBase = () => {
 		configResolved: (config) => { base = config.base; },
 		transformIndexHtml: {
 			order: 'post',
-			handler: (html) => html.replace('src="/walc-external-bundle.js"', `src="${base}walc-external-bundle.js"`),
+			handler: (html) => {
+				const out = html.replace('src="/walc-external-bundle.js"', `src="${base}walc-external-bundle.js"`);
+				// A WALC release that writes the tag differently must fail the
+				// build, not quietly bring the offline breakage back.
+				if (!out.includes(`src="${base}walc-external-bundle.js"`)) {
+					throw new Error('walc-bundle-under-base: the WALC script tag was not found in index.html');
+				}
+				return out;
+			},
 		},
 	};
 };
