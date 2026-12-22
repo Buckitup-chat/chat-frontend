@@ -54,19 +54,27 @@ const check = (label, ok, detail = '') => {
 };
 // The shell's markup alone is not the app: a script that fails offline leaves
 // an empty #app behind, so a page counts only once the app has mounted into it.
-// Errors are collected per navigation, from its start until shortly after the
-// mount, so each one is charged to the page that threw it.
-let pageErrors = [];
-page.on('pageerror', (e) => pageErrors.push(e.message));
+// Problems are collected from the moment a document commits until shortly
+// after the mount, so each one is charged to the page that had it: uncaught
+// errors, and app files (anything under the base but the API) that failed to
+// load — a lazy route chunk missing from the precache surfaces only as that.
+let problems = [];
+page.on('framenavigated', (frame) => { if (frame === page.mainFrame()) problems = []; });
+page.on('pageerror', (e) => problems.push(e.message));
+page.on('requestfailed', (r) => {
+	const { origin: from, pathname } = new URL(r.url());
+	if (from === origin && pathname.startsWith(BASE) && !pathname.startsWith(`${BASE}api/`)) {
+		problems.push(`${pathname}: ${r.failure()?.errorText}`);
+	}
+});
 const loadsApp = async (navigate) => {
-	pageErrors = [];
-	const failed = await navigate().then(() => null, (e) => e.message.split('\n')[0]);
-	const mounted = !failed && await page
+	const navError = await navigate().then(() => null, (e) => e.message.split('\n')[0]);
+	const mounted = !navError && await page
 		.waitForFunction(() => document.querySelector('#app')?.childElementCount > 0, null, { timeout: 15_000 })
 		.then(() => true, () => false);
 	if (mounted) await page.waitForTimeout(1_000);
-	const errors = pageErrors.join('; ');
-	return { ok: mounted && !errors, detail: failed ?? (errors || (mounted ? '' : 'nothing mounted into #app')) };
+	const detail = [navError, !navError && !mounted && 'nothing mounted into #app', ...problems].filter(Boolean).join('; ');
+	return { ok: mounted && !problems.length, detail };
 };
 
 try {
