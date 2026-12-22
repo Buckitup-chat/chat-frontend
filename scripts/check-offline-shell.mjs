@@ -54,20 +54,20 @@ const check = (label, ok, detail = '') => {
 };
 // The shell's markup alone is not the app: a script that fails offline leaves
 // an empty #app behind, so a page counts only once the app has mounted into it.
-// Problems are collected from the moment a document commits until shortly
-// after the mount, so each one is charged to the page that had it: uncaught
-// errors, and app files (anything under the base but the API) that failed to
-// load — a lazy route chunk missing from the precache surfaces only as that.
+// Problems are collected from the start of a navigation until shortly after
+// the mount: uncaught errors, and app files under the base that failed to
+// load — a lazy chunk missing from the precache surfaces only as that. The
+// API is on another origin in a build. Requests the navigation itself
+// cancels on the previous document (ERR_ABORTED) are not failures.
 let problems = [];
-page.on('framenavigated', (frame) => { if (frame === page.mainFrame()) problems = []; });
-page.on('pageerror', (e) => problems.push(e.message));
+page.on('pageerror', (e) => problems.push(e.stack?.split('\n').slice(0, 2).join(' ') ?? e.message));
 page.on('requestfailed', (r) => {
 	const { origin: from, pathname } = new URL(r.url());
-	if (from === origin && pathname.startsWith(BASE) && !pathname.startsWith(`${BASE}api/`)) {
-		problems.push(`${pathname}: ${r.failure()?.errorText}`);
-	}
+	const error = r.failure()?.errorText;
+	if (from === origin && pathname.startsWith(BASE) && error !== 'net::ERR_ABORTED') problems.push(`${pathname}: ${error}`);
 });
 const loadsApp = async (navigate) => {
+	problems = [];
 	const navError = await navigate().then(() => null, (e) => e.message.split('\n')[0]);
 	const mounted = !navError && await page
 		.waitForFunction(() => document.querySelector('#app')?.childElementCount > 0, null, { timeout: 15_000 })
