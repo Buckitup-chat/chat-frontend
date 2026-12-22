@@ -129,4 +129,23 @@ describe('CheckpointDiffModal', () => {
 		expect(w.find('[data-test="checkpoint-hidden"]').text()).toBe(HIDDEN_MESSAGE_LABEL.photoUpdate);
 		expect(w.text()).not.toContain('…');
 	});
+
+	// The feed has no row for it, so there is nothing to jump to.
+	it('a hidden message in the signed history is not a link to the feed', async () => {
+		const w = mountWith([{ type: 'MESSAGE_ADDED', messageId: M1, newText: '', hidden: HIDDEN_MESSAGE_LABEL.galleryAccess }]);
+		const row = w.find('.cd-change');
+		expect(row.attributes('role')).toBeUndefined();
+		expect(row.attributes('tabindex')).toBeUndefined();
+		await row.trigger('click');
+		await row.trigger('keydown.enter');
+		expect(w.emitted('jump')).toBeUndefined();
+	});
+
+	it('an edit into a hidden message keeps what it said at the checkpoint', () => {
+		const w = mountWith([{
+			type: 'MESSAGE_EDITED', messageId: M1, oldText: 'встреча в 19:00', newText: '', hidden: HIDDEN_MESSAGE_LABEL.galleryAccess,
+		}]);
+		expect(w.find('[data-test="checkpoint-hidden-old"]').text()).toBe('встреча в 19:00');
+		expect(w.find('[data-test="checkpoint-hidden"]').text()).toBe(HIDDEN_MESSAGE_LABEL.galleryAccess);
+	});
 });

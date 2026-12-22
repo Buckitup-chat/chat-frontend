@@ -587,26 +587,31 @@ describe('checkpoint through the store', () => {
 			});
 		});
 
-		it('a peer\'s profile-photo update after the checkpoint is named in the report', async () => {
-			const { messageId, part } = await store.createDialogCheckpoint(peer);
-			const carrier = collections.dialog.messages.rows.get(messageId);
+		const PHOTO_UPDATE = { kind: 'avatar_removed', avatarId: 'b'.repeat(32) };
 
-			// the peer's dialog key, wrapped for this account, and their photo update
+		/** The peer's photo update right after the checkpoint, with their dialog key wrapped for this account. */
+		const peerPhotoUpdate = async ({ messageId, part }) => {
+			const carrier = collections.dialog.messages.rows.get(messageId);
 			const peerKey = deriveSenderMsgKey(peerIdentity.signSkey, peerIdentity.kemSkey, author.userHash);
 			const wrapped = await wrapSenderMsgKey(peerKey, fromBase64(author.card.crypt_pkey));
 			collections.dialog.keys.rows.set(`${dialogHash}|${peer}`, signedDialogKeyRow(peerIdentity, {
 				dialog_hash: dialogHash, peer_hash: author.userHash, ...wrapped,
 			}));
-			const update = signRow(peerIdentity, {
+			return signRow(peerIdentity, {
 				message_id: 'dmsg_' + v7(),
 				dialog_hash: dialogHash,
 				sender_hash: peer,
-				content_b64: await encryptContent(peerKey, encodeContent([{ kind: 'avatar_removed', avatarId: 'b'.repeat(32) }])),
+				content_b64: await encryptContent(peerKey, encodeContent([PHOTO_UPDATE])),
 				deleted_flag: false,
 				refs_map_b64: await encryptContent(peerKey, JSON.stringify({ [messageId]: carrier.sign_hash })),
 				parent_sign_hash: null,
 				owner_timestamp: part.createdAt + 5,
 			}, 'dms_');
+		};
+
+		it('a peer\'s profile-photo update after the checkpoint is named in the report', async () => {
+			const { messageId, part } = await store.createDialogCheckpoint(peer);
+			const update = await peerPhotoUpdate({ messageId, part });
 			seed(update);
 
 			expect((await store.refreshCheckpointAlert(peer))?.changed).toBe(true);
@@ -630,6 +635,55 @@ describe('checkpoint through the store', () => {
 				firstMessageId: textId,
 				hidden: [{ messageId: grantId, senderHash: author.userHash, label: HIDDEN_MESSAGE_LABEL.galleryAccess }],
 			});
+		});
+
+		// The feed shows a photo update that failed verification, as a row
+		// that says so. The comparison holds the gate's verified rows alone,
+		// so such a row is no part of the view the report compares: neither
+		// named as hidden nor counted.
+		it('a peer\'s photo update that fails verification is not named as hidden', async () => {
+			const { messageId, part } = await store.createDialogCheckpoint(peer);
+			const update = await peerPhotoUpdate({ messageId, part });
+			seed({ ...update, owner_timestamp: update.owner_timestamp + 1 }); // no longer what was signed
+
+			const report = await reportOf(messageId);
+			expect(report).toMatchObject({ kind: 'verdict' });
+			expect(report.text).toContain('HISTORY_CHANGED_VIEW_EQUAL');
+		});
+
+		// Past changes are judged as the feed has the message now, the same
+		// way as those after the checkpoint: a deleted grant reads "Message
+		// deleted" in the feed, a row there to jump to.
+		it('a grant deleted since the checkpoint is a deletion, not a hidden message', async () => {
+			const grant = await makeRow(M1, {}, { content_b64: await encryptContent(senderKey, encodeContent([GRANT])) });
+			seed(grant);
+			const { part, messageId } = await store.createDialogCheckpoint(peer);
+			unreplicate(messageId);
+			const tomb = await makeRow(M1, { [M1]: grant.sign_hash }, {
+				content_b64: null, deleted_flag: true, parent_sign_hash: grant.sign_hash, owner_timestamp: 1_700_000_700,
+			});
+			collections.dialog.messages.rows.set(M1, tomb);
+			collections.dialog.versions.rows.set(`${M1}|${grant.sign_hash}`, grant);
+
+			const diff = await store.describeCheckpointDiff(peer, part, { pointerMessageId: messageId });
+			expect(diff.changes).toMatchObject([{ type: 'MESSAGE_DELETED', messageId: M1, hidden: null }]);
+		});
+
+		it('a text edited into a grant keeps what it said, and is named as hidden now', async () => {
+			const v1 = await makeRow(M1, {}, { content_b64: await encryptContent(senderKey, encodeContent([{ kind: 'text', text: 'meet at six' }])) });
+			seed(v1);
+			const { part, messageId } = await store.createDialogCheckpoint(peer);
+			unreplicate(messageId);
+			const v2 = await makeRow(M1, { [M1]: v1.sign_hash }, {
+				content_b64: await encryptContent(senderKey, encodeContent([GRANT])), parent_sign_hash: v1.sign_hash, owner_timestamp: 1_700_000_600,
+			});
+			collections.dialog.messages.rows.set(M1, v2);
+			collections.dialog.versions.rows.set(`${M1}|${v1.sign_hash}`, v1);
+
+			const diff = await store.describeCheckpointDiff(peer, part, { pointerMessageId: messageId });
+			expect(diff.changes).toMatchObject([{
+				type: 'MESSAGE_EDITED', messageId: M1, oldText: 'meet at six', hidden: HIDDEN_MESSAGE_LABEL.galleryAccess,
+			}]);
 		});
 	});
 

@@ -1,15 +1,22 @@
-// Messages the feed shows no row for, told by their content: the gallery
-// grant (the key to the sender's profile photos) and a profile-photo update.
-// The feed hides them (ChatWindow); the checkpoint comparison names them,
-// since they still change what a checkpoint attested.
+// Messages the feed shows no row for: the gallery grant (the key to the
+// sender's profile photos) and a profile-photo update. One rule for both
+// readers — the feed hides them (ChatWindow), the checkpoint comparison
+// names them, since they still change what a checkpoint attested.
 import { isAvatarPart, isControlPart, type ContentPart } from '@buckitup/pq-client/content';
 
-/** Only control parts: the gallery grant. */
-export const isControlOnlyContent = (parts: ContentPart[]): boolean =>
-	parts.length > 0 && parts.every(isControlPart);
+/** A feed entry, as far as hiding it goes (Page_Chat builds these). */
+export interface FeedMessage {
+	parts?: ContentPart[];
+	/** The gate's verdict on the row: 'verified', 'waiting', 'blocked', 'invalid'. */
+	_verify?: string;
+	_deleted?: boolean;
+	_syncStatus?: string;
+	isMine?: boolean;
+}
 
-/** Only profile-photo parts, with or without control parts. */
-export const isPhotoOnlyContent = (parts: ContentPart[]): boolean =>
+const isControlOnly = (parts: ContentPart[]): boolean => parts.length > 0 && parts.every(isControlPart);
+
+const isPhotoOnly = (parts: ContentPart[]): boolean =>
 	parts.length > 0 && parts.every((part) => isAvatarPart(part) || isControlPart(part));
 
 export const HIDDEN_MESSAGE_LABEL = {
@@ -17,9 +24,21 @@ export const HIDDEN_MESSAGE_LABEL = {
 	photoUpdate: 'Hidden message: profile photo update',
 } as const;
 
-/** What a hidden message is, in words; null for one the feed shows. */
-export const hiddenMessageLabel = (parts: ContentPart[]): string | null => {
-	if (isControlOnlyContent(parts)) return HIDDEN_MESSAGE_LABEL.galleryAccess;
-	if (isPhotoOnlyContent(parts)) return HIDDEN_MESSAGE_LABEL.photoUpdate;
+/**
+ * What a message the feed hides is, in words; null for one it shows. A grant
+ * alone is never shown. A profile-photo update is hidden once it can update
+ * the header — verified, still waiting on its history, or this account's
+ * own — and shown while it cannot: blocked or invalid, deleted, or an own
+ * send the server rejected, so the row explains itself.
+ */
+export const hiddenMessageLabel = (msg: FeedMessage): string | null => {
+	const parts = msg.parts || [];
+	if (isControlOnly(parts)) return HIDDEN_MESSAGE_LABEL.galleryAccess;
+	const canUpdateHeader = !msg._deleted && msg._syncStatus !== 'error'
+		&& (msg._verify === 'verified' || msg._verify === 'waiting' || !!msg.isMine);
+	if (canUpdateHeader && isPhotoOnly(parts)) return HIDDEN_MESSAGE_LABEL.photoUpdate;
 	return null;
 };
+
+/** The feed shows no row for it. */
+export const isHiddenInFeed = (msg: FeedMessage): boolean => hiddenMessageLabel(msg) !== null;

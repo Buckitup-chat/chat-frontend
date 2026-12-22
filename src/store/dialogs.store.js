@@ -93,8 +93,8 @@ export const useDialogsStore = defineStore('dialogs', () => {
     // Decrypted refs of a specific revision never change; cache by
     // (message_id, sign_hash). An edit produces a new sign_hash → new entry.
     const decryptedRefsCache = new Map();
-    // A revision's hidden-message label (hiddenMessages.ts), or 'shown', by
-    // the same (message_id, sign_hash); only decrypted verdicts are kept.
+    // Whether the feed hides a message row: its label (hiddenMessages.ts) or
+    // 'shown', by the same (message_id, sign_hash); see hiddenLabelOf.
     const hiddenLabelCache = new Map();
 
     // --- session fencing of reads ---
@@ -2218,8 +2218,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
 
     // What a specific revision looked like — for showing the change itself,
     // not just naming it. Archived revisions come from the versions shape;
-    // decryption follows the same path the feed uses. `hidden`: the label of
-    // a revision the feed shows no row for (hiddenMessages.ts), else null.
+    // decryption follows the same path the feed uses.
     const revisionPreview = async (dialogHash, signHash) => {
         const { current, versions } = await loadDialogRows(dialogHash);
         const row = [...current, ...versions].find((r) => r.sign_hash === signHash);
@@ -2236,23 +2235,33 @@ export const useDialogsStore = defineStore('dialogs', () => {
             const key = await getSenderMsgKey(row.dialog_hash, row.sender_hash);
             if (!key) return { text: 'Waiting for keys…', decrypted: false };
             const json = await decryptContent(key, row.content_b64);
-            const parts = json ? decodeContent(json) : [];
-            return { text: previewText(parts), decrypted: true, hidden: hiddenMessageLabel(parts) };
+            return { text: json ? previewText(decodeContent(json)) : '', decrypted: true };
         } catch {
             return { text: 'Undecryptable content', decrypted: false };
         }
     };
 
-    /** A revision's hidden-message label, or null; cached once decrypted. */
+    /**
+     * The feed's label for a message row it shows no row for, else null
+     * (hiddenMessages.ts), judged on the entry the feed builds from it
+     * (Page_Chat): the gate's verdict as `_verify`, an invalid row with no
+     * content, a deleted one as deleted, the parts decrypted. The checkpoint
+     * comparison reaches here only with rows of its view state, which holds
+     * the gate's verified rows alone. Kept once decrypted and verified —
+     * a waiting verdict can still change.
+     */
     const hiddenLabelOf = async (row) => {
+        if (!row || row.deleted_flag || !row.content_b64) return null;
         sessionCaches(currentSessionToken());
         const cacheKey = `${row.message_id}|${row.sign_hash}`;
         const cached = hiddenLabelCache.get(cacheKey);
         if (cached !== undefined) return cached === 'shown' ? null : cached;
+        const verdict = await admitMessageRow(row);
+        if (verdict.status === 'invalid') return null;
         const decoded = await decryptMessageRow(row);
         if (!decoded.decrypted) return null;
-        const label = hiddenMessageLabel(decoded.parts || []);
-        hiddenLabelCache.set(cacheKey, label ?? 'shown');
+        const label = hiddenMessageLabel({ parts: decoded.parts, _verify: verdict.status, isMine: decoded.isMine });
+        if (verdict.status === 'verified') hiddenLabelCache.set(cacheKey, label ?? 'shown');
         return label;
     };
 
@@ -2295,7 +2304,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
         const hiddenAfter = [];
         for (const c of futureAdds) {
             const row = msgColl.get(c.messageId) || null;
-            const label = row && !row.deleted_flag && row.content_b64 ? await hiddenLabelOf(row) : null;
+            const label = await hiddenLabelOf(row);
             if (label) hiddenAfter.push({ messageId: c.messageId, senderHash: row.sender_hash, label });
             else shownAfter.push(c);
         }
@@ -2304,22 +2313,18 @@ export const useDialogsStore = defineStore('dialogs', () => {
         for (const c of past) {
             const currentRow = msgColl.get(c.messageId) || null;
             const entry = { ...c, senderHash: currentRow?.sender_hash ?? null };
-            let shown = null;
             if (c.type === 'MESSAGE_ADDED') {
-                shown = currentRow ? await revisionPreview(dialogHash, currentRow.sign_hash) : null;
-                entry.newText = shown?.text ?? '';
+                entry.newText = currentRow ? (await revisionPreview(dialogHash, currentRow.sign_hash)).text : '';
             } else if (c.type === 'MESSAGE_EDITED') {
                 entry.oldText = (await revisionPreview(dialogHash, c.oldVersion)).text;
-                shown = await revisionPreview(dialogHash, c.newVersion);
-                entry.newText = shown.text;
+                entry.newText = (await revisionPreview(dialogHash, c.newVersion)).text;
             } else if (c.type === 'MESSAGE_DELETED') {
-                shown = await revisionPreview(dialogHash, c.oldVersion);
-                entry.oldText = shown.text;
+                entry.oldText = (await revisionPreview(dialogHash, c.oldVersion)).text;
             } else if (c.type === 'MESSAGE_RESTORED') {
-                shown = await revisionPreview(dialogHash, c.newVersion);
-                entry.newText = shown.text;
+                entry.newText = (await revisionPreview(dialogHash, c.newVersion)).text;
             }
-            entry.hidden = shown?.hidden ?? null;
+            // As the feed has the message now: a row it hides has nothing to jump to.
+            entry.hidden = await hiddenLabelOf(currentRow);
             changes.push(entry);
         }
         return {

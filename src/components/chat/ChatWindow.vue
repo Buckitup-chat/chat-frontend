@@ -485,7 +485,7 @@
         type="button" class="context-menu-action" @click="startReply(contextMenuMsg)">
         <i class="_icon_reply icon-inline"></i>Reply
       </button>
-      <button v-if="capabilities.write && contextMenuMsg && contextMenuMsg.isMine && contextMenuMsg._syncStatus === 'synced' && !isPhotoOnly(contextMenuMsg) && canEditText(contextMenuMsg.parts || [])" type="button" class="context-menu-action"
+      <button v-if="capabilities.write && contextMenuMsg && contextMenuMsg.isMine && contextMenuMsg._syncStatus === 'synced' && !isHiddenInFeed(contextMenuMsg) && canEditText(contextMenuMsg.parts || [])" type="button" class="context-menu-action"
         @click="startEdit(contextMenuMsg)">
         <i class="_icon_edit_pen icon-inline"></i>Edit
       </button>
@@ -525,7 +525,7 @@ import { playableAudioType } from '@/composables/useAudioPlayback';
 import Avatar from 'vue-boring-avatars';
 import GalleryViewer from '@/components/GalleryViewer.vue';
 import { thumbDataUrl } from '@/lib/data/imageMeta';
-import { isControlOnlyContent, isPhotoOnlyContent } from '@/lib/data/hiddenMessages';
+import { isHiddenInFeed } from '@/lib/data/hiddenMessages';
 
 const defaultAvatar = '/img/profile.webp';
 
@@ -1006,12 +1006,9 @@ const lightboxFrames = computed(() =>
 
 // ---------- profile-photo messages (pq_avatars) ----------
 
-// A verified photo-only message updates the header but has no visible chat row.
-const isPhotoOnly = (msg) => !msg._deleted && msg._syncStatus !== 'error'
-  && (msg._verify === 'verified' || msg._verify === 'waiting' || msg.isMine)
-  && isPhotoOnlyContent(msg.parts || []);
-const isControlOnly = (msg) => isControlOnlyContent(msg.parts || []);
-const visibleMessages = computed(() => props.messages.filter((msg) => !isPhotoOnly(msg) && !isControlOnly(msg)));
+// A verified photo-only message updates the header but has no visible chat
+// row, nor does a gallery grant (hiddenMessages.ts).
+const visibleMessages = computed(() => props.messages.filter((msg) => !isHiddenInFeed(msg)));
 
 // Only a dialog takes files: a contact's, which has a peer, or a named note,
 // which has none and no contact. A room mounts this window with no peer and
