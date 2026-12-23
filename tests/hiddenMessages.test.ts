@@ -6,6 +6,7 @@ import { GRANT } from './helpers/galleryGrant';
 
 const removed = { kind: 'avatar_removed', avatarId: 'b'.repeat(32) } as ContentPart;
 const text = { kind: 'text', text: 'hi' } as ContentPart;
+const reviewKey = { kind: 'review_list_key', keyB64: 'A'.repeat(43) } as ContentPart;
 const peers = (parts: ContentPart[], over = {}) => ({ parts, _verify: 'verified', isMine: false, _syncStatus: 'synced', ...over });
 
 describe('hidden messages', () => {
@@ -31,5 +32,12 @@ describe('hidden messages', () => {
 		for (const over of [{ _verify: 'blocked' }, { _verify: 'invalid' }, { isMine: true, _syncStatus: 'error' }]) {
 			expect(hiddenMessageLabel(peers([GRANT], over))).toBe('Hidden message: access to profile photos');
 		}
+	});
+
+	it('a review list key alone is hidden whatever its verdict; with text it is shown', () => {
+		for (const over of [{}, { _verify: 'blocked' }, { isMine: true, _syncStatus: 'error' }]) {
+			expect(hiddenMessageLabel(peers([reviewKey], over))).toBe('Hidden message: access to reviews');
+		}
+		expect(hiddenMessageLabel(peers([reviewKey, text]))).toBe(null);
 	});
 });
