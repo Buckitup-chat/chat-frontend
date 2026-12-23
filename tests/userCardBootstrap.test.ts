@@ -1,4 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { makeFakeLockManager } from './helpers/fakeWebLocks';
+import { INTEGRATOR_ENTRY } from './helpers/integratorEntry';
 
 type Row = Record<string, unknown>;
 type Mutation = { type: string; modified?: Row; changes?: Row; original?: Row; syncMetadata: { relation: string } };
@@ -952,6 +954,31 @@ describe('import reports whether the card write is durable', () => {
 		expect((await target.getLocalUserCards())[0].vaultId).toBe(actualVaultId);
 	});
 
+	it('fixes a stale vault ID on the list as stored then: an account another frontend added meanwhile stays', async () => {
+		const source = freshManager();
+		await source.createUserVault({ name: 'Stale vault ID', lock: 'legacy' });
+		const identity = (await source.getLocalUserCards())[0];
+		const actualVaultId = identity.vaultId as string;
+		await source.logout();
+		discoveredVaultId = actualVaultId;
+		await rawStore.set('pq-vaults-registry', [{ ...identity, vaultId: 'old-vault-id' }]);
+		// added once the sign-in has read the list, before it writes the vault ID found
+		const get = rawStore.get;
+		let added = false;
+		rawStore.get = async (k) => {
+			if (!added && k === `local-vault-${actualVaultId}`) {
+				added = true;
+				await rawStore.set('pq-vaults-registry', [...((await get('pq-vaults-registry')) as object[]), INTEGRATOR_ENTRY]);
+			}
+			return get(k);
+		};
+
+		const target = freshManager();
+		await expect(target.login(identity.user_hash)).resolves.toBeTruthy();
+		expect(added).toBe(true);
+		expect(await rawStore.get('pq-vaults-registry')).toEqual([{ ...identity, vaultId: actualVaultId }, INTEGRATOR_ENTRY]);
+	});
+
 	it('recovers an ownerless legacy vault only when its signing key matches the selected card', async () => {
 		const source = freshManager();
 		await source.createUserVault({ name: 'Legacy vault', lock: 'legacy' });
@@ -1278,8 +1305,9 @@ describe('import: before the durable milestone every failure is an incomplete im
 		['reading the accepted card', () => { acceptedStore.get = async () => { throw new Error('disk read error'); }; }, () => { acceptedStore.get = async (k: string) => acceptedStore.map.get(k) ?? null; }],
 		['taking the account lock', () => {
 			// The account's lock only: the device's account list is written under 'pq-restore', granted here.
-			vi.stubGlobal('navigator', { locks: { request: async (name: string, ...rest: unknown[]) => {
-				if (name === 'pq-restore') return (rest.at(-1) as (lock: { name: string }) => unknown)({ name });
+			const granted = makeFakeLockManager();
+			vi.stubGlobal('navigator', { locks: { request: async (name: string, ...rest: [unknown, never?]) => {
+				if (name === 'pq-restore') return granted.request(name, ...rest);
 				throw new Error('lock manager unavailable');
 			} } });
 			restoreLocks = () => vi.unstubAllGlobals();

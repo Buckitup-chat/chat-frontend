@@ -8,7 +8,8 @@ import { _setPendingUploadsStoreForTests, savePendingBatch } from '@/lib/data/pe
 import { CHUNK_SIZE } from '@buckitup/pq-client/fileCrypto';
 import { assertPrf, lockRecordFor, lockSaltOf, lockSeedFromPrf } from '@buckitup/pq-client/vaultLock';
 import { prfAuthenticator } from './helpers/prfAuthenticator';
-import { makeFakeLockManager } from './helpers/fakeWebLocks';
+import { installFakeLocks } from './helpers/fakeWebLocks';
+import { INTEGRATOR_ENTRY as OTHER } from './helpers/integratorEntry';
 
 let cardRows;
 let serverRows;
@@ -1189,15 +1190,19 @@ describe.each(['deleteUserVault', 'destroyUserVault'])('%s, and the account\'s u
 // stored then, never by writing its own copy back.
 describe('the account list another writer shares', () => {
 	const REGISTRY = 'pq-vaults-registry';
-	const OTHER = { user_hash: 'u_' + 'f'.repeat(128), vaultId: 'integrator-vault', vaultLock: 'prf', name: 'Integrator', sign_pkey: 'c2lnbg', crypt_pkey: 'Y3J5cHQ', userStorage: {} };
 	const listed = async () => (await vaultStorage().get(REGISTRY)) ?? [];
 	const otherKept = async () => expect((await listed()).filter((c) => c.user_hash === OTHER.user_hash)).toEqual([OTHER]);
 
 	// With the browser's locks: a write of the list inside an operation that
 	// holds 'pq-restore' (a passkey change, a restore and its undo) must not
-	// wait for that lock again.
-	beforeEach(() => { Object.defineProperty(navigator, 'locks', { value: makeFakeLockManager(), configurable: true }); });
-	afterEach(() => { delete navigator.locks; });
+	// wait for that lock again — such a wait fails at once.
+	let lockRequested = () => {};
+	let restoreLocks;
+	beforeEach(() => {
+		lockRequested = () => {};
+		restoreLocks = installFakeLocks({ waitLimitMs: 2_000, onRequest: (name) => { if (name === 'pq-restore') lockRequested(); } });
+	});
+	afterEach(() => restoreLocks());
 
 	// What pq-client writes: its entry, added to the list as stored.
 	const addOther = async () => {
@@ -1218,26 +1223,17 @@ describe('the account list another writer shares', () => {
 		});
 	};
 
-	it('keeps it through a rename', async () => {
+	it('keeps it, in the place and shape it was written, through a rename and a photo of the active account', async () => {
 		const { card } = await newAccount('Alice');
 		const em = freshManager();
 		await em.login(card.user_hash);
 		await addOther();
 		await em.updateOwnUserCardName('Alice Smith');
-		expect((await listed()).find((c) => c.user_hash === card.user_hash).name).toBe('Alice Smith');
-		await otherKept();
-		expect((await em.getLocalUserCards()).map((c) => c.user_hash)).toEqual([card.user_hash, OTHER.user_hash]);
-	});
-
-	it('keeps it, in the place and shape it was written, through an edit of the active account', async () => {
-		const { card } = await newAccount('Alice');
-		const em = freshManager();
-		await em.login(card.user_hash);
-		await addOther();
 		await em.setLocalAvatar({ avatarId: 'p1', dataUrl: 'data:image/png;base64,AA' });
 		const [alice, other] = await listed();
-		expect(alice).toMatchObject({ user_hash: card.user_hash, avatarId: 'p1' });
+		expect(alice).toMatchObject({ user_hash: card.user_hash, name: 'Alice Smith', avatarId: 'p1' });
 		expect(JSON.stringify(other)).toBe(JSON.stringify(OTHER));
+		expect((await em.getLocalUserCards()).map((c) => c.user_hash)).toEqual([card.user_hash, OTHER.user_hash]);
 	});
 
 	it('keeps it when a new account is made', async () => {
@@ -1300,8 +1296,9 @@ describe('the account list another writer shares', () => {
 		expect((await em.getLocalUserCards()).map((c) => c.user_hash)).toEqual([card.user_hash]);
 	});
 
-	// The first write of the list waits until the list is read again, or 100 ms
-	// pass: a second writer reading it meanwhile reads what that write replaces.
+	// The first write of the list waits until a second writer asks for the
+	// lock or reads the list (or 100 ms pass, for a writer that does neither):
+	// reading it meanwhile, it reads what that write replaces.
 	const holdFirstListWrite = () => {
 		const store = vaultStorage();
 		const realGet = store.get.bind(store);
@@ -1317,6 +1314,7 @@ describe('the account list another writer shares', () => {
 				held = true;
 				await new Promise((resolve) => {
 					release = resolve;
+					lockRequested = resolve;
 					setTimeout(resolve, 100);
 				});
 			}
