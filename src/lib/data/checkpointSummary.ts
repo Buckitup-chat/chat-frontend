@@ -9,10 +9,19 @@ export interface CheckpointChange {
 	messageId: string;
 }
 
-/** New messages ahead of the checkpoint, collapsed. */
+/** A message after the checkpoint that the feed shows no row for, named. */
+export interface HiddenAfter {
+	messageId: string;
+	senderHash: string | null;
+	/** "Hidden message: access to profile photos" (hiddenMessages.ts). */
+	label: string;
+}
+
+/** New messages ahead of the checkpoint: the shown ones collapsed, the hidden ones named. */
 export interface FutureAdded {
 	count: number;
 	firstMessageId?: string | null;
+	hidden: HiddenAfter[];
 }
 
 export interface CheckpointCounts {
@@ -23,8 +32,10 @@ export interface CheckpointCounts {
 	missing: number;
 	/** Changes to the history the checkpoint signed, all kinds together. */
 	signed: number;
-	/** Messages written after the checkpoint. */
+	/** Messages written after the checkpoint that the feed shows. */
 	newAfter: number;
+	/** Messages written after the checkpoint that the feed hides. */
+	hiddenAfter: number;
 }
 
 /** A change's kind in a word: "edited". */
@@ -40,19 +51,30 @@ export const countCheckpointChanges = (
 	changes: CheckpointChange[] = [],
 	futureAdded: FutureAdded | null = null,
 ): CheckpointCounts => {
-	const counts: CheckpointCounts = { edited: 0, deleted: 0, added: 0, restored: 0, missing: 0, signed: 0, newAfter: 0 };
+	const counts: CheckpointCounts = { edited: 0, deleted: 0, added: 0, restored: 0, missing: 0, signed: 0, newAfter: 0, hiddenAfter: 0 };
 	for (const c of changes) {
 		const kind = CHANGE_KIND[c.type];
 		if (kind) counts[kind] += 1;
 		counts.signed += 1;
 	}
 	counts.newAfter = futureAdded?.count ?? 0;
+	counts.hiddenAfter = futureAdded?.hidden.length ?? 0;
 	return counts;
 };
 
+/** Anything to show: a change to the signed history, or a message after it, shown or hidden. */
+export const hasCheckpointChanges = (
+	changes: CheckpointChange[] = [],
+	futureAdded: FutureAdded | null = null,
+): boolean => {
+	const c = countCheckpointChanges(changes, futureAdded);
+	return c.signed + c.newAfter + c.hiddenAfter > 0;
+};
+
 /**
- * "2 edits, 1 deleted · 3 new after": what changed in the signed history,
- * then what came after it. Only the parts that are there; '' for nothing.
+ * "2 edits, 1 deleted · 3 new after · 1 hidden message after": what changed
+ * in the signed history, then what came after it. Only the parts that are
+ * there; '' for nothing.
  */
 export const checkpointSummaryText = (c: CheckpointCounts): string => {
 	const signed = [
@@ -62,14 +84,18 @@ export const checkpointSummaryText = (c: CheckpointCounts): string => {
 		c.restored && `${c.restored} restored`,
 		c.missing && `${c.missing} missing`,
 	].filter(Boolean).join(', ');
-	return [signed, c.newAfter && `${c.newAfter} new after`].filter(Boolean).join(' · ');
+	return [signed, c.newAfter && `${c.newAfter} new after`, hiddenAfterText(c)].filter(Boolean).join(' · ');
 };
 
-/** "3 changes to signed history · 3 new after", or "no changes". */
+const hiddenAfterText = (c: CheckpointCounts): string =>
+	(c.hiddenAfter ? `${plural(c.hiddenAfter, 'hidden message', 'hidden messages')} after` : '');
+
+/** "3 changes to signed history · 3 new after · 1 hidden message after", or "no changes". */
 export const checkpointChangesLine = (c: CheckpointCounts): string => {
 	const parts = [];
 	if (c.signed) parts.push(`${plural(c.signed, 'change', 'changes')} to signed history`);
 	if (c.newAfter) parts.push(`${c.newAfter} new after`);
+	if (c.hiddenAfter) parts.push(hiddenAfterText(c));
 	return parts.join(' · ') || 'no changes';
 };
 

@@ -27,6 +27,7 @@ import {
 import { compareFeedOrder } from '@/lib/data/feedOrder';
 import { serialized } from '@/lib/data/serialized';
 import { loadPointer, savePointer, viewMoved, pointerDialogs, rememberPointerDialog } from '@/lib/data/checkpointAlerts';
+import { hiddenMessageLabel } from '@/lib/data/hiddenMessages';
 import { createDialogGate } from '@/lib/data/dialogGate';
 import { verifyReplicatedRow } from '@/lib/data/rowVerification';
 import { projectionReplacement, readAcceptedEvidence } from '@/lib/data/operationLifecycle';
@@ -92,6 +93,9 @@ export const useDialogsStore = defineStore('dialogs', () => {
     // Decrypted refs of a specific revision never change; cache by
     // (message_id, sign_hash). An edit produces a new sign_hash → new entry.
     const decryptedRefsCache = new Map();
+    // Whether the feed hides a message row: its label (hiddenMessages.ts) or
+    // 'shown', by the same (message_id, sign_hash); see hiddenLabelOf.
+    const hiddenLabelCache = new Map();
 
     // --- session fencing of reads ---
     // A key, and content decrypted with one, belongs to the session it was
@@ -110,6 +114,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
             senderMsgKeys.value = {};
             for (const key of Object.keys(peerKeyRowSigns)) delete peerKeyRowSigns[key];
             decryptedRefsCache.clear();
+            hiddenLabelCache.clear();
             firstRevisions.clear();
             noteIdentities.clear();
             for (const key of Object.keys(pendingKeys)) delete pendingKeys[key];
@@ -1665,6 +1670,7 @@ export const useDialogsStore = defineStore('dialogs', () => {
         noteIdentities.clear();
         for (const key of Object.keys(peerKeyRowSigns)) delete peerKeyRowSigns[key];
         decryptedRefsCache.clear();
+        hiddenLabelCache.clear();
         firstRevisions.clear();
         dialogGates.clear();
         ownSentMessageIds.clear();
@@ -2236,6 +2242,30 @@ export const useDialogsStore = defineStore('dialogs', () => {
     };
 
     /**
+     * The feed's label for a message row it shows no row for, else null
+     * (hiddenMessages.ts), judged on the entry the feed builds from it
+     * (Page_Chat): the gate's verdict as `_verify`, an invalid row with no
+     * content, a deleted one as deleted, the parts decrypted. The checkpoint
+     * comparison reaches here only with rows of its view state, which holds
+     * the gate's verified rows alone. Kept once decrypted and verified —
+     * a waiting verdict can still change.
+     */
+    const hiddenLabelOf = async (row) => {
+        if (!row || row.deleted_flag || !row.content_b64) return null;
+        sessionCaches(currentSessionToken());
+        const cacheKey = `${row.message_id}|${row.sign_hash}`;
+        const cached = hiddenLabelCache.get(cacheKey);
+        if (cached !== undefined) return cached === 'shown' ? null : cached;
+        const verdict = await admitMessageRow(row);
+        if (verdict.status === 'invalid') return null;
+        const decoded = await decryptMessageRow(row);
+        if (!decoded.decrypted) return null;
+        const label = hiddenMessageLabel({ parts: decoded.parts, _verify: verdict.status, isMine: decoded.isMine });
+        if (verdict.status === 'verified') hiddenLabelCache.set(cacheKey, label ?? 'shown');
+        return label;
+    };
+
+    /**
      * diffDialogCheckpoint hydrated for display: each change carries the
      * concrete before/after content (or attachment label) alongside the
      * revision hashes, plus the author for attribution.
@@ -2245,7 +2275,12 @@ export const useDialogsStore = defineStore('dialogs', () => {
      * revision of it — a late insert, an edit, a delete — is history changing
      * under the user's feet, detailed one by one. Ahead of it the dialog just
      * continues without limit, so new messages collapse into `futureAdded`
-     * (a count and the first id to jump to), never a list.
+     * (a count and the first id to jump to), never a list — except the ones
+     * the feed shows no row for (a gallery grant, a profile-photo update):
+     * each is named in `futureAdded.hidden` ({ messageId, senderHash, label }),
+     * as nothing in the feed would explain why the dialog moved. The first
+     * message an account writes into a dialog brings its gallery grant
+     * along, so a checkpoint signed in an empty dialog is followed by one.
      */
     const describeCheckpointDiff = async (peerHash, part, { pointerMessageId } = {}) => {
         const dialogHash = getDialogHash(peerHash);
@@ -2265,6 +2300,15 @@ export const useDialogsStore = defineStore('dialogs', () => {
         futureAdds.sort((a, b) => compareFeedOrder(a.messageId, 0, b.messageId, 0));
 
         const msgColl = getDialogCollections(dialogHash).messages;
+        const shownAfter = [];
+        const hiddenAfter = [];
+        for (const c of futureAdds) {
+            const row = msgColl.get(c.messageId) || null;
+            const label = await hiddenLabelOf(row);
+            if (label) hiddenAfter.push({ messageId: c.messageId, senderHash: row.sender_hash, label });
+            else shownAfter.push(c);
+        }
+
         const changes = [];
         for (const c of past) {
             const currentRow = msgColl.get(c.messageId) || null;
@@ -2279,12 +2323,14 @@ export const useDialogsStore = defineStore('dialogs', () => {
             } else if (c.type === 'MESSAGE_RESTORED') {
                 entry.newText = (await revisionPreview(dialogHash, c.newVersion)).text;
             }
+            // As the feed has the message now: a row it hides has nothing to jump to.
+            entry.hidden = await hiddenLabelOf(currentRow);
             changes.push(entry);
         }
         return {
             ...diff,
             changes,
-            futureAdded: { count: futureAdds.length, firstMessageId: futureAdds[0]?.messageId ?? null },
+            futureAdded: { count: shownAfter.length, firstMessageId: shownAfter[0]?.messageId ?? null, hidden: hiddenAfter },
         };
     };
 

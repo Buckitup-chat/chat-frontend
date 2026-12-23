@@ -24,7 +24,7 @@ const props = defineProps({
   createdAt: { type: Number, required: true },
   /** Hydrated PAST changes only: revisions of what the checkpoint attested. */
   changes: { type: Array, required: true },
-  /** New messages ahead of the pointer, collapsed: { count, firstMessageId }. */
+  /** New messages ahead of the pointer: { count, firstMessageId } collapsed, `hidden` named. */
   futureAdded: { type: Object, default: null },
 });
 const emit = defineEmits(['close', 'jump']);

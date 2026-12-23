@@ -10,6 +10,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { flushPromises, mount } from '@vue/test-utils';
 import { reactive } from 'vue';
 import { useBreakpoint } from '@/composables/useBreakpoint';
+import { HIDDEN_MESSAGE_LABEL } from '@/lib/data/hiddenMessages';
 
 const ME = 'u_' + 'a'.repeat(128);
 const MILO = 'u_' + 'b'.repeat(128);
@@ -67,7 +68,7 @@ const fakeDialogs = () => {
 		},
 		async describeCheckpointDiff(peerHash) {
 			const d = world.get(peerHash);
-			return { status: 'ok', changes: d.changes ?? [], futureAdded: d.futureAdded ?? { count: 0, firstMessageId: null } };
+			return { status: 'ok', changes: d.changes ?? [], futureAdded: d.futureAdded ?? { count: 0, firstMessageId: null, hidden: [] } };
 		},
 	});
 	return store;
@@ -119,7 +120,7 @@ const milo = () => world.set(MILO, {
 		{ type: 'MESSAGE_EDITED', messageId: 'dmsg_2', senderHash: MILO, oldText: 'The deposit is 200', newText: 'The deposit is 150' },
 		{ type: 'MESSAGE_DELETED', messageId: 'dmsg_3', senderHash: MILO, oldText: "I'll bring the keys on Friday" },
 	],
-	futureAdded: { count: 3, firstMessageId: 'dmsg_9' },
+	futureAdded: { count: 3, firstMessageId: 'dmsg_9', hidden: [] },
 });
 const olena = (extra = {}) => world.set(OLENA, { messageId: 'dmsg_cp_olena', createdAt: at(9, 3, 9, 12), changed: false, ...extra });
 const hub = () => world.set(HUB, { messageId: 'dmsg_cp_hub', createdAt: at(8, 28, 14, 40), changed: false });
@@ -187,6 +188,25 @@ describe('the Checkpoints screen', () => {
 		expect(push).toHaveBeenLastCalledWith({ name: 'chat', params: { address: MILO } });
 		await panel.find('.cd-change').trigger('click');
 		expect(push).toHaveBeenLastCalledWith({ name: 'chat', params: { address: MILO }, query: { checkpoint: 'dmsg_cp_milo' } });
+	});
+
+	// A checkpoint signed in an empty dialog is followed by this account's
+	// gallery grant: the dialog moved, and the screen says by what.
+	it('names a hidden message after the checkpoint in the row and the panel, with its sender', async () => {
+		world.set(OLENA, {
+			messageId: 'dmsg_cp_olena', createdAt: at(9, 3, 9, 12), changed: true,
+			futureAdded: { count: 0, firstMessageId: null, hidden: [{ messageId: 'dmsg_grant', senderHash: ME, label: HIDDEN_MESSAGE_LABEL.galleryAccess }] },
+		});
+		const w = render();
+		await settle();
+
+		expect(row(w, OLENA).text()).toContain('1 hidden message after');
+		const panel = w.find('[data-test="checkpoints-panel"]');
+		expect(panel.text()).toContain('3 Oct, 09:12 · 1 hidden message after');
+		const hidden = panel.find('[data-test="checkpoint-hidden-after"]');
+		expect(hidden.find('.cd-author').text()).toBe('Me');
+		expect(hidden.find('.cd-text').text()).toBe(HIDDEN_MESSAGE_LABEL.galleryAccess);
+		expect(panel.text()).not.toContain('Nothing changed.');
 	});
 
 	it('on a phone opens the dialog on its comparison instead', async () => {
