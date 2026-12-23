@@ -1,9 +1,9 @@
 // Messages the feed shows no row for: the gallery grant (the key to the
 // sender's profile photos), the review list key (the key to the reviews a
 // contact shares with their contacts, sent by pq-client's reviews module)
-// and a profile-photo update. One rule for both
-// readers — the feed hides them (ChatWindow), the checkpoint comparison
-// names them, since they still change what a checkpoint attested.
+// and a profile-photo update. One rule for both readers — the feed hides
+// them (ChatWindow), the checkpoint comparison names them, since they still
+// change what a checkpoint attested.
 import { isAvatarPart, isControlPart, type ContentPart } from '@buckitup/pq-client/content';
 
 /** A feed entry, as far as hiding it goes (Page_Chat builds these). */
@@ -35,8 +35,9 @@ export const HIDDEN_MESSAGE_LABEL = {
 /**
  * What a message the feed hides is, in words; null for one it shows. Key
  * deliveries alone (a gallery grant, a review list key) are never shown. A
- * profile-photo update is hidden once it can update the header — verified, still waiting on its history, or this account's
- * own — and shown while it cannot: blocked or invalid, deleted, or an own
+ * profile-photo update is hidden once it can update the header — verified,
+ * still waiting on its history, or this account's own — and shown while it
+ * cannot: blocked or invalid, deleted, or an own
  * send the server rejected, so the row explains itself.
  */
 export const hiddenMessageLabel = (msg: FeedMessage): string | null => {
