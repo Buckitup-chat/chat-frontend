@@ -138,6 +138,8 @@ beforeEach(async () => {
 	_setAcceptedSnapshotStorageForTests(memoryStore());
 });
 
+const vaultRows = async () => (await vaultStorage().keys()).filter((k) => k.startsWith('local-vault-'));
+
 const freshManager = () => {
 	EncryptionManagerPQ.instance = null;
 	return EncryptionManagerPQ.getInstance();
@@ -652,7 +654,6 @@ describe('restoring with the same passkey after the site data is cleared', () =>
 	describe('when the vault a failed restore made cannot be cleared', () => {
 		const LEFTOVER = 'pq-restore-leftover-';
 		const leftovers = async () => (await vaultStorage().keys()).filter((k) => k.startsWith(LEFTOVER)).map((k) => k.slice(LEFTOVER.length));
-		const vaultRows = async () => (await vaultStorage().keys()).filter((k) => k.startsWith('local-vault-'));
 		const vaultsStuck = () => {
 			failStorage('remove', 'local-vault-');
 			return () => vaultStorage().remove.mockRestore();
@@ -1227,7 +1228,6 @@ describe('the account list another writer shares', () => {
 	};
 	const addOtherAt = (op, prefix) => editListAt(op, prefix, (cards) => [...cards, OTHER]);
 	const withEntry = (userHash, patch) => (cards) => cards.map((c) => (c.user_hash === userHash ? { ...c, ...patch } : c));
-	const vaultRows = async () => (await vaultStorage().keys()).filter((k) => k.startsWith('local-vault-'));
 
 	it('keeps it, in the place and shape it was written, through a rename and a photo of the active account', async () => {
 		const { card } = await newAccount('Alice');
@@ -1421,12 +1421,12 @@ describe('the account list another writer shares', () => {
 		void navigator.locks.request('pq-restore', () => new Promise((resolve) => { releaseOther = resolve; }));
 		await vi.waitFor(() => expect(navigator.locks.held('pq-restore')).toBe(true));
 		const warn = vi.spyOn(console, 'warn');
-		setRegistryLockWait(100);
+		const wait = setRegistryLockWait(100);
 		try {
 			await em.updateOwnUserCardName('Alice Smith');
 			await em.deleteUserVault(carol.card.user_hash);
 		} finally {
-			setRegistryLockWait(10_000);
+			setRegistryLockWait(wait);
 			releaseOther?.();
 		}
 		expect((await listed()).map((c) => [c.user_hash, c.name])).toEqual([[alice.card.user_hash, 'Alice Smith']]);

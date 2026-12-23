@@ -66,6 +66,7 @@ import { getAccepted } from '@/lib/data/acceptedSnapshot';
 import { verifyReplicatedRow } from '@/lib/data/rowVerification';
 import { getVerifiedSignPkey } from '@/lib/data/cardRegistry';
 import { SessionFencedError, pinActiveSession, assertSessionUnchanged } from '@/lib/data/sessionGuard';
+import { serialized } from '@/lib/data/serialized';
 import { wireBool } from '@buckitup/pq-client/schema';
 import { obtainGalleryMapping, initialGalleryMapping } from '@/lib/avatars/galleryMapping';
 import { setStorageJsonCodec, NOTES_LIVE_WAIT_MS, mergeJsonPatch, stripPatchDirectives } from '@/lib/data/storageIntent';
@@ -168,18 +169,18 @@ const afterFailedRestore = (entry, vaultId, mark) => (mark?.userHash != null && 
 // 'pq-restore' Web Lock across tabs where there is one (#changeRegistry),
 // and in this queue always — a page without Web Locks (an insecure
 // context, such as a node served over plain HTTP) has only this.
-let registryQueue = Promise.resolve();
-const inRegistryQueue = (run) => {
-  const next = registryQueue.then(run, run);
-  registryQueue = next.catch(() => {});
-  return next;
-};
+const registryQueue = new Map();
+const inRegistryQueue = (run) => serialized(registryQueue, REGISTRY_KEY, run);
 
 // How long a write of the account list made outside the restore lock waits
 // for it; then it is made without it, as it was before the lock was taken.
 let registryLockWaitMs = 10_000;
 /** @param {number} ms */
-export const _setRegistryLockWaitForTests = (ms) => { registryLockWaitMs = ms; };
+export const _setRegistryLockWaitForTests = (ms) => {
+  const previous = registryLockWaitMs;
+  registryLockWaitMs = ms;
+  return previous;
+};
 
 // `run` under 'pq-restore' when the lock is had within registryLockWaitMs;
 // without it when there are no Web Locks, the request is refused, or the
@@ -193,7 +194,6 @@ const withRestoreLockIfAvailable = async (run) => {
   try {
     return await locks.request('pq-restore', { signal: waited.signal }, () => {
       granted = true;
-      clearTimeout(timer);
       return run();
     });
   } catch (e) {
