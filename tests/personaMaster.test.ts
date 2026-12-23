@@ -89,7 +89,10 @@ beforeEach(() => {
 		return undefined;
 	};
 });
-afterEach(() => stopAll());
+afterEach(() => {
+	vi.useRealTimers();
+	return stopAll();
+});
 
 
 // Loaded once the harness has set the browser globals up.
@@ -413,6 +416,8 @@ describe('Alice\'s keyring copy and a v1 and a v2 persona at the same index', ()
 		} finally {
 			vi.useRealTimers();
 		}
+		// the server holds the phone's row, newer than the lost one
+		expect(Number(server.table('user_storage').get(keyringRow)?.owner_timestamp)).toBeGreaterThan(lostAt);
 		// this device signs Alice in again: her copy restores both personas, the v2 one despite the record at index 0
 		await restart(A);
 		await A.app.store.login(A.hash);
@@ -420,6 +425,9 @@ describe('Alice\'s keyring copy and a v1 and a v2 persona at the same index', ()
 		const entries = await keyringEntries();
 		expect(entries[v2]?.persona).toEqual({ index: 0, version: 2 });
 	});
+
+	// docs/backlog.md item 10: with the phone's row older than the lost one, the write-back is planned again forever.
+	it.todo('restores the v2 persona when the other device\'s row is older than the one the server lost');
 });
 
 describe('a nested persona offered as the master', () => {

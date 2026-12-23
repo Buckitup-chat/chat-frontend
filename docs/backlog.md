@@ -95,8 +95,9 @@ Origin: caused by 9865945 (PR #160); found by CI on main (e4548c3).
 
 Kind: bug.
 
-**What.** A device writes its keyring (any jsonPatch write to a `user_storage`
-slot) several times in quick succession. Each row is stamped "last + 1"
+**What.** A device writes its keyring slot (the only `user_storage` slot whose
+writes are planned against the latest row, `planAgainstLatest`) several times
+in quick succession. Each row is stamped "last + 1"
 (`nextOwnerTimestamp`), so the latest one runs a second or more ahead of the
 wall clock. The server then loses that row, and another device of the same
 account writes the slot again. That device has no memory of the lost row and
@@ -105,12 +106,13 @@ stamps its row with the plain clock, which is older than the lost one.
 The first device's next write then never lands:
 
 - `decideStorageBase` (`src/lib/data/storageIntent.ts`) takes the freshest of
-  the server's verified latest row and this device's accepted snapshot of the
-  slot. The snapshot holds the lost row, whose timestamp is higher, so the write
+  the server's verified latest row, this device's accepted snapshot of the
+  slot and its freshest pending outbox or intent row of the slot. The snapshot holds the lost row, whose timestamp is higher, so the write
   is built on it.
 - `requirePatchRowCurrent` (`src/lib/data/ingest.ts`) sees that the write's
-  parent is not the server's latest row and plans it again through
-  `replanPatchWrites`, which asks `decideStorageBase` and gets the same base.
+  parent is not the server's latest row and puts it back into a waiting intent
+  (`replanPatchWrites`); materializing that intent asks `decideStorageBase`
+  again and gets the same base.
   The write stays pending; the keyring copy never settles.
 
 **Why the obvious fix is unsafe.** "Always build on the server's verified latest
@@ -130,4 +132,6 @@ newer one is still in flight.
 **Coverage.** `tests/personaMaster.test.ts` ("restores the v2 persona from her
 copy while the server records the v1 one's move at that index") stamps the
 other device's row newer than the lost one, so the restore scenario is
-deterministic. It does not cover this loop; a fix comes with its own test.
+deterministic. The loop itself is the `it.todo` next to it; a fix turns that
+into a test. A fix must also keep a pending row built on the lost revision from
+winning, not only the accepted snapshot.
