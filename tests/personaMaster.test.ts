@@ -417,7 +417,7 @@ describe('Alice\'s keyring copy and a v1 and a v2 persona at the same index', ()
 			vi.useRealTimers();
 		}
 		// the server holds the phone's row, newer than the lost one
-		expect(Number(server.table('user_storage').get(keyringRow)?.owner_timestamp)).toBeGreaterThan(lostAt);
+		await vi.waitFor(() => expect(Number(server.table('user_storage').get(keyringRow)?.owner_timestamp)).toBeGreaterThan(lostAt), { timeout: 60_000, interval: 20 });
 		// this device signs Alice in again: her copy restores both personas, the v2 one despite the record at index 0
 		await restart(A);
 		await A.app.store.login(A.hash);

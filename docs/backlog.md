@@ -95,11 +95,11 @@ Origin: caused by 9865945 (PR #160); found by CI on main (e4548c3).
 
 Kind: bug.
 
-**What.** A device writes its keyring slot (the only `user_storage` slot whose
-writes are planned against the latest row, `planAgainstLatest`) several times
-in quick succession. Each row is stamped "last + 1" (`nextOwnerTimestamp`),
-so the latest one runs a second or more ahead of the
-wall clock. The server then loses that row, and another device of the same
+**What.** A device writes its keyring slot (a `jsonPatch` write planned
+against the latest row, `planAgainstLatest`) several times in quick
+succession. Each row is stamped "last + 1" (`nextOwnerTimestamp`), so the
+latest one runs a second or more ahead of the wall clock. The server then
+loses that row, and another device of the same
 account writes the slot again. That device has no memory of the lost row and
 stamps its row with the plain clock, which is older than the lost one.
 
@@ -134,4 +134,6 @@ copy while the server records the v1 one's move at that index") stamps the
 other device's row newer than the lost one, so the restore scenario is
 deterministic. The loop itself is the `it.todo` next to it; a fix turns that
 into a test. A fix must also keep a pending row built on the lost revision from
-winning, not only the accepted snapshot.
+winning, not only the accepted snapshot. Notes-list writes are planned again
+the same way (`requireNotesRowCurrent`, `replanNotesWrites`); whether they can
+loop on a lost row is not checked yet, and a fix checks them too.
