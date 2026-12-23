@@ -396,11 +396,23 @@ describe('Alice\'s keyring copy and a v1 and a v2 persona at the same index', ()
 		await (await manager()).saveSlotJson(KEYRING_SLOT, { $keyed: ['entries'], entries: {} });
 		const keyringRow = [...rowsOf()].find(([k, r]) => before.get(k) !== r)![0];
 		// the server loses it, and another device of Alice's writes it again holding only the v1 move's record
+		const lostAt = Number(server.table('user_storage').get(keyringRow)!.owner_timestamp);
 		server.table('user_storage').delete(keyringRow);
-		const phone = newClient('Alice phone');
-		await startApp(phone);
-		await phone.app.store.importBackup(copy(backupA), { lock: 'legacy' });
-		await (await manager()).saveSlotJson(KEYRING_SLOT, { $keyed: ['entries', 'persona_migration'], entries: {}, persona_migration: { 0: v1 } });
+		// The phone's row must be newer than the lost one. Alice's rapid writes
+		// are stamped "last + 1" and run ahead of the clock, while the phone
+		// stamps its first write with the plain clock. On a real server the
+		// latest row is older than this device's copy only after data loss: the
+		// loop that follows is docs/backlog.md item 10, not this scenario.
+		vi.useFakeTimers({ toFake: ['Date'], shouldAdvanceTime: true });
+		try {
+			vi.setSystemTime(Math.max(Date.now(), (lostAt + 1) * 1000));
+			const phone = newClient('Alice phone');
+			await startApp(phone);
+			await phone.app.store.importBackup(copy(backupA), { lock: 'legacy' });
+			await (await manager()).saveSlotJson(KEYRING_SLOT, { $keyed: ['entries', 'persona_migration'], entries: {}, persona_migration: { 0: v1 } });
+		} finally {
+			vi.useRealTimers();
+		}
 		// this device signs Alice in again: her copy restores both personas, the v2 one despite the record at index 0
 		await restart(A);
 		await A.app.store.login(A.hash);

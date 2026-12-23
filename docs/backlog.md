@@ -86,3 +86,48 @@ external review.
 - Bounded-concurrency transport for the outbox — in the backlog with
   preconditions (ADR §7.2): metrics for the bottleneck, global accounting of
   429/Retry-After, and the batch contract for /ingest_each.
+
+---
+
+## 10. A keyring write re-planned forever after the server loses the slot's row
+
+Origin: caused by 9865945 (PR #160); found by CI on main (e4548c3).
+
+Kind: bug.
+
+**What.** A device writes its keyring (any jsonPatch write to a `user_storage`
+slot) several times in quick succession. Each row is stamped "last + 1"
+(`nextOwnerTimestamp`), so the latest one runs a second or more ahead of the
+wall clock. The server then loses that row, and another device of the same
+account writes the slot again. That device has no memory of the lost row and
+stamps its row with the plain clock, which is older than the lost one.
+
+The first device's next write then never lands:
+
+- `decideStorageBase` (`src/lib/data/storageIntent.ts`) takes the freshest of
+  the server's verified latest row and this device's accepted snapshot of the
+  slot. The snapshot holds the lost row, whose timestamp is higher, so the write
+  is built on it.
+- `requirePatchRowCurrent` (`src/lib/data/ingest.ts`) sees that the write's
+  parent is not the server's latest row and plans it again through
+  `replanPatchWrites`, which asks `decideStorageBase` and gets the same base.
+  The write stays pending; the keyring copy never settles.
+
+**Why the obvious fix is unsafe.** "Always build on the server's verified latest
+row" breaks the normal case. Account-storage writes are confirmed on
+`'accepted'` (`writeContracts.ts`), not on shape visibility, so for a short while
+after a write the accepted snapshot is legitimately newer than the synced view.
+Building on the synced row then would drop this device's own accepted write.
+The current data cannot tell "the shape has not caught up yet" from "the server
+lost the row".
+
+**What a fix needs.** New state that tells the two apart, for example: record
+when each accepted snapshot was accepted, and when the session's synced view of
+the slot went live (or the shape offset it reached). An accepted snapshot older
+than a live view that does not contain it was lost and is no longer a base; a
+newer one is still in flight.
+
+**Coverage.** `tests/personaMaster.test.ts` ("restores the v2 persona from her
+copy while the server records the v1 one's move at that index") stamps the
+other device's row newer than the lost one, so the restore scenario is
+deterministic. It does not cover this loop; a fix comes with its own test.
