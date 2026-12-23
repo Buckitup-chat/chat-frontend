@@ -40,6 +40,30 @@ const devRelay = (mode) => {
 	return { urls: env.HANDSHAKE_TURN_URL, username: env.HANDSHAKE_TURN_USER ?? '', credential: env.HANDSHAKE_TURN_PASS ?? '' };
 };
 
+// WALC injects its non-ESM bundle (the passkey code's libsodium) at the site
+// root, whatever `base` is. Under /app/ that address is outside the
+// precache: offline the script fails, `sodium` is undefined and the app
+// never mounts. The bundle is in the build under `base` too — point at it.
+const walcBundleUnderBase = () => {
+	let base = '/';
+	return {
+		name: 'walc-bundle-under-base',
+		configResolved: (config) => { base = config.base; },
+		transformIndexHtml: {
+			order: 'post',
+			handler: (html) => {
+				const out = html.replace('src="/walc-external-bundle.js"', `src="${base}walc-external-bundle.js"`);
+				// A WALC release that writes the tag differently must fail the
+				// build, not quietly bring the offline breakage back.
+				if (!out.includes(`src="${base}walc-external-bundle.js"`)) {
+					throw new Error('walc-bundle-under-base: the WALC script tag was not found in index.html');
+				}
+				return out;
+			},
+		},
+	};
+};
+
 export default defineConfig(({ command, mode }) => {
 	const isDev = command !== 'build'
 
@@ -57,6 +81,7 @@ export default defineConfig(({ command, mode }) => {
 			topLevelAwait(),
 			wasm(),
 			WALC(),
+			walcBundleUnderBase(),
 			nodePolyfills({
 				// To add only specific polyfills, add them here. If no option is passed, adds all polyfills
 				include: [

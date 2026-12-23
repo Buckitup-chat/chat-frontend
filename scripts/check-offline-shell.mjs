@@ -52,6 +52,30 @@ const check = (label, ok, detail = '') => {
 	console.log(`${ok ? 'ok  ' : 'FAIL'} ${label}${detail ? ` — ${detail}` : ''}`);
 	if (!ok) failed = true;
 };
+// The shell's markup alone is not the app: a script that fails offline leaves
+// an empty #app behind, so a page counts only once the app has mounted into it.
+// Problems are collected from the start of a navigation until shortly after
+// the mount: uncaught errors, and app files under the base that failed to
+// load — a lazy chunk missing from the precache surfaces only as that. The
+// API is on another origin in a build. Requests the navigation itself
+// cancels on the previous document (ERR_ABORTED) are not failures.
+let problems = [];
+page.on('pageerror', (e) => problems.push(e.stack?.split('\n').slice(0, 2).join(' ') ?? e.message));
+page.on('requestfailed', (r) => {
+	const { origin: from, pathname } = new URL(r.url());
+	const error = r.failure()?.errorText;
+	if (from === origin && pathname.startsWith(BASE) && error !== 'net::ERR_ABORTED') problems.push(`${pathname}: ${error}`);
+});
+const loadsApp = async (navigate) => {
+	problems = [];
+	const navError = await navigate().then(() => null, (e) => e.message.split('\n')[0]);
+	const mounted = !navError && await page
+		.waitForFunction(() => document.querySelector('#app')?.childElementCount > 0, null, { timeout: 15_000 })
+		.then(() => true, () => false);
+	if (mounted) await page.waitForTimeout(1_000);
+	const detail = [navError, !navError && !mounted && 'nothing mounted into #app', ...problems].filter(Boolean).join('; ');
+	return { ok: mounted && !problems.length, detail };
+};
 
 try {
 	await page.goto(`${origin}/`, NAV);
@@ -76,13 +100,12 @@ try {
 	await page.waitForFunction((base) => location.pathname !== base, BASE, { timeout: 15_000 }).catch(() => {});
 	const appPath = new URL(page.url()).pathname;
 	await context.setOffline(true);
-	const reloaded = await page.reload(NAV).then(() => true, () => false);
-	check(`offline, a reload of the page the app is on (${appPath}) keeps the app`, reloaded && (await page.locator('#app').count()) === 1);
+	const kept = await loadsApp(() => page.reload(NAV));
+	check(`offline, a reload of the page the app is on (${appPath}) keeps the app`, kept.ok, kept.detail);
 
 	for (const route of ['account/info', 'chats', 'chat/u_example']) {
-		const response = await page.goto(`${origin}${BASE}${route}`, NAV).catch((e) => e);
-		const loaded = !(response instanceof Error) && (await page.locator('#app').count()) === 1;
-		check(`offline, ${BASE}${route} loads from the service worker`, loaded, response instanceof Error ? response.message.split('\n')[0] : '');
+		const loaded = await loadsApp(() => page.goto(`${origin}${BASE}${route}`, NAV));
+		check(`offline, ${BASE}${route} loads from the service worker`, loaded.ok, loaded.detail);
 	}
 } finally {
 	await browser.close();
