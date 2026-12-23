@@ -97,8 +97,8 @@ Kind: bug.
 
 **What.** A device writes its keyring slot (the only `user_storage` slot whose
 writes are planned against the latest row, `planAgainstLatest`) several times
-in quick succession. Each row is stamped "last + 1"
-(`nextOwnerTimestamp`), so the latest one runs a second or more ahead of the
+in quick succession. Each row is stamped "last + 1" (`nextOwnerTimestamp`),
+so the latest one runs a second or more ahead of the
 wall clock. The server then loses that row, and another device of the same
 account writes the slot again. That device has no memory of the lost row and
 stamps its row with the plain clock, which is older than the lost one.
@@ -107,8 +107,8 @@ The first device's next write then never lands:
 
 - `decideStorageBase` (`src/lib/data/storageIntent.ts`) takes the freshest of
   the server's verified latest row, this device's accepted snapshot of the
-  slot and its freshest pending outbox or intent row of the slot. The snapshot holds the lost row, whose timestamp is higher, so the write
-  is built on it.
+  slot and its freshest pending outbox or intent row of the slot. The snapshot
+  holds the lost row, whose timestamp is higher, so the write is built on it.
 - `requirePatchRowCurrent` (`src/lib/data/ingest.ts`) sees that the write's
   parent is not the server's latest row and puts it back into a waiting intent
   (`replanPatchWrites`); materializing that intent asks `decideStorageBase`
