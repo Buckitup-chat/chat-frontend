@@ -21,7 +21,7 @@ const isReviewListKeyPart = (part: ContentPart): boolean =>
 	part.kind === 'review_list_key' || (part.kind === 'unknown' && part.type === 'review_list_key');
 
 /** A key delivery the feed shows no row for. */
-const isKeyPart = (part: ContentPart): boolean => isControlPart(part) || isReviewListKeyPart(part);
+const isKeyDeliveryPart = (part: ContentPart): boolean => isControlPart(part) || isReviewListKeyPart(part);
 
 const only = (parts: ContentPart[], pred: (part: ContentPart) => boolean): boolean => parts.length > 0 && parts.every(pred);
 
@@ -34,21 +34,24 @@ export const HIDDEN_MESSAGE_LABEL = {
 
 /**
  * What a message the feed hides is, in words; null for one it shows. Key
- * deliveries alone (a gallery grant, a review list key) are never shown. A
- * profile-photo update is hidden once it can update the header — verified,
- * still waiting on its history, or this account's own — and shown while it
- * cannot: blocked or invalid, deleted, or an own
- * send the server rejected, so the row explains itself.
+ * deliveries alone (a gallery grant, a review list key, or both) are never
+ * shown. A profile-photo update is hidden once it can update the header —
+ * verified, still waiting on its history, or this account's own — and shown
+ * while it cannot: blocked or invalid, deleted, or an own send the server
+ * rejected, so the row explains itself. Key deliveries riding along do not
+ * change either rule.
  */
 export const hiddenMessageLabel = (msg: FeedMessage): string | null => {
 	const parts = msg.parts || [];
-	if (only(parts, isKeyPart)) {
-		if (parts.every(isControlPart)) return HIDDEN_MESSAGE_LABEL.galleryAccess;
-		return parts.some(isControlPart) ? HIDDEN_MESSAGE_LABEL.accessKeys : HIDDEN_MESSAGE_LABEL.reviewListKey;
+	if (only(parts, isKeyDeliveryPart)) {
+		const grant = parts.some(isControlPart);
+		const reviews = parts.some(isReviewListKeyPart);
+		if (grant && reviews) return HIDDEN_MESSAGE_LABEL.accessKeys;
+		return grant ? HIDDEN_MESSAGE_LABEL.galleryAccess : HIDDEN_MESSAGE_LABEL.reviewListKey;
 	}
 	const canUpdateHeader = !msg._deleted && msg._syncStatus !== 'error'
 		&& (msg._verify === 'verified' || msg._verify === 'waiting' || !!msg.isMine);
-	if (canUpdateHeader && only(parts, (part) => isAvatarPart(part) || isKeyPart(part))) return HIDDEN_MESSAGE_LABEL.photoUpdate;
+	if (canUpdateHeader && only(parts, (part) => isAvatarPart(part) || isKeyDeliveryPart(part))) return HIDDEN_MESSAGE_LABEL.photoUpdate;
 	return null;
 };
 

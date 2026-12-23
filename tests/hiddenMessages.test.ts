@@ -45,6 +45,10 @@ describe('hidden messages', () => {
 
 	it('a message mixing key deliveries, or keys with a photo update, is hidden', () => {
 		expect(hiddenMessageLabel(peers([GRANT, reviewKey]))).toBe('Hidden message: access to profile photos and reviews');
+		for (const over of [{ _verify: 'blocked' }, { isMine: true, _syncStatus: 'error' }]) {
+			expect(isHiddenInFeed(peers([GRANT, reviewKey], over))).toBe(true);
+			expect(isHiddenInFeed(peers([removed, reviewKey], over))).toBe(false);
+		}
 		expect(hiddenMessageLabel(peers([removed, reviewKey]))).toBe('Hidden message: profile photo update');
 	});
 });
