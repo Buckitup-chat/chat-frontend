@@ -91,6 +91,7 @@ const memoryStore = () => ({
 
 let EncryptionManagerPQ;
 let setRegistryLockWait;
+let afterFailedRestore;
 let vaultStorage;
 
 beforeAll(async () => {
@@ -115,7 +116,7 @@ beforeAll(async () => {
 		configurable: true,
 		value: { credentials: { create: route('create'), get: route('get') } },
 	});
-	({ EncryptionManagerPQ, _setRegistryLockWaitForTests: setRegistryLockWait } = await import('@/libs/EncryptionManagerPQ'));
+	({ EncryptionManagerPQ, _setRegistryLockWaitForTests: setRegistryLockWait, _afterFailedRestoreForTests: afterFailedRestore } = await import('@/libs/EncryptionManagerPQ'));
 	({ vaultStorage } = await import('@/libs/accountVault'));
 });
 
@@ -1468,5 +1469,98 @@ describe('the account list another writer shares', () => {
 		expect(await listed()).toEqual([expect.objectContaining({ user_hash: card.user_hash, vaultId: 'vault-set-elsewhere' })]);
 		expect(await vaultRows()).toEqual([`local-vault-${card.vaultId}`]);
 		expect((await vaultStorage().keys()).filter((k) => k.startsWith('pq-passkey-rotation-'))).toEqual([]);
+	});
+
+	// A rename in this tab while its passkey change holds 'pq-restore': the
+	// rename waits for the lock outside this tab's queue of writes, so the
+	// change's own write, which has the lock, goes ahead of it.
+	it('a write that waits for the lock this tab\'s passkey change holds does not hold up that change', async () => {
+		const { card } = await newAccount('Alice');
+		const em = freshManager();
+		await em.login(card.user_hash);
+		const warn = vi.spyOn(console, 'warn');
+		let renamed = null;
+		const store = vaultStorage();
+		const realSet = store.set.bind(store);
+		vi.spyOn(store, 'set').mockImplementation(async (key, value) => {
+			if (!renamed && key.startsWith('pq-passkey-rotation-')) {
+				const waiting = new Promise((resolve) => { lockRequested = resolve; });
+				renamed = em.updateOwnUserCardName('Alice Smith');
+				await waiting;
+			}
+			return realSet(key, value);
+		});
+		const wait = setRegistryLockWait(1_500);
+		let rotated;
+		try {
+			({ card: rotated } = await em.rotateVaultPasskey());
+			await renamed;
+		} finally {
+			setRegistryLockWait(wait);
+		}
+		expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('without the restore lock'), expect.anything());
+		expect(await listed()).toEqual([expect.objectContaining({ name: 'Alice Smith', vaultId: rotated.vaultId })]);
+	});
+
+	// A rename that cannot have the lock is written without it, while this
+	// tab's passkey change holds it: the two writes still go one at a time.
+	it('a write made without the lock and this tab\'s passkey change, which holds it, do not interleave: both stay', async () => {
+		const { card } = await newAccount('Alice');
+		const em = freshManager();
+		await em.login(card.user_hash);
+		const granting = navigator.locks;
+		let refuse = false;
+		Object.defineProperty(navigator, 'locks', {
+			configurable: true,
+			value: { request: (name, ...rest) => (refuse && name === 'pq-restore' ? Promise.reject(new DOMException('refused', 'SecurityError')) : granting.request(name, ...rest)) },
+		});
+		// The rename's write of the list waits until another write reads the
+		// list (or 100 ms pass): reading it meanwhile, that one reads what the
+		// rename replaces.
+		const store = vaultStorage();
+		const realGet = store.get.bind(store);
+		const realSet = store.set.bind(store);
+		let renamed = null;
+		let renameWriting;
+		const atRenameWrite = new Promise((resolve) => { renameWriting = resolve; });
+		let releaseRename = null;
+		vi.spyOn(store, 'get').mockImplementation(async (key) => {
+			if (key === REGISTRY) releaseRename?.();
+			return realGet(key);
+		});
+		vi.spyOn(store, 'set').mockImplementation(async (key, value) => {
+			if (!renamed && key.startsWith('pq-passkey-rotation-')) {
+				refuse = true;
+				renamed = em.updateOwnUserCardName('Alice Smith');
+				await atRenameWrite;
+			} else if (renamed && !releaseRename && key === REGISTRY) {
+				await new Promise((resolve) => {
+					releaseRename = resolve;
+					renameWriting();
+					setTimeout(resolve, 100);
+				});
+			}
+			return realSet(key, value);
+		});
+		const { card: rotated } = await em.rotateVaultPasskey();
+		await renamed;
+		expect(await listed()).toEqual([expect.objectContaining({ name: 'Alice Smith', vaultId: rotated.vaultId })]);
+	});
+});
+
+describe('the entry a failed restore leaves', () => {
+	const mark = { userHash: 'u_alice', replacedCard: { user_hash: 'u_alice', vaultId: 'vault-before', name: 'Alice' } };
+
+	it('is the one of that user and that vault: it becomes the entry it replaced', () => {
+		expect(afterFailedRestore({ user_hash: 'u_alice', vaultId: 'vault-restored' }, 'vault-restored', mark)).toBe(mark.replacedCard);
+		expect(afterFailedRestore({ user_hash: 'u_alice', vaultId: 'vault-restored' }, 'vault-restored', { userHash: 'u_alice' })).toBeNull();
+	});
+
+	it('is no entry when the restore names no vault, nor one of another vault or user', () => {
+		const entries = [{ user_hash: 'u_alice', vaultId: 'vault-other' }, { user_hash: 'u_alice' }, { user_hash: 'u_bob', vaultId: 'vault-restored' }];
+		for (const vaultId of [undefined, null]) {
+			for (const entry of entries) expect(afterFailedRestore(entry, vaultId, mark)).toBe(entry);
+		}
+		for (const entry of entries) expect(afterFailedRestore(entry, 'vault-restored', mark)).toBe(entry);
 	});
 });

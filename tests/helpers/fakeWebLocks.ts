@@ -14,6 +14,9 @@ export interface FakeLockOptions {
 	onRequest?: (name: string) => void;
 }
 
+// What the browser rejects an aborted lock request with: the signal's reason, or an AbortError.
+const abortReason = (signal: AbortSignal) => signal.reason ?? new DOMException('The lock request was aborted', 'AbortError');
+
 export function makeFakeLockManager({ waitLimitMs, onRequest }: FakeLockOptions = {}): FakeLockManager {
 	const tails = new Map<string, Promise<void>>();
 	const holders = new Map<string, number>();
@@ -34,7 +37,7 @@ export function makeFakeLockManager({ waitLimitMs, onRequest }: FakeLockOptions 
 		let onAbort: (() => void) | undefined;
 		if (signal) {
 			stops.push(new Promise<never>((_, reject) => {
-				onAbort = () => reject(new DOMException('The lock request was aborted', 'AbortError'));
+				onAbort = () => reject(abortReason(signal));
 				if (signal.aborted) onAbort();
 				else signal.addEventListener('abort', onAbort, { once: true });
 			}));
@@ -52,6 +55,8 @@ export function makeFakeLockManager({ waitLimitMs, onRequest }: FakeLockOptions 
 			const options = (hasOptions ? optionsOrCallback : {}) as { ifAvailable?: boolean; signal?: AbortSignal };
 			const callback = (hasOptions ? maybeCallback : optionsOrCallback) as LockCallback;
 			onRequest?.(name);
+			// Refused before it queues, the lock free or not.
+			if (options.signal?.aborted) throw abortReason(options.signal);
 			if (options.ifAvailable && tails.has(name)) return callback(null);
 			const previous = tails.get(name) ?? Promise.resolve();
 			let release!: () => void;

@@ -152,18 +152,24 @@ const removeEntry = (cards, userHash, { ifVaultId } = {}) => {
 const mapEntries = async (cards, fn) => {
   const next = [];
   for (const entry of cards) {
-    const mapped = isRecord(entry) ? await fn(entry) : entry;
-    if (mapped || !isRecord(entry)) next.push(mapped);
+    if (!isRecord(entry)) {
+      next.push(entry);
+      continue;
+    }
+    const mapped = await fn(entry);
+    if (mapped) next.push(mapped);
   }
   return next.length === cards.length && next.every((entry, i) => entry === cards[i]) ? cards : next;
 };
 
 // An entry once restore `mark` ({ userHash, replacedCard }) of vault
 // `vaultId` has failed: the restore's entry goes, or becomes the one it
-// replaced; any other entry stays as it is.
-const afterFailedRestore = (entry, vaultId, mark) => (mark?.userHash != null && isEntryOf(entry, mark.userHash, vaultId)
+// replaced; any other entry stays as it is. Only an entry of that user and
+// that vault is the restore's: with no vault ID, none is.
+const afterFailedRestore = (entry, vaultId, mark) => (vaultId != null && mark?.userHash != null && isEntryOf(entry, mark.userHash, vaultId)
   ? (mark.replacedCard ?? null)
   : entry);
+export { afterFailedRestore as _afterFailedRestoreForTests };
 
 // Writes of the account list in this tab, one at a time: under the
 // 'pq-restore' Web Lock across tabs where there is one (#changeRegistry),
@@ -174,7 +180,10 @@ const inRegistryQueue = (run) => serialized(registryQueue, REGISTRY_KEY, run);
 
 // How long a write of the account list made outside the restore lock waits
 // for it; then it is made without it, as it was before the lock was taken.
-let registryLockWaitMs = 10_000;
+// The lock is held through a passkey prompt or a vault copy (passkey change,
+// master change, restore), which can take a while: this bounds a lock that
+// is lost or stuck, not a slow prompt, so it is well above one.
+let registryLockWaitMs = 60_000;
 /** @param {number} ms */
 export const _setRegistryLockWaitForTests = (ms) => {
   const previous = registryLockWaitMs;
@@ -194,6 +203,7 @@ const withRestoreLockIfAvailable = async (run) => {
   try {
     return await locks.request('pq-restore', { signal: waited.signal }, () => {
       granted = true;
+      clearTimeout(timer);
       return run();
     });
   } catch (e) {
@@ -653,7 +663,7 @@ export class EncryptionManagerPQ extends EventTarget {
 
   async #clearPasskeyRotations() {
     const keys = await this.#rawStore.keys();
-    const registry = (await this.#readRegistry()).filter(isRecord);
+    const registry = await this.#readEntries();
     let remaining = 0;
     for (const key of keys.filter((value) => value.startsWith(PASSKEY_ROTATION_PREFIX))) {
       const marker = await this.#rawStore.get(key);
@@ -752,7 +762,7 @@ export class EncryptionManagerPQ extends EventTarget {
 
   async #clearMasterSwitches() {
     const keys = await this.#rawStore.keys();
-    const registry = (await this.#readRegistry()).filter(isRecord);
+    const registry = await this.#readEntries();
     let remaining = 0;
     for (const key of keys.filter((value) => value.startsWith(MASTER_SWITCH_PREFIX))) {
       const marker = await this.#rawStore.get(key);
@@ -3920,6 +3930,11 @@ export class EncryptionManagerPQ extends EventTarget {
     return Array.isArray(stored) ? stored : [];
   }
 
+  // The entries of the account list as stored, without its garbled items.
+  async #readEntries() {
+    return (await this.#readRegistry()).filter(isRecord);
+  }
+
   async #loadLocalUserCards() {
     try {
       this.#localUserCards = await this.#withoutFailedRestores(await this.#readRegistry());
@@ -3947,8 +3962,8 @@ export class EncryptionManagerPQ extends EventTarget {
     return card.vaultId ? afterFailedRestore(card, card.vaultId, await this.#failedRestoreMark(card.vaultId)) : card;
   }
 
-  #withoutFailedRestores(cards) {
-    return mapEntries(cards.filter(isRecord), (card) => this.#shownCard(card));
+  async #withoutFailedRestores(cards) {
+    return (await mapEntries(cards, (card) => this.#shownCard(card))).filter(isRecord);
   }
 
   // `cards` with the entries of `userHash` as the list shows them: an edit
