@@ -529,10 +529,11 @@ export class EncryptionManagerPQ extends EventTarget {
     const owner = this.#currentUserHash;
     const idx = this.#localUserCards.findIndex((card) => card.user_hash === owner);
     if (idx !== -1 && this.#activeCard?.user_hash !== owner) {
-      this.#localUserCards[idx] = { ...this.#localUserCards[idx], ...change };
-      await this.#saveLocalUserCards();
+      const edited = { ...this.#localUserCards[idx], ...change };
+      await this.#changeRegistryOrKeep((cards) => this.#updateRegistryCard(cards, owner, (card) => ({ ...card, ...change })));
       assertCurrent();
-      return this.#localUserCards[idx];
+      // Removed meanwhile by another writer: the edit holds for this session.
+      return this.#localUserCards.find((card) => card.user_hash === owner) ?? edited;
     }
     if (!owner || this.#activeCard?.user_hash !== owner) throw new Error('User not found in local identities');
     this.#activeCard = { ...this.#activeCard, ...change };
@@ -622,10 +623,8 @@ export class EncryptionManagerPQ extends EventTarget {
       if (!current()) throw new SessionFencedError('The account changed while copying its vault.');
       await this.#rawStore.set(`pq-vault-owner-${newVaultId}`, userHash);
       const updatedCard = { ...card, vaultId: newVaultId, vaultLock: 'prf' };
-      const cards = this.#localUserCards.map((entry) => entry.user_hash === userHash ? updatedCard : entry);
-      await this.#rawStore.set('pq-vaults-registry', cards);
+      await this.#changeRegistry((cards) => cards.map((entry) => entry.user_hash === userHash ? updatedCard : entry), { locked: true });
       committed = true;
-      this.#localUserCards = cards;
       this.#currentVault = newVault;
       this.#loginPasskeyFlags = null;
       oldVault.lock();
@@ -795,9 +794,7 @@ export class EncryptionManagerPQ extends EventTarget {
       await this.#carryKeyringCopies(oldVault, oldMaster, newVault, userHash);
       await this.#rawStore.set(`pq-vault-owner-${newVaultId}`, userHash);
       if (!current()) throw new SessionFencedError('The account changed while its new vault was made.');
-      const cards = this.#localUserCards.map((card) => (card.user_hash === oldMaster ? newRegistryCard : card));
-      await this.#rawStore.set('pq-vaults-registry', cards);
-      this.#localUserCards = cards;
+      await this.#changeRegistry((cards) => cards.map((card) => (card.user_hash === oldMaster ? newRegistryCard : card)), { locked: true });
     } catch (e) {
       try {
         newVault?.lock();
@@ -815,7 +812,7 @@ export class EncryptionManagerPQ extends EventTarget {
     // 5. Committed: the passkey opens the new master from now on.
     let outcome = { status: 'signed-in' };
     try {
-      await this.#login(userHash, newVault);
+      await this.#login(userHash, newVault, { locked: true });
     } catch (e) {
       console.warn('[EncryptionManagerPQ] the new master is set; its sign-in will be asked again:', e);
       outcome = { status: 'sign-in-needed', error: e };
@@ -1054,9 +1051,7 @@ export class EncryptionManagerPQ extends EventTarget {
       userStorage: {}
     };
 
-    this.#localUserCards.push(identity);
-
-    await this.#saveLocalUserCards();
+    await this.#changeRegistryOrKeep((cards) => [...cards, identity]);
     await this.#rawStore.set(`pq-vault-owner-${userVault.id}`, userHash);
 
     // Bootstrap: the keys open locally (the card intent and snapshot are
@@ -1089,8 +1084,9 @@ export class EncryptionManagerPQ extends EventTarget {
   }
 
   // `madeVault`: the vault of `userHash` this session made and holds open
-  // (a master change), signed in with no passkey prompt.
-  async #login(userHash, madeVault) {
+  // (a master change), signed in with no passkey prompt. `locked`: the
+  // caller holds 'pq-restore' (#changeRegistry).
+  async #login(userHash, madeVault, { locked = false } = {}) {
     // This class is a singleton, so the resolver cache and the storage
     // collection outlive any one session. Signing in without a logout first —
     // an account switch — would otherwise resolve this account's slot names
@@ -1109,7 +1105,7 @@ export class EncryptionManagerPQ extends EventTarget {
     };
     let identity;
     try {
-      identity = await this.#openAccountLocally(userHash, madeVault, recovery);
+      identity = await this.#openAccountLocally(userHash, madeVault, recovery, { locked });
     } catch (e) {
       dropRecovery();
       if (e instanceof VaultKeyError) {
@@ -1240,10 +1236,10 @@ export class EncryptionManagerPQ extends EventTarget {
     }
   }
 
-  async #openAccountLocally(userHash, madeVault = null, recovery = null) {
+  async #openAccountLocally(userHash, madeVault = null, recovery = null, { locked = false } = {}) {
     await this.#loadLocalUserCards();
 
-    const identity = this.#localUserCards.find(i => i.user_hash === userHash);
+    let identity = this.#localUserCards.find(i => i.user_hash === userHash);
 
     if (!identity) throw new Error(`User ${userHash} not found in local identities`);
 
@@ -1320,8 +1316,11 @@ export class EncryptionManagerPQ extends EventTarget {
       if (!this.#signKeyMatchesIdentity(signSkey, identity)) throw new AccountPasskeyMismatchError();
 
       if (discoverVault) {
-        identity.vaultId = vault.id;
-        await this.#saveLocalUserCards();
+        const staleVaultId = identity.vaultId;
+        identity = { ...identity, vaultId: vault.id };
+        await this.#changeRegistryOrKeep((cards) => cards.map((card) => (
+          card.user_hash === userHash && card.vaultId === staleVaultId ? { ...card, vaultId: vault.id } : card
+        )), { locked });
         await this.#rawStore.set(`pq-vault-owner-${vault.id}`, userHash);
       } else if (!(await this.#rawStore.get(`pq-vault-owner-${vault.id}`))) {
         await this.#rawStore.set(`pq-vault-owner-${vault.id}`, userHash);
@@ -1585,11 +1584,11 @@ export class EncryptionManagerPQ extends EventTarget {
   // sealed for one account at a time. The outbox session is started for the
   // account (its card goes out through the outbox) without the general drain
   // or intent recovery, which wait for #activateSession.
-  async #openForBootstrap(userHash, madeVault) {
+  async #openForBootstrap(userHash, madeVault, { locked = false } = {}) {
     if (this.#currentUserHash !== null) await this.logout();
     this.#slotResolver = null;
     resetUserStorageCollection();
-    const identity = await this.#openAccountLocally(userHash, madeVault);
+    const identity = await this.#openAccountLocally(userHash, madeVault, null, { locked });
     startLeaderElection(userHash, () => {});
     return identity;
   }
@@ -3700,11 +3699,10 @@ export class EncryptionManagerPQ extends EventTarget {
 
   async deleteUserVault(userHash) {
     await this.#loadLocalUserCards();
-    const identityIndex = this.#localUserCards.findIndex(i => i.user_hash === userHash);
-    if (identityIndex === -1) {
+    const identity = this.#localUserCards.find(i => i.user_hash === userHash);
+    if (!identity) {
       throw new Error(`User ${userHash} not found in local cards`);
     }
-    const identity = this.#localUserCards[identityIndex];
 
     if (this.#currentUserHash === userHash || this.#masterUserHash === userHash) {
       await this.logout();
@@ -3713,7 +3711,7 @@ export class EncryptionManagerPQ extends EventTarget {
     if (identity.vaultId) await this.#clearAccountVault(identity.vaultId, identity.vaultLock ?? 'legacy');
     await this.#forgetAccountLocalState(userHash);
 
-    await this.#removeLocalUserCard(userHash);
+    await this.#removeLocalUserCard(identity);
     console.log(`Deleted user vault: ${userHash}`);
   }
 
@@ -3748,7 +3746,7 @@ export class EncryptionManagerPQ extends EventTarget {
     if (this.#currentUserHash === userHash || this.#masterUserHash === userHash) await this.logout();
     if (id) await this.#clearAccountVault(id, card?.vaultId === id ? (card.vaultLock ?? 'legacy') : null);
     await this.#forgetAccountLocalState(userHash);
-    if (card) await this.#removeLocalUserCard(userHash);
+    if (card) await this.#removeLocalUserCard(card);
   }
 
   async #clearAccountVault(vaultId, vaultLock) {
@@ -3783,10 +3781,17 @@ export class EncryptionManagerPQ extends EventTarget {
     }
   }
 
-  async #removeLocalUserCard(userHash) {
-    const remaining = this.#localUserCards.filter((i) => i.user_hash !== userHash);
-    await this.#rawStore.set('pq-vaults-registry', remaining);
-    this.#localUserCards = remaining;
+  // Takes the account's entry off the list: `card` as the list showed it,
+  // so an entry another writer pointed at another vault since stays.
+  async #removeLocalUserCard(card) {
+    const listed = async (entry) => !card.vaultId || entry.vaultId === card.vaultId || (await this.#shownCard(entry))?.vaultId === card.vaultId;
+    await this.#changeRegistry(async (cards) => {
+      const kept = [];
+      for (const entry of cards) {
+        if (entry.user_hash !== card.user_hash || !(await listed(entry))) kept.push(entry);
+      }
+      return kept;
+    });
   }
 
   #normalizeKey(key) {
@@ -3841,21 +3846,62 @@ export class EncryptionManagerPQ extends EventTarget {
     }
   }
 
+  // A registry entry as the account list shows it: a failed restore's entry
+  // is hidden, or shown as the entry it replaced (null when none).
+  async #shownCard(card) {
+    const mark = card.vaultId ? await this.#failedRestoreMark(card.vaultId) : null;
+    if (mark?.userHash !== card.user_hash) return card;
+    return mark.replacedCard ?? null;
+  }
+
   async #withoutFailedRestores(cards) {
     const shown = [];
     for (const card of cards) {
-      const mark = card.vaultId ? await this.#failedRestoreMark(card.vaultId) : null;
-      if (mark?.userHash !== card.user_hash) shown.push(card);
-      else if (mark.replacedCard) shown.push(mark.replacedCard);
+      const entry = await this.#shownCard(card);
+      if (entry) shown.push(entry);
     }
     return shown;
   }
 
-  async #saveLocalUserCards() {
+  // `cards` with each entry of `userHash` replaced by `update(entry as shown)`.
+  async #updateRegistryCard(cards, userHash, update) {
+    const next = [];
+    for (const card of cards) {
+      next.push(card.user_hash === userHash ? update((await this.#shownCard(card)) ?? card) : card);
+    }
+    return next;
+  }
+
+  /**
+   * Changes the device's account list. The list is shared: another tab, or
+   * another frontend of this origin using @buckitup/pq-client
+   * (deviceAccounts), adds, renames and removes entries too, under the same
+   * 'pq-restore' lock. So a change is made to the list as stored now, read
+   * again under that lock, never by writing this tab's copy back.
+   * `change` gets the stored list, unfiltered, and resolves to the list to
+   * store; #localUserCards is then that list as shown (#withoutFailedRestores),
+   * the filter never reaching storage. `locked`: the caller already holds
+   * 'pq-restore', which is not reentrant. Rejects when the list cannot be
+   * read or written; nothing is written after a failed read.
+   */
+  #changeRegistry(change, { locked = false } = {}) {
+    const run = async () => {
+      const stored = await this.#rawStore.get('pq-vaults-registry');
+      const next = await change(Array.isArray(stored) ? [...stored] : []);
+      await this.#rawStore.set('pq-vaults-registry', next);
+      this.#localUserCards = await this.#withoutFailedRestores(next);
+    };
+    return locked ? run() : withRestoreLock(run);
+  }
+
+  // #changeRegistry for a change the caller goes on without when it cannot
+  // be saved: the failure is logged, and the change kept in this tab's copy.
+  async #changeRegistryOrKeep(change, options) {
     try {
-      await this.#rawStore.set('pq-vaults-registry', this.#localUserCards);
+      await this.#changeRegistry(change, options);
     } catch (err) {
       console.error('Failed to save local user cards:', err);
+      this.#localUserCards = await change([...this.#localUserCards]);
     }
   }
 
@@ -4080,7 +4126,7 @@ export class EncryptionManagerPQ extends EventTarget {
     };
     try {
       if (restoring) await this.#rawStore.set(`${RESTORE_PENDING_PREFIX}${userVault.id}`, { userHash: identity.user_hash, replacedCard });
-      await this.#writeImportedAccount(userVault, { keys, identity, existing, reuseExistingVault, signSkey, cryptSkey });
+      await this.#writeImportedAccount(userVault, { keys, identity, reuseExistingVault, signSkey, cryptSkey, locked });
       // Before the card goes out: an import that ends card-deferred keeps it as well.
       if (keyringSnapshot) {
         await userVault.set(KEYRING_SNAPSHOT, JSON.stringify({ owner: identity.user_hash, entries: keyringSnapshot.entries, taken_at: keyringSnapshot.taken_at }));
@@ -4128,13 +4174,10 @@ export class EncryptionManagerPQ extends EventTarget {
       if (!marked) {
         await step('marking its restore failed', () => this.#rawStore.set(`${RESTORE_PENDING_PREFIX}${vaultId}`, { userHash, replacedCard, failed: true }));
       }
-      const registryBack = await step('putting the account entry back', async () => {
-        const cards = replacedCard
-          ? this.#localUserCards.map((c) => (c.user_hash === userHash ? replacedCard : c))
-          : this.#localUserCards.filter((c) => c.user_hash !== userHash);
-        await this.#rawStore.set('pq-vaults-registry', cards);
-        this.#localUserCards = cards;
-      });
+      // Run inside the restore, which holds 'pq-restore'.
+      const registryBack = await step('putting the account entry back', () => this.#changeRegistry((cards) => (replacedCard
+        ? cards.map((c) => (c.user_hash === userHash ? replacedCard : c))
+        : cards.filter((c) => c.user_hash !== userHash)), { locked: true }));
       const vaultGone = await step('clearing its vault', () => this.#clearAccountVault(vaultId, 'prf'));
       if (registryBack && vaultGone) {
         await step('removing its marks', async () => {
@@ -4174,7 +4217,17 @@ export class EncryptionManagerPQ extends EventTarget {
       }
       try {
         const stored = (await this.#rawStore.get('pq-vaults-registry')) ?? [];
-        if (stored.some((c) => c.vaultId === vaultId)) await this.#rawStore.set('pq-vaults-registry', this.#localUserCards);
+        if (stored.some((c) => c.vaultId === vaultId)) {
+          // The failed restore's entry goes, or becomes the one it replaced, as the list shows it.
+          await this.#changeRegistry(async (cards) => {
+            const next = [];
+            for (const card of cards) {
+              const shown = card.vaultId === vaultId ? await this.#shownCard(card) : card;
+              if (shown) next.push(shown);
+            }
+            return next;
+          }, { locked: true });
+        }
         await this.#clearAccountVault(vaultId, 'prf');
         await this.#rawStore.remove(`${RESTORE_LEFTOVER_PREFIX}${vaultId}`);
         await this.#rawStore.remove(`${RESTORE_PENDING_PREFIX}${vaultId}`);
@@ -4186,22 +4239,19 @@ export class EncryptionManagerPQ extends EventTarget {
     return left;
   }
 
-  async #writeImportedAccount(userVault, { keys, identity, existing, reuseExistingVault, signSkey, cryptSkey }) {
+  async #writeImportedAccount(userVault, { keys, identity, reuseExistingVault, signSkey, cryptSkey, locked }) {
     await this.#writeImportedKeys(userVault, { keys, identity, reuseExistingVault, signSkey, cryptSkey });
 
     identity.vaultId = userVault.id;
     identity.vaultLock = isPrfVault(userVault) ? 'prf' : 'legacy';
-    if (existing) {
-      Object.assign(existing, identity);
-    } else {
-      this.#localUserCards.push(identity);
-    }
-    await this.#saveLocalUserCards();
+    await this.#changeRegistryOrKeep(async (cards) => (cards.some((c) => c.user_hash === identity.user_hash)
+      ? this.#updateRegistryCard(cards, identity.user_hash, (card) => Object.assign({ ...card }, identity))
+      : [...cards, identity]), { locked });
     await this.#rawStore.set(`pq-vault-owner-${userVault.id}`, identity.user_hash);
 
     // Same card boundary as registration: the card may not exist on this Pi
     // yet, and the session activates only once it is accepted.
-    await this.#openForBootstrap(identity.user_hash, userVault);
+    await this.#openForBootstrap(identity.user_hash, userVault, { locked });
   }
 
   // The backup's keys in the account's vault. A seeded backup (checked: its

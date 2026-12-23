@@ -9,6 +9,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as harness from './helpers/twoClients';
 import type { Client } from './helpers/twoClients';
 import { prfAuthenticator } from './helpers/prfAuthenticator';
+import { makeFakeLockManager } from './helpers/fakeWebLocks';
 import type { BackupContents } from '@/lib/backupContents';
 import type { SetNode } from '@/lib/identitySet/identitySet';
 import { MASTER_SWITCH_PREFIX } from '@/lib/identitySet/masterSwitch';
@@ -146,6 +147,25 @@ describe('making an added account the master on this device', () => {
 		expect(H.seeds).toHaveLength(1);
 		expect(H.seeds[0].every((b) => b === 0)).toBe(true);
 		expect(H.handles.filter((h) => !h.locked).map((h) => h.id)).toEqual([card.vaultId]);
+	});
+
+	it('keeps an account another frontend of this origin put on the device\'s list while the change ran', async () => {
+		const { A, B } = await world();
+		// as @buckitup/pq-client (deviceAccounts) writes it: the same list, the same entry shape
+		const other = { user_hash: 'u_' + 'f'.repeat(128), vaultId: 'integrator-vault', vaultLock: 'prf', name: 'Integrator', userStorage: {} };
+		A.vault.hold = (op, key) => {
+			if (op === 'set' && key.startsWith(MASTER_SWITCH_PREFIX)) A.vault.raw.set('pq-vaults-registry', [...registry(A), other]);
+		};
+		// with the browser's locks: the change holds 'pq-restore', and its own writes of the list do not ask for it again
+		Object.defineProperty(navigator, 'locks', { value: makeFakeLockManager(), configurable: true });
+		try {
+			expect(await A.app.store.makeMaster(B.hash)).toEqual({ status: 'signed-in' });
+		} finally {
+			delete (navigator as { locks?: unknown }).locks;
+		}
+
+		expect(registry(A).map((c) => c.user_hash)).toEqual([B.hash, other.user_hash]);
+		expect(registry(A)[1]).toEqual(other);
 	});
 
 	it('signs in to Bob after a reload with one prompt, and Alice is one switch away', async () => {

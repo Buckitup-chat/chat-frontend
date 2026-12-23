@@ -1277,7 +1277,11 @@ describe('import: before the durable milestone every failure is an incomplete im
 		['storing the timestamp reservation', () => { outboxStore.failSet = (k) => k.startsWith('clock|'); }, () => { outboxStore.failSet = null; }],
 		['reading the accepted card', () => { acceptedStore.get = async () => { throw new Error('disk read error'); }; }, () => { acceptedStore.get = async (k: string) => acceptedStore.map.get(k) ?? null; }],
 		['taking the account lock', () => {
-			vi.stubGlobal('navigator', { locks: { request: async () => { throw new Error('lock manager unavailable'); } } });
+			// The account's lock only: the device's account list is written under 'pq-restore', granted here.
+			vi.stubGlobal('navigator', { locks: { request: async (name: string, ...rest: unknown[]) => {
+				if (name === 'pq-restore') return (rest.at(-1) as (lock: { name: string }) => unknown)({ name });
+				throw new Error('lock manager unavailable');
+			} } });
 			restoreLocks = () => vi.unstubAllGlobals();
 		}, () => { restoreLocks?.(); restoreLocks = null; }],
 		['scanning this account\'s intents', () => { intentStore.keys = async () => { throw new Error('disk read error'); }; }, () => { intentStore.keys = async () => [...intentStore.map.keys()]; }],
