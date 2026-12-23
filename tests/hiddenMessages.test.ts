@@ -39,5 +39,12 @@ describe('hidden messages', () => {
 			expect(hiddenMessageLabel(peers([reviewKey], over))).toBe('Hidden message: access to reviews');
 		}
 		expect(hiddenMessageLabel(peers([reviewKey, text]))).toBe(null);
+		// A malformed key decodes as unknown; still hidden.
+		expect(hiddenMessageLabel(peers([{ kind: 'unknown', type: 'review_list_key', value: ['x'] } as ContentPart]))).toBe('Hidden message: access to reviews');
+	});
+
+	it('a message mixing key deliveries, or keys with a photo update, is hidden', () => {
+		expect(hiddenMessageLabel(peers([GRANT, reviewKey]))).toBe('Hidden message: access to profile photos and reviews');
+		expect(hiddenMessageLabel(peers([removed, reviewKey]))).toBe('Hidden message: profile photo update');
 	});
 });

@@ -2276,7 +2276,8 @@ export const useDialogsStore = defineStore('dialogs', () => {
      * under the user's feet, detailed one by one. Ahead of it the dialog just
      * continues without limit, so new messages collapse into `futureAdded`
      * (a count and the first id to jump to), never a list — except the ones
-     * the feed shows no row for (a gallery grant, a profile-photo update):
+     * the feed shows no row for (a gallery grant, a review list key, a
+     * profile-photo update):
      * each is named in `futureAdded.hidden` ({ messageId, senderHash, label }),
      * as nothing in the feed would explain why the dialog moved. The first
      * message an account writes into a dialog brings its gallery grant

@@ -1007,7 +1007,8 @@ const lightboxFrames = computed(() =>
 // ---------- profile-photo messages (pq_avatars) ----------
 
 // A verified photo-only message updates the header but has no visible chat
-// row, nor does a gallery grant (hiddenMessages.ts).
+// row, nor does a key delivery: a gallery grant or a review list key
+// (hiddenMessages.ts).
 const visibleMessages = computed(() => props.messages.filter((msg) => !isHiddenInFeed(msg)));
 
 // Only a dialog takes files: a contact's, which has a peer, or a named note,
