@@ -9,6 +9,8 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as harness from './helpers/twoClients';
 import type { Client } from './helpers/twoClients';
 import { prfAuthenticator } from './helpers/prfAuthenticator';
+import { installFakeLocks } from './helpers/fakeWebLocks';
+import { INTEGRATOR_ENTRY } from './helpers/integratorEntry';
 import type { BackupContents } from '@/lib/backupContents';
 import type { SetNode } from '@/lib/identitySet/identitySet';
 import { MASTER_SWITCH_PREFIX } from '@/lib/identitySet/masterSwitch';
@@ -146,6 +148,37 @@ describe('making an added account the master on this device', () => {
 		expect(H.seeds).toHaveLength(1);
 		expect(H.seeds[0].every((b) => b === 0)).toBe(true);
 		expect(H.handles.filter((h) => !h.locked).map((h) => h.id)).toEqual([card.vaultId]);
+	});
+
+	it('keeps an account another frontend of this origin put on the device\'s list while the change ran', async () => {
+		const { A, B } = await world();
+		A.vault.hold = (op, key) => {
+			if (op === 'set' && key.startsWith(MASTER_SWITCH_PREFIX)) A.vault.raw.set('pq-vaults-registry', [...registry(A), INTEGRATOR_ENTRY]);
+		};
+		// with the browser's locks: the change holds 'pq-restore', and its own writes of the list do not ask for it again
+		const restoreLocks = installFakeLocks({ waitLimitMs: 5_000 });
+		try {
+			expect(await A.app.store.makeMaster(B.hash)).toEqual({ status: 'signed-in' });
+		} finally {
+			restoreLocks();
+		}
+
+		expect(registry(A).map((c) => c.user_hash)).toEqual([B.hash, INTEGRATOR_ENTRY.user_hash]);
+		expect(registry(A)[1]).toEqual(INTEGRATOR_ENTRY);
+	});
+
+	it('is not committed when the entry no longer names the old master\'s vault, and its new vault is cleared', async () => {
+		const { A, B } = await world();
+		const before = vaultRows(A);
+		A.vault.hold = (op, key) => {
+			if (op === 'set' && key.startsWith(MASTER_SWITCH_PREFIX)) {
+				A.vault.raw.set('pq-vaults-registry', registry(A).map((c) => (c.user_hash === A.hash ? { ...c, vaultId: 'vault-set-elsewhere' } : c)));
+			}
+		};
+		await expect(A.app.store.makeMaster(B.hash)).rejects.toThrow('The account vault changed while the change was made.');
+		expect(registry(A).map((c) => [c.user_hash, c.vaultId])).toEqual([[A.hash, 'vault-set-elsewhere']]);
+		expect(vaultRows(A)).toEqual(before);
+		expect(markers(A)).toEqual([]);
 	});
 
 	it('signs in to Bob after a reload with one prompt, and Alice is one switch away', async () => {
