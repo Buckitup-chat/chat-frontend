@@ -3,6 +3,8 @@ type LockCallback = (lock: { name: string } | null) => unknown;
 export interface FakeLockManager {
 	request(name: string, optionsOrCallback: unknown, maybeCallback?: LockCallback): Promise<unknown>;
 	held(name: string): boolean;
+	/** The waits that ran past `waitLimitMs`, as the errors they rejected with. */
+	overruns: Error[];
 }
 
 export interface FakeLockOptions {
@@ -15,18 +17,39 @@ export interface FakeLockOptions {
 export function makeFakeLockManager({ waitLimitMs, onRequest }: FakeLockOptions = {}): FakeLockManager {
 	const tails = new Map<string, Promise<void>>();
 	const holders = new Map<string, number>();
-	const waitFor = (name: string, previous: Promise<void>) => {
-		if (waitLimitMs === undefined) return previous;
+	const overruns: Error[] = [];
+	// The wait for the holders before: given up at `waitLimitMs`, or when `signal` aborts, as the browser does.
+	const waitFor = (name: string, previous: Promise<void>, signal?: AbortSignal) => {
+		const stops: Promise<never>[] = [];
 		let timer: ReturnType<typeof setTimeout> | undefined;
-		const limit = new Promise<never>((_, reject) => {
-			timer = setTimeout(() => reject(new Error(`lock '${name}' waited ${waitLimitMs} ms — nested request?`)), waitLimitMs);
+		if (waitLimitMs !== undefined) {
+			stops.push(new Promise<never>((_, reject) => {
+				timer = setTimeout(() => {
+					const overrun = new Error(`lock '${name}' waited ${waitLimitMs} ms — nested request?`);
+					overruns.push(overrun);
+					reject(overrun);
+				}, waitLimitMs);
+			}));
+		}
+		let onAbort: (() => void) | undefined;
+		if (signal) {
+			stops.push(new Promise<never>((_, reject) => {
+				onAbort = () => reject(new DOMException('The lock request was aborted', 'AbortError'));
+				if (signal.aborted) onAbort();
+				else signal.addEventListener('abort', onAbort, { once: true });
+			}));
+		}
+		if (!stops.length) return previous;
+		return Promise.race([previous, ...stops]).finally(() => {
+			clearTimeout(timer);
+			if (onAbort) signal?.removeEventListener('abort', onAbort);
 		});
-		return Promise.race([previous, limit]).finally(() => clearTimeout(timer));
 	};
 	return {
+		overruns,
 		async request(name, optionsOrCallback, maybeCallback) {
 			const hasOptions = typeof optionsOrCallback !== 'function';
-			const options = (hasOptions ? optionsOrCallback : {}) as { ifAvailable?: boolean };
+			const options = (hasOptions ? optionsOrCallback : {}) as { ifAvailable?: boolean; signal?: AbortSignal };
 			const callback = (hasOptions ? maybeCallback : optionsOrCallback) as LockCallback;
 			onRequest?.(name);
 			if (options.ifAvailable && tails.has(name)) return callback(null);
@@ -39,7 +62,7 @@ export function makeFakeLockManager({ waitLimitMs, onRequest }: FakeLockOptions 
 				if (tails.get(name) === hold) tails.delete(name);
 			};
 			try {
-				await waitFor(name, previous);
+				await waitFor(name, previous, options.signal);
 			} catch (e) {
 				// Given up: the requests queued behind this one wait for the holder still.
 				void previous.then(done);
@@ -57,12 +80,18 @@ export function makeFakeLockManager({ waitLimitMs, onRequest }: FakeLockOptions 
 	};
 }
 
-/** A fake lock manager as `navigator.locks` until the returned restore is called. */
+/**
+ * A fake lock manager as `navigator.locks` until the returned restore is
+ * called; restore throws the first wait that ran past `waitLimitMs`, so a
+ * caller that recovers from the rejection still fails the test.
+ */
 export function installFakeLocks(options: FakeLockOptions = {}): () => void {
 	const before = Object.getOwnPropertyDescriptor(navigator, 'locks');
-	Object.defineProperty(navigator, 'locks', { value: makeFakeLockManager(options), configurable: true });
+	const manager = makeFakeLockManager(options);
+	Object.defineProperty(navigator, 'locks', { value: manager, configurable: true });
 	return () => {
 		if (before) Object.defineProperty(navigator, 'locks', before);
 		else delete (navigator as { locks?: unknown }).locks;
+		if (manager.overruns.length) throw manager.overruns[0];
 	};
 }

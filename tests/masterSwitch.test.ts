@@ -167,6 +167,20 @@ describe('making an added account the master on this device', () => {
 		expect(registry(A)[1]).toEqual(INTEGRATOR_ENTRY);
 	});
 
+	it('is not committed when the entry no longer names the old master\'s vault, and its new vault is cleared', async () => {
+		const { A, B } = await world();
+		const before = vaultRows(A);
+		A.vault.hold = (op, key) => {
+			if (op === 'set' && key.startsWith(MASTER_SWITCH_PREFIX)) {
+				A.vault.raw.set('pq-vaults-registry', registry(A).map((c) => (c.user_hash === A.hash ? { ...c, vaultId: 'vault-set-elsewhere' } : c)));
+			}
+		};
+		await expect(A.app.store.makeMaster(B.hash)).rejects.toThrow('The account vault changed while the change was made.');
+		expect(registry(A).map((c) => [c.user_hash, c.vaultId])).toEqual([[A.hash, 'vault-set-elsewhere']]);
+		expect(vaultRows(A)).toEqual(before);
+		expect(markers(A)).toEqual([]);
+	});
+
 	it('signs in to Bob after a reload with one prompt, and Alice is one switch away', async () => {
 		const { A, B } = await world();
 		await A.app.store.makeMaster(B.hash);

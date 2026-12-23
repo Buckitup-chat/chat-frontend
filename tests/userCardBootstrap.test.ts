@@ -1,5 +1,4 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { makeFakeLockManager } from './helpers/fakeWebLocks';
 import { INTEGRATOR_ENTRY } from './helpers/integratorEntry';
 
 type Row = Record<string, unknown>;
@@ -1304,12 +1303,7 @@ describe('import: before the durable milestone every failure is an incomplete im
 		['storing the timestamp reservation', () => { outboxStore.failSet = (k) => k.startsWith('clock|'); }, () => { outboxStore.failSet = null; }],
 		['reading the accepted card', () => { acceptedStore.get = async () => { throw new Error('disk read error'); }; }, () => { acceptedStore.get = async (k: string) => acceptedStore.map.get(k) ?? null; }],
 		['taking the account lock', () => {
-			// The account's lock only: the device's account list is written under 'pq-restore', granted here.
-			const granted = makeFakeLockManager();
-			vi.stubGlobal('navigator', { locks: { request: async (name: string, ...rest: [unknown, never?]) => {
-				if (name === 'pq-restore') return granted.request(name, ...rest);
-				throw new Error('lock manager unavailable');
-			} } });
+			vi.stubGlobal('navigator', { locks: { request: async () => { throw new Error('lock manager unavailable'); } } });
 			restoreLocks = () => vi.unstubAllGlobals();
 		}, () => { restoreLocks?.(); restoreLocks = null; }],
 		['scanning this account\'s intents', () => { intentStore.keys = async () => { throw new Error('disk read error'); }; }, () => { intentStore.keys = async () => [...intentStore.map.keys()]; }],
