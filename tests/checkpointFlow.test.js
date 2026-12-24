@@ -12,21 +12,25 @@
 //   maps once keys exist, i.e. as competing genesis claims the gate rightly
 //   rejects — and tails/closure logic degenerates to "every row is a tail".
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { markDialogKeyPublishedHere } from './helpers/dialogKeyPublished';
 import { setActivePinia, createPinia } from 'pinia';
-import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
-import { ml_kem1024 } from '@noble/post-quantum/ml-kem.js';
-import * as secp from '@noble/secp256k1';
-import { sha3_512 } from '@noble/hashes/sha3';
 import { bytesToHex } from '@noble/hashes/utils';
-import { signFields, deriveSignHash, toBase64 } from '@/lib/pq/signature';
+import { signFields, deriveSignHash, toBase64, fromBase64 } from '@buckitup/pq-client/signature';
+import { v7 } from 'uuid';
 import { resetCardRegistry } from '@/lib/data/cardRegistry';
+import { makeTestIdentity, signRow, signedDialogKeyRow } from './helpers/signedFixtures';
 import { startLeaderElection, stopLeaderElection, enqueue, _setStorageForTests } from '@/lib/data/outbox';
 import { _setOwnObservedTailsStorageForTests } from '@/lib/data/ownObservedTails';
 import { _setProjectionStorageForTests } from '@/lib/data/messageProjections';
 import { _setStoreForTests } from '@/lib/data/localStore';
+import { _setAcceptedSnapshotStorageForTests } from '@/lib/data/acceptedSnapshot';
 import { loadPointer } from '@/lib/data/checkpointAlerts';
-import { deriveFrontierRoot, CHECKPOINT_VERSION, REDUCER_VERSION, TREE_VERSION } from '@/lib/pq/checkpoint';
-import { decodeContent } from '@/lib/pq/content';
+import { deriveFrontierRoot, CHECKPOINT_VERSION, REDUCER_VERSION, TREE_VERSION } from '@buckitup/pq-client/checkpoint';
+import { decodeContent, encodeContent } from '@buckitup/pq-client/content';
+import { createGrantDelivery } from '@/lib/avatars/galleryGrants';
+import { loadCheckpointComparison } from '@/lib/data/checkpointComparison';
+import { HIDDEN_MESSAGE_LABEL } from '@/lib/data/hiddenMessages';
+import { GRANT } from './helpers/galleryGrant';
 import { recoverIntents } from '@/lib/data/intentRecovery';
 import { materializeMessageIntent } from '@/lib/data/messageIntent';
 import { intentsOf, getIntent } from '@/lib/data/intents';
@@ -91,6 +95,19 @@ vi.mock('@/lib/data/intents', () => {
 		resolveIntent: async () => true,
 		getIntent: async (id) => store.get(id) ?? null,
 		intentsOf: async (userHash) => ({ entries: [...store.values()].filter((e) => e.userHash === userHash), issues: [] }),
+		markIntentAwaitingUnlock: async (id, userHash) => {
+			const existing = store.get(id);
+			if (!existing || existing.userHash !== userHash) return false;
+			store.set(id, { ...existing, awaiting: existing.awaiting ?? { phase: 'AWAITING_UNLOCK', since: Date.now() } });
+			return true;
+		},
+		resumeIntentAfterUnlock: async (id, userHash) => {
+			const existing = store.get(id);
+			if (!existing || existing.userHash !== userHash) return false;
+			const { awaiting: _awaiting, ...moved } = existing;
+			store.set(id, moved);
+			return true;
+		},
 	};
 });
 vi.mock('@/libs/EncryptionManagerPQ', () => ({
@@ -105,35 +122,7 @@ vi.mock('@/libs/EncryptionManagerPQ', () => ({
 }));
 
 const { useDialogsStore } = await import('@/store/dialogs.store');
-const { DialogCrypto } = await import('@/libs/DialogCrypto');
-
-const makeIdentity = (seed) => {
-	const sign = ml_dsa87.keygen(new Uint8Array(32).fill(seed));
-	const kem = ml_kem1024.keygen(new Uint8Array(64).fill(seed));
-	const contactSk = new Uint8Array(32).fill(seed);
-	const contactPk = secp.getPublicKey(contactSk, true);
-	const userHash = 'u_' + bytesToHex(sha3_512(sign.publicKey));
-	const card = {
-		user_hash: userHash,
-		sign_pkey: toBase64(sign.publicKey),
-		crypt_pkey: toBase64(kem.publicKey),
-		crypt_cert: toBase64(ml_dsa87.sign(kem.publicKey, sign.secretKey)),
-		contact_pkey: toBase64(contactPk),
-		contact_cert: toBase64(ml_dsa87.sign(contactPk, sign.secretKey)),
-		name: `sender-${seed}`,
-		deleted_flag: false,
-		owner_timestamp: 1_700_000_000,
-	};
-	card.sign_b64 = signFields(card, sign.secretKey);
-	return {
-		sign, kem, contactSk, userHash, card,
-		vault: {
-			sign_skey: toBase64(sign.secretKey),
-			crypt_skey: toBase64(kem.secretKey),
-			evm_skey: bytesToHex(contactSk),
-		},
-	};
-};
+const { deriveSenderMsgKey, wrapSenderMsgKey, encryptContent, decryptContent } = await import('@buckitup/pq-client/dialogs');
 
 // The fake server: a write is readable through the collection once the send
 // resolves (the real path only resolves after the shape barrier).
@@ -168,12 +157,12 @@ const makeRow = async (mid, refs, tweak = {}) => {
 		sender_hash: author.userHash,
 		content_b64: toBase64(new Uint8Array([5, 6, 7])),
 		deleted_flag: false,
-		refs_map_b64: refs === null ? null : await DialogCrypto.encryptContent(senderKey, JSON.stringify(refs)),
+		refs_map_b64: refs === null ? null : await encryptContent(senderKey, JSON.stringify(refs)),
 		parent_sign_hash: null,
 		owner_timestamp: 1_700_000_500,
 		...tweak,
 	};
-	const sign_b64 = signFields(fields, author.sign.secretKey);
+	const sign_b64 = signFields(fields, author.signSkey);
 	return { ...fields, sign_b64, sign_hash: deriveSignHash('dms_', sign_b64) };
 };
 
@@ -184,6 +173,7 @@ const M3 = 'dmsg_0192aaaa-0000-7000-8000-000000000003';
 describe('checkpoint through the store', () => {
 	let store;
 	let peer;
+	let peerIdentity;
 
 	beforeEach(async () => {
 		setActivePinia(createPinia());
@@ -197,8 +187,9 @@ describe('checkpoint through the store', () => {
 			async keys() { return [...mem.keys()]; },
 			async clear() { mem.clear(); },
 		});
-		author = makeIdentity(7);
-		const peerId = makeIdentity(3);
+		author = makeTestIdentity(7);
+		const peerId = makeTestIdentity(3);
+		peerIdentity = peerId;
 		peer = peerId.userHash;
 		HOLDER.user.currentUserHash = author.userHash;
 		HOLDER.vault = author.vault;
@@ -221,6 +212,14 @@ describe('checkpoint through the store', () => {
 			async keys() { return [...this._map.keys()]; },
 			async clear() { this._map.clear(); },
 		});
+		_setAcceptedSnapshotStorageForTests({
+			_map: new Map(),
+			async get(k) { return this._map.get(k) ?? null; },
+			async set(k, v) { this._map.set(k, v); },
+			async delete(k) { this._map.delete(k); },
+			async keys() { return [...this._map.keys()]; },
+			async clear() { this._map.clear(); },
+		});
 		collections = {
 			cards: makeCollection({ [author.userHash]: author.card, [peer]: peerId.card }),
 			dialog: { keys: makeCollection(), messages: makeCollection(), versions: makeCollection(), reactions: makeCollection(), receipts: makeCollection() },
@@ -233,11 +232,12 @@ describe('checkpoint through the store', () => {
 		dialogHash = store.getDialogHash(peer);
 		// The author's dialog key exists before any message — the backend
 		// enforces exactly this order (check_dialog_key_published).
-		collections.dialog.keys.rows.set(`${dialogHash}|${author.userHash}`, {
-			dialog_hash: dialogHash, sender_hash: author.userHash, peer_hash: peer, deleted_flag: false,
-		});
-		senderKey = DialogCrypto.deriveSenderMsgKey(
-			author.sign.secretKey, author.kem.secretKey, bytesToHex(author.contactSk), peer,
+		// Really signed: an unverifiable key row yields no key and proves no publish.
+		collections.dialog.keys.rows.set(`${dialogHash}|${author.userHash}`,
+			signedDialogKeyRow(author, { dialog_hash: dialogHash, peer_hash: peer }));
+		await markDialogKeyPublishedHere(author.userHash, dialogHash);
+		senderKey = deriveSenderMsgKey(
+			author.signSkey, author.kemSkey, peer,
 		);
 	});
 
@@ -251,7 +251,7 @@ describe('checkpoint through the store', () => {
 
 	it('refuses to checkpoint while a row cannot be verified (§7)', async () => {
 		const r1 = await makeRow(M1, {});
-		const stranger = makeIdentity(9); // card never published
+		const stranger = makeTestIdentity(9); // card never published
 		const foreign = { ...(await makeRow(M2, { [M1]: r1.sign_hash })), sender_hash: stranger.userHash };
 		seed(r1, foreign);
 		await expect(store.createDialogCheckpoint(peer)).rejects.toThrow('INCOMPLETE_CAUSAL_HISTORY');
@@ -261,7 +261,7 @@ describe('checkpoint through the store', () => {
 		const r1 = await makeRow(M1, {});
 		// a blob is present but the harness encrypted it under a different key
 		const opaque = await makeRow(M2, null, {
-			refs_map_b64: await DialogCrypto.encryptContent(new Uint8Array(32).fill(1), '{}'),
+			refs_map_b64: await encryptContent(new Uint8Array(32).fill(1), '{}'),
 		});
 		seed(r1, opaque);
 		await expect(store.createDialogCheckpoint(peer)).rejects.toThrow('INCOMPLETE_CAUSAL_HISTORY');
@@ -434,7 +434,29 @@ describe('checkpoint through the store', () => {
 			['MESSAGE_ADDED', LATE],
 			['MESSAGE_EDITED', M1],
 		]);
-		expect(diff.futureAdded).toEqual({ count: 2, firstMessageId: F1 });
+		expect(diff.futureAdded).toEqual({ count: 2, firstMessageId: F1, hidden: [] });
+	});
+
+	// Within the pointer's millisecond the full id decides the side, as it
+	// decides where the feed shows the message.
+	it('splits a message written in the pointer\'s millisecond by its full id', async () => {
+		const CP = 'dmsg_0192aaab-0000-7000-8000-00000000000b';
+		const BEFORE = 'dmsg_0192aaab-0000-7000-8000-00000000000a';
+		const AFTER = 'dmsg_0192aaab-0000-7000-8000-00000000000c';
+
+		const v1 = await makeRow(M1, {});
+		seed(v1);
+		const { part, messageId } = await store.createDialogCheckpoint(peer);
+		unreplicate(messageId);
+		const cp = await makeRow(CP, { [M1]: v1.sign_hash });
+		const before = await makeRow(BEFORE, { [M1]: v1.sign_hash });
+		const after = await makeRow(AFTER, { [CP]: cp.sign_hash });
+		seed(cp, before, after);
+
+		const diff = await store.describeCheckpointDiff(peer, part, { pointerMessageId: CP });
+		expect(diff.status).toBe('ok');
+		expect(diff.changes.map((c) => [c.type, c.messageId])).toEqual([['MESSAGE_ADDED', BEFORE]]);
+		expect(diff.futureAdded).toEqual({ count: 1, firstMessageId: AFTER, hidden: [] });
 	});
 
 	it('unknown reducer version: signature stands, view unverifiable (§32)', async () => {
@@ -506,12 +528,171 @@ describe('checkpoint through the store', () => {
 		expect(cmp).toMatchObject({ history: { equal: true }, view: { equal: true } });
 	});
 
+	// The first message this account writes into a dialog brings its gallery
+	// grant along (avatars store, onOwnSend) — in an empty dialog that first
+	// message is the checkpoint, and the grant lands right after it. The feed
+	// shows no row for it; the dot lights, and the report says what it is.
+	describe('messages the feed hides, after the checkpoint', () => {
+		/** Sends, and resolves with the message id once the send has synced. */
+		const sendSynced = async (peerHash, content) => {
+			let synced;
+			const done = new Promise((resolve) => { synced = resolve; });
+			const id = await store.sendMessage(peerHash, content, (status) => { if (status === 'synced') synced(); });
+			await done;
+			return id;
+		};
+
+		const reportOf = async (messageId) => {
+			const part = await store.readCheckpointPart(peer, messageId);
+			return loadCheckpointComparison(store, peer, part, messageId);
+		};
+
+		it('a lone checkpoint in an empty dialog: the grant after it is named in the report', async () => {
+			// Wired the way avatars.store.js wires its delivery to the dialogs store.
+			let landed;
+			const grantLanded = new Promise((resolve) => { landed = resolve; });
+			const granted = {};
+			const delivery = createGrantDelivery({
+				grant: async () => GRANT,
+				peers: async () => [peer],
+				isTarget: (peerHash) => peerHash !== author.userHash,
+				granted: {
+					load: async () => granted,
+					mark: async (peerHash, galleryUuid) => { granted[peerHash] = galleryUuid; },
+				},
+				carries: async (peerHash, grant) => {
+					const read = await store.ownDialogCarriesGrant(peerHash, grant).catch(() => null);
+					if (!read || read.carries === null) return null;
+					if (!read.carries) return 'none';
+					return read.confirmed ? 'confirmed' : 'pending';
+				},
+				send: async (peerHash, parts) => { landed(await sendSynced(peerHash, parts)); },
+			});
+			store.onOwnSend((peerHash, parts) => { void delivery.onOwnSend(peerHash, parts); });
+
+			const { messageId } = await store.createDialogCheckpoint(peer);
+			const grantId = await grantLanded;
+			expect(collections.dialog.messages.rows.size).toBe(2); // the carrier and the grant
+
+			const alert = await store.refreshCheckpointAlert(peer);
+			expect(alert).toMatchObject({ changed: true, messageId });
+
+			const report = await reportOf(messageId);
+			expect(report.kind).toBe('diff');
+			expect(report.changes).toEqual([]);
+			expect(report.futureAdded).toEqual({
+				count: 0,
+				firstMessageId: null,
+				hidden: [{ messageId: grantId, senderHash: author.userHash, label: HIDDEN_MESSAGE_LABEL.galleryAccess }],
+			});
+		});
+
+		const PHOTO_UPDATE = { kind: 'avatar_removed', avatarId: 'b'.repeat(32) };
+
+		/** The peer's photo update right after the checkpoint, with their dialog key wrapped for this account. */
+		const peerPhotoUpdate = async ({ messageId, part }) => {
+			const carrier = collections.dialog.messages.rows.get(messageId);
+			const peerKey = deriveSenderMsgKey(peerIdentity.signSkey, peerIdentity.kemSkey, author.userHash);
+			const wrapped = await wrapSenderMsgKey(peerKey, fromBase64(author.card.crypt_pkey));
+			collections.dialog.keys.rows.set(`${dialogHash}|${peer}`, signedDialogKeyRow(peerIdentity, {
+				dialog_hash: dialogHash, peer_hash: author.userHash, ...wrapped,
+			}));
+			return signRow(peerIdentity, {
+				message_id: 'dmsg_' + v7(),
+				dialog_hash: dialogHash,
+				sender_hash: peer,
+				content_b64: await encryptContent(peerKey, encodeContent([PHOTO_UPDATE])),
+				deleted_flag: false,
+				refs_map_b64: await encryptContent(peerKey, JSON.stringify({ [messageId]: carrier.sign_hash })),
+				parent_sign_hash: null,
+				owner_timestamp: part.createdAt + 5,
+			}, 'dms_');
+		};
+
+		it('a peer\'s profile-photo update after the checkpoint is named in the report', async () => {
+			const { messageId, part } = await store.createDialogCheckpoint(peer);
+			const update = await peerPhotoUpdate({ messageId, part });
+			seed(update);
+
+			expect((await store.refreshCheckpointAlert(peer))?.changed).toBe(true);
+			const report = await reportOf(messageId);
+			expect(report.kind).toBe('diff');
+			expect(report.futureAdded).toEqual({
+				count: 0,
+				firstMessageId: null,
+				hidden: [{ messageId: update.message_id, senderHash: peer, label: HIDDEN_MESSAGE_LABEL.photoUpdate }],
+			});
+		});
+
+		it('a message the feed shows is still counted, beside the named grant', async () => {
+			const { messageId } = await store.createDialogCheckpoint(peer);
+			const grantId = await sendSynced(peer, [GRANT]);
+			const textId = await sendSynced(peer, 'after the checkpoint');
+
+			const report = await reportOf(messageId);
+			expect(report.futureAdded).toEqual({
+				count: 1,
+				firstMessageId: textId,
+				hidden: [{ messageId: grantId, senderHash: author.userHash, label: HIDDEN_MESSAGE_LABEL.galleryAccess }],
+			});
+		});
+
+		// The feed shows a photo update that failed verification, as a row
+		// that says so. The comparison holds the gate's verified rows alone,
+		// so such a row is no part of the view the report compares: neither
+		// named as hidden nor counted.
+		it('a peer\'s photo update that fails verification is not named as hidden', async () => {
+			const { messageId, part } = await store.createDialogCheckpoint(peer);
+			const update = await peerPhotoUpdate({ messageId, part });
+			seed({ ...update, owner_timestamp: update.owner_timestamp + 1 }); // no longer what was signed
+
+			const report = await reportOf(messageId);
+			expect(report).toMatchObject({ kind: 'verdict' });
+			expect(report.text).toContain('HISTORY_CHANGED_VIEW_EQUAL');
+		});
+
+		// Past changes are judged as the feed has the message now, the same
+		// way as those after the checkpoint: a deleted grant reads "Message
+		// deleted" in the feed, a row there to jump to.
+		it('a grant deleted since the checkpoint is a deletion, not a hidden message', async () => {
+			const grant = await makeRow(M1, {}, { content_b64: await encryptContent(senderKey, encodeContent([GRANT])) });
+			seed(grant);
+			const { part, messageId } = await store.createDialogCheckpoint(peer);
+			unreplicate(messageId);
+			const tomb = await makeRow(M1, { [M1]: grant.sign_hash }, {
+				content_b64: null, deleted_flag: true, parent_sign_hash: grant.sign_hash, owner_timestamp: 1_700_000_700,
+			});
+			collections.dialog.messages.rows.set(M1, tomb);
+			collections.dialog.versions.rows.set(`${M1}|${grant.sign_hash}`, grant);
+
+			const diff = await store.describeCheckpointDiff(peer, part, { pointerMessageId: messageId });
+			expect(diff.changes).toMatchObject([{ type: 'MESSAGE_DELETED', messageId: M1, hidden: null }]);
+		});
+
+		it('a text edited into a grant keeps what it said, and is named as hidden now', async () => {
+			const v1 = await makeRow(M1, {}, { content_b64: await encryptContent(senderKey, encodeContent([{ kind: 'text', text: 'meet at six' }])) });
+			seed(v1);
+			const { part, messageId } = await store.createDialogCheckpoint(peer);
+			unreplicate(messageId);
+			const v2 = await makeRow(M1, { [M1]: v1.sign_hash }, {
+				content_b64: await encryptContent(senderKey, encodeContent([GRANT])), parent_sign_hash: v1.sign_hash, owner_timestamp: 1_700_000_600,
+			});
+			collections.dialog.messages.rows.set(M1, v2);
+			collections.dialog.versions.rows.set(`${M1}|${v1.sign_hash}`, v1);
+
+			const diff = await store.describeCheckpointDiff(peer, part, { pointerMessageId: messageId });
+			expect(diff.changes).toMatchObject([{
+				type: 'MESSAGE_EDITED', messageId: M1, oldText: 'meet at six', hidden: HIDDEN_MESSAGE_LABEL.galleryAccess,
+			}]);
+		});
+	});
+
 	// The send can take minutes; an account switch inside that window must
 	// not write A's checkpoint pointer under B's keys — B would inherit an
 	// unquenchable dot for a carrier that does not exist in B's dialog.
 	it('an account switch during the send leaves the new account untouched', async () => {
 		seed(await makeRow(M1, {}));
-		const other = makeIdentity(21);
+		const other = makeTestIdentity(21);
 		sendImpl = async (mutations) => {
 			mutations.forEach(applyMutation);
 			HOLDER.user.currentUserHash = other.userHash; // switch mid-flight
@@ -563,7 +744,7 @@ describe('checkpoint through the store', () => {
 		await store.createDialogCheckpoint(peer);
 		expect(store.checkpointAlerts.has(peer)).toBe(true);
 
-		HOLDER.user.currentUserHash = makeIdentity(21).userHash;
+		HOLDER.user.currentUserHash = makeTestIdentity(21).userHash;
 		await new Promise((r) => setTimeout(r, 0));
 		expect(store.checkpointAlerts.size).toBe(0);
 	});
@@ -617,7 +798,7 @@ describe('checkpoint through the store', () => {
 			expect(part.frontier).toEqual({ [M1]: r1.sign_hash });
 
 			const carrierRow = rowOf(sent.find((m) => rowOf(m)?.message_id === messageId));
-			const refs = JSON.parse(await DialogCrypto.decryptContent(senderKey, carrierRow.refs_map_b64));
+			const refs = JSON.parse(await decryptContent(senderKey, carrierRow.refs_map_b64));
 			expect(refs).toEqual({ [OWN_PENDING_ID]: ownPendingSignHash });
 		} finally {
 			unsettled.forEach((u) => u.resolve({ txids: [] }));
@@ -681,7 +862,7 @@ describe('checkpoint through the store', () => {
 			store = useDialogsStore();
 
 			HOLDER.vaultLocked = false;
-			await recoverIntents(author.userHash, author.sign.secretKey, {
+			await recoverIntents(author.userHash, author.signSkey, {
 				materializeMessage: materializeMessageIntent,
 			});
 
@@ -696,11 +877,11 @@ describe('checkpoint through the store', () => {
 			expect(carrierMutation).toBeTruthy();
 			const carrierRow = rowOf(carrierMutation);
 
-			const refs = JSON.parse(await DialogCrypto.decryptContent(senderKey, carrierRow.refs_map_b64));
+			const refs = JSON.parse(await decryptContent(senderKey, carrierRow.refs_map_b64));
 			expect(refs).toEqual(capturedObservedTails);
 			expect(refs).not.toHaveProperty(M2);
 
-			const [signedPart] = decodeContent(await DialogCrypto.decryptContent(senderKey, carrierRow.content_b64));
+			const [signedPart] = decodeContent(await decryptContent(senderKey, carrierRow.content_b64));
 			expect(signedPart.frontier).toEqual(capturedFrontier);
 			expect(signedPart.frontier).not.toHaveProperty(M2);
 		} finally {

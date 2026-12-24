@@ -26,30 +26,36 @@
 //      session-local Promise chain — the ordering survives reload and holds
 //      across tabs (§6).
 import { kvGet, kvSet } from './localStore';
-import { getServerState, entityKeyFor } from './userStorageBase';
+import { getServerState, getHeldServerRow, entityKeyFor, localSlotKey } from './userStorageBase';
 import { getAccepted } from './acceptedSnapshot';
 import { enqueueIntent, updateIntent, intentsOf } from './intents';
 import { materializeSignEnqueueStorageIntent } from './intentRecovery';
-import { materializeStorageIntent, mergeJsonPatch, projectJsonPatchValue, type StorageIntentPayload } from './storageIntent';
+import { materializeStorageIntent, mergeJsonPatch, projectJsonPatchValue, projectNotesOpsValue, type StorageIntentPayload } from './storageIntent';
+import type { NoteOp } from '@/lib/notes/notesOps';
 import { pinActiveSession, assertSessionUnchanged } from './sessionGuard';
 import { SessionFencedError, pendingEntries, awaitEntryOutcome, type EntryOutcome } from './outbox';
 import { IngestError, type DeliveryHandle } from './ingest';
 import { nextOwnerTimestamp } from './time';
-import type { UserStorageRow } from './types';
+import type { UserStorageRow } from '@buckitup/pq-client/types';
 import { readShapeOnce } from './shapeRead';
-import { wireBool } from '@/lib/pq/schema';
+import { verifyReplicatedRow } from './rowVerification';
+import { getVerifiedSignPkey } from './cardRegistry';
+import { wireBool } from '@buckitup/pq-client/schema';
 
 // Slot addresses are not constants here: reads are public, so a fixed uuid
-// per slot would be the same address on every account. See lib/pq/slotId for
-// the derived root address and lib/data/slots for the map of the rest.
+// per slot would be the same address on every account. The installed SDK
+// owns the root derivation (@buckitup/pq-client/slotId) and slot map
+// (@buckitup/pq-client/slots).
 
 /**
  * 'queued': signed and in the outbox, which delivers it — the connection was
- * missing, or the write waits behind another. 'awaiting-recovery': durable
- * but not yet signed (locked vault, or no known base); intent recovery signs
- * it later. Neither is on the server yet; neither is lost.
+ * missing, or the write waits behind another. 'awaiting-approval': signed and
+ * in the outbox, held until the device owner approves this account's
+ * user_storage writes. 'awaiting-recovery': durable but not yet signed
+ * (locked vault, or no known base); intent recovery signs it later. None is
+ * on the server yet; none is lost.
  */
-export type StorageSyncStatus = 'synced' | 'syncing' | 'queued' | 'failed' | 'awaiting-recovery';
+export type StorageSyncStatus = 'synced' | 'syncing' | 'queued' | 'failed' | 'awaiting-recovery' | 'awaiting-approval';
 
 // What we persist locally: the server-shaped row plus local-only metadata.
 interface LocalStorageEntry {
@@ -65,7 +71,7 @@ interface LocalStorageEntry {
 // storageIntent.ts). External callers keep importing it from here.
 export { getServerState };
 
-const kvKey = (userHash: string, uuid: string) => `us|${userHash}|${uuid}`;
+const kvKey = localSlotKey;
 
 // Older builds stored the bare row (with a synthetic `version`) instead of
 // the entry wrapper. Normalize on read; the next write rewrites the new shape.
@@ -87,16 +93,27 @@ const getLocalEntry = async (userHash: string, uuid: string): Promise<LocalStora
 
 const tsOf = (row?: UserStorageRow | null): number => Number(row?.owner_timestamp || 0);
 
-/** Freshest readable row: server vs locally pending, by owner_timestamp. */
+/**
+ * Freshest readable row: this device's own copy vs the replicated row, by
+ * owner_timestamp. A replicated row counts only once verified; a tombstone
+ * that wins makes the slot empty.
+ */
 export async function getStorageRow(userHash: string, uuid: string): Promise<UserStorageRow | null> {
 	const [local, server] = await Promise.all([getLocalEntry(userHash, uuid), getServerState(userHash, uuid)]);
+	return freshestReadable(local?.row, server.state === 'found' ? server.row : null);
+}
 
-	const localRow = local && !local.row.deleted_flag ? local.row : undefined;
-	const serverRow = server.state === 'found' && !server.row.deleted_flag ? server.row : undefined;
+export async function getKnownStorageRow(userHash: string, uuid: string): Promise<UserStorageRow | null> {
+	return freshestReadable((await getLocalEntry(userHash, uuid))?.row, getHeldServerRow(userHash, uuid));
+}
 
-	const candidates = [localRow, serverRow].filter((r): r is UserStorageRow => !!r);
+async function freshestReadable(local: UserStorageRow | undefined, replicated: UserStorageRow | null): Promise<UserStorageRow | null> {
+	const verified = !!replicated
+		&& (await verifyReplicatedRow('user_storage', replicated as unknown as Record<string, unknown>, getVerifiedSignPkey)).status === 'verified';
+	const candidates = [local, verified ? replicated : undefined].filter((r): r is UserStorageRow => !!r);
 	if (candidates.length === 0) return null;
-	return candidates.reduce((a, b) => (tsOf(b) > tsOf(a) ? b : a));
+	const freshest = candidates.reduce((a, b) => (tsOf(b) > tsOf(a) ? b : a));
+	return freshest.deleted_flag ? null : freshest;
 }
 
 export interface UpsertResult {
@@ -105,6 +122,7 @@ export interface UpsertResult {
 	 * the write is durably queued and recoverable (locked vault / unknown
 	 * base) — see StorageSyncStatus. */
 	sync: Promise<{ status: StorageSyncStatus; error?: unknown }>;
+	outcome?: Promise<EntryOutcome>;
 }
 
 export interface UpsertOptions {
@@ -123,6 +141,9 @@ export interface UpsertJsonPatchOptions {
 	jsonPatch: Record<string, unknown>;
 	signSkey: Uint8Array | null;
 	deletedFlag?: boolean;
+	knownEmpty?: boolean;
+	/** Keep the patch with the row until delivery, and plan it again on a newer server revision (StorageIntentPayload). */
+	planAgainstLatest?: boolean;
 }
 
 interface StorageEdit {
@@ -131,6 +152,9 @@ interface StorageEdit {
 	deletedFlag: boolean;
 	valueB64?: string;
 	jsonPatch?: Record<string, unknown>;
+	/** Notes-list changes: kept as changes, after any still waiting (notesOps.ts). */
+	notesOps?: NoteOp[];
+	planAgainstLatest?: boolean;
 }
 
 const provisionalRow = (
@@ -165,12 +189,20 @@ async function findUnresolvedStorageIntent(
 }
 
 async function coalesceOrCreateStorageIntent(edit: StorageEdit): Promise<string | null> {
-	const { userHash, uuid, deletedFlag, valueB64, jsonPatch } = edit;
+	const { userHash, uuid, deletedFlag, valueB64, jsonPatch, notesOps } = edit;
+	const planned = edit.planAgainstLatest && jsonPatch ? { planAgainstLatest: true } : {};
 	const existing = await findUnresolvedStorageIntent(userHash, uuid);
+	if (existing && !!notesOps !== !!existing.payload.notesOps) {
+		// The notes slot is written by its changes alone, every other slot never by them.
+		throw new Error(`user_storage ${uuid}: a notes-list change cannot join a write of another kind`);
+	}
 	if (existing) {
-		const next: StorageIntentPayload = jsonPatch
+		const next: StorageIntentPayload = notesOps
+			? { ...existing.payload, deletedFlag, notesOps: [...existing.payload.notesOps!, ...notesOps], revision: (existing.payload.revision ?? 0) + 1 }
+			: jsonPatch
 			? {
 				...existing.payload,
+				...planned,
 				deletedFlag,
 				jsonPatch: mergeJsonPatch(existing.payload.jsonPatch ?? null, jsonPatch),
 				revision: (existing.payload.revision ?? 0) + 1,
@@ -188,6 +220,8 @@ async function coalesceOrCreateStorageIntent(edit: StorageEdit): Promise<string 
 		kind: 'storage', relation: 'user_storage', userHash, uuid, deletedFlag,
 		valueB64: valueB64 ?? '',
 		...(jsonPatch ? { jsonPatch } : {}),
+		...(notesOps ? { notesOps } : {}),
+		...planned,
 		revision: 0,
 	};
 	return enqueueIntent(payload, userHash, 'user_storage');
@@ -202,7 +236,7 @@ async function upsertStorageEditLive(
 	edit: StorageEdit,
 	hashB64: string | null,
 	signSkey: Uint8Array | null,
-	opts: { untilQueued?: boolean } = {}
+	opts: { untilQueued?: boolean; knownEmpty?: boolean } = {}
 ): Promise<UpsertResult> {
 	const { userHash, uuid, deletedFlag } = edit;
 	const key = kvKey(userHash, uuid);
@@ -225,10 +259,13 @@ async function upsertStorageEditLive(
 	// known, so a reload before the write reaches the server still shows it.
 	// With no known value there is nothing to merge onto: a record holding
 	// only the patch would hide the rest of it (the slot map, the vault) for
-	// as long as the write waits.
-	const projectedValue = edit.jsonPatch
-		? await freshestKnownValue(userHash, uuid).then((base) => (base ? projectJsonPatchValue(base, edit.jsonPatch!) : undefined))
-		: edit.valueB64;
+	// as long as the write waits — unless the caller knows there is no rest.
+	const projectedValue = edit.notesOps
+		? await knownValueNow(userHash, uuid).then((base) => projectNotesOpsValue(base, edit.notesOps!, opts.knownEmpty))
+		: edit.jsonPatch
+			? await freshestKnownValue(userHash, uuid).then((base) =>
+				(base || opts.knownEmpty ? projectJsonPatchValue(base, edit.jsonPatch!) : undefined))
+			: edit.valueB64;
 	const projected = provisionalRow(userHash, uuid, projectedValue, deletedFlag, local?.row ?? null);
 	// Nothing new to show: the local copy must not outrank the server's — not
 	// on the first such edit, and not on a later one over that empty copy.
@@ -248,7 +285,11 @@ async function upsertStorageEditLive(
 	if (result.kind === 'already-claimed') {
 		return { row: projected, sync: Promise.resolve({ status: 'syncing' as const }) };
 	}
-	if (result.kind === 'base-unavailable') {
+	if (result.kind === 'settled') {
+		// Nothing was written, and this device's copy is dropped: the slot shows its own value.
+		return { row: local?.row ?? projected, sync: Promise.resolve({ status: 'synced' as const }) };
+	}
+	if (result.kind === 'base-unavailable' || result.kind === 'awaiting-unlock') {
 		assertSessionUnchanged(token, 'upsertStorageEditLive:beforeAwaitingRecoveryBaseUnavailable');
 		await kvSet(key, { row: projected, hash_b64: hashB64, syncStatus: 'awaiting-recovery', syncError: result.message } satisfies LocalStorageEntry, userHash);
 		return { row: projected, sync: Promise.resolve({ status: 'awaiting-recovery' as const, error: result.message }) };
@@ -267,26 +308,42 @@ async function upsertStorageEditLive(
 			return { row: finalRow, sync: Promise.resolve({ status: 'synced' as const }) };
 		}
 		const message = outcome.kind === 'rejected' ? outcome.error : 'discarded before delivery';
+		if (outcome.kind === 'discarded' && (edit.notesOps || edit.planAgainstLatest)) {
+			// A notes-list or keyring row is dropped only to be planned again from
+			// its changes or patch (replanNotesWrites, replanPatchWrites).
+			await kvSet(key, { row: projected, hash_b64: hashB64, syncStatus: 'awaiting-recovery', syncError: message } satisfies LocalStorageEntry, userHash);
+			return { row: projected, sync: Promise.resolve({ status: 'awaiting-recovery' as const }) };
+		}
 		await kvSet(key, { row: projected, hash_b64: hashB64, syncStatus: 'failed', syncError: message } satisfies LocalStorageEntry, userHash);
 		console.warn(`[userStorage] ${uuid}: sync failed:`, message);
 		return { row: projected, sync: Promise.resolve({ status: 'failed' as const, error: message }) };
 	};
-	const markQueued = async (error?: unknown): Promise<UpsertResult> => {
+	const markQueued = async (outcome: Promise<EntryOutcome>, error?: unknown): Promise<UpsertResult> => {
 		assertSessionUnchanged(token, 'upsertStorageEditLive:beforeQueuedProjection');
 		const syncError = error === undefined ? undefined : String((error as Error)?.message || error);
 		await kvSet(key, { row: projected, hash_b64: hashB64, syncStatus: 'queued', syncError } satisfies LocalStorageEntry, userHash);
-		return { row: projected, sync: Promise.resolve({ status: 'queued' as const, error }) };
+		return { row: projected, sync: Promise.resolve({ status: 'queued' as const, error }), outcome };
+	};
+
+	const markAwaitingApproval = async (outcome: Promise<EntryOutcome>): Promise<UpsertResult> => {
+		assertSessionUnchanged(token, 'upsertStorageEditLive:beforeAwaitingApprovalProjection');
+		await kvSet(key, { row: projected, hash_b64: hashB64, syncStatus: 'awaiting-approval' } satisfies LocalStorageEntry, userHash);
+		return { row: projected, sync: Promise.resolve({ status: 'awaiting-approval' as const }), outcome };
 	};
 
 	let handle: DeliveryHandle | null = null;
 	try {
 		handle = await result.dispatchPromise;
 		if (handle.phase === 'accepted') return await settle({ kind: 'accepted' });
+		if (handle.held?.reason === 'awaiting_approval') {
+			void handle.acceptance.then(settle).catch(() => { /* session changed: the next session reads the server */ });
+			return await markAwaitingApproval(handle.acceptance);
+		}
 		if (opts.untilQueued) {
 			// Done for the caller once durable; the local copy still follows
 			// the server's verdict when it comes.
 			void handle.acceptance.then(settle).catch(() => { /* session changed: the next session reads the server */ });
-			return await markQueued();
+			return await markQueued(handle.acceptance);
 		}
 		return await settle(await handle.acceptance);
 	} catch (e: unknown) {
@@ -300,11 +357,20 @@ async function upsertStorageEditLive(
 			? (await queuedSlotWrites(userHash, uuid)).filter((id) => !queuedBefore.has(id)).at(-1) ?? null
 			: null;
 		if (queuedId) {
-			void awaitEntryOutcome(queuedId, userHash).then(settle).catch(() => { /* session changed: the next session reads the server */ });
-			return markQueued(e);
+			const outcome = awaitEntryOutcome(queuedId, userHash);
+			void outcome.then(settle).catch(() => { /* session changed: the next session reads the server */ });
+			return markQueued(outcome, e);
+		}
+		const message = String((e as Error)?.message || e);
+		if (edit.planAgainstLatest && e instanceof IngestError && !e.permanent) {
+			// A keyring row the send found built on another revision than the
+			// server's, dropped to be planned again from its patch (ingest.ts,
+			// requirePatchRowCurrent): waiting, as for the discarded outcome above.
+			assertSessionUnchanged(token, 'upsertStorageEditLive:beforeAwaitingRecoveryReplanned');
+			await kvSet(key, { row: projected, hash_b64: hashB64, syncStatus: 'awaiting-recovery', syncError: message } satisfies LocalStorageEntry, userHash);
+			return { row: projected, sync: Promise.resolve({ status: 'awaiting-recovery' as const, error: e }) };
 		}
 		assertSessionUnchanged(token, 'upsertStorageEditLive:beforeFailedProjectionOnThrow');
-		const message = String((e as Error)?.message || e);
 		await kvSet(key, { row: projected, hash_b64: hashB64, syncStatus: 'failed', syncError: message } satisfies LocalStorageEntry, userHash);
 		console.warn(`[userStorage] ${uuid}: sync failed:`, message);
 		return { row: projected, sync: Promise.resolve({ status: 'failed' as const, error: e }) };
@@ -324,6 +390,17 @@ async function queuedSlotWrites(userHash: string, uuid: string): Promise<string[
 	} catch {
 		return [];
 	}
+}
+
+/** freshestKnownValue without waiting for the user-storage shape: what this device holds now. */
+async function knownValueNow(userHash: string, uuid: string): Promise<string | null> {
+	const [shown, accepted] = await Promise.all([
+		getKnownStorageRow(userHash, uuid).catch(() => null),
+		getAccepted('user_storage', entityKeyFor(userHash, uuid), userHash).catch(() => null) as Promise<UserStorageRow | null>,
+	]);
+	const best = [shown, accepted].filter((r): r is UserStorageRow => !!r?.value_b64)
+		.reduce<UserStorageRow | null>((a, b) => (!a || tsOf(b) > tsOf(a) ? b : a), null);
+	return best?.value_b64 ?? null;
 }
 
 /** The freshest value of a slot this device knows: its own copy, what it last had accepted, or the server's. */
@@ -381,14 +458,15 @@ export async function putStorageJsonPatch(opts: UpsertJsonPatchOptions): Promise
  * it is durable on this device and shown from there, across reloads; the
  * outbox or intent recovery takes it to the server. Resolves with where it
  * is: 'synced' when the server has it, 'queued' when it waits in the
- * outbox, 'awaiting-recovery' when it waits to be signed. Throws only when
+ * outbox, 'awaiting-approval' when it waits there for the device owner's
+ * approval, 'awaiting-recovery' when it waits to be signed. Throws only when
  * it can never get there: refused by the server, or not durable at all.
  */
 export async function saveStorageJsonPatch(
 	opts: UpsertJsonPatchOptions
-): Promise<'synced' | 'queued' | 'awaiting-recovery'> {
-	const { userHash, uuid, jsonPatch, signSkey, deletedFlag = false } = opts;
-	const write = await upsertStorageEditLive({ userHash, uuid, deletedFlag, jsonPatch }, null, signSkey, { untilQueued: true });
+): Promise<'synced' | 'queued' | 'awaiting-recovery' | 'awaiting-approval'> {
+	const { userHash, uuid, jsonPatch, signSkey, deletedFlag = false, knownEmpty = false, planAgainstLatest = false } = opts;
+	const write = await upsertStorageEditLive({ userHash, uuid, deletedFlag, jsonPatch, planAgainstLatest }, null, signSkey, { untilQueued: true, knownEmpty });
 	const sync = await write.sync;
 	if (sync.status === 'failed') throw new Error('The change could not be saved', { cause: sync.error });
 	// 'syncing' here means another context holds this intent for signing: it
@@ -396,11 +474,52 @@ export async function saveStorageJsonPatch(
 	return sync.status === 'syncing' ? 'queued' : sync.status;
 }
 
+export interface SaveNotesOpsOptions {
+	userHash: string;
+	uuid: string;
+	notesOps: NoteOp[];
+	signSkey: Uint8Array | null;
+	knownEmpty?: boolean;
+}
+
+/**
+ * Changes to the notes list (notesOps.ts), saved as saveStorageJsonPatch saves
+ * an edit: once durable on this device, where it is shown from, with the
+ * outbox or intent recovery taking it to the server. Kept as the changes
+ * themselves and planned against the latest slot each time they are written.
+ * 'synced' also when the slot already held them.
+ */
+export async function saveStorageNotesOps(
+	opts: SaveNotesOpsOptions
+): Promise<'synced' | 'queued' | 'awaiting-recovery' | 'awaiting-approval'> {
+	const { userHash, uuid, notesOps, signSkey, knownEmpty = false } = opts;
+	const write = await upsertStorageEditLive({ userHash, uuid, deletedFlag: false, notesOps }, null, signSkey, { untilQueued: true, knownEmpty });
+	const sync = await write.sync;
+	if (sync.status === 'failed') throw new Error('The change could not be saved', { cause: sync.error });
+	return sync.status === 'syncing' ? 'queued' : sync.status;
+}
+
+/**
+ * A write the server has not taken yet, but this device holds durably in the
+ * outbox, which delivers it when the network returns: not lost, not done. A
+ * caller that can act on a local value (and queue its own follow-ups the
+ * same way) tells it apart from a write that failed.
+ */
+export class StorageNotOnServerError extends Error {
+	constructor(readonly status: StorageSyncStatus, cause?: unknown, readonly outcome?: Promise<EntryOutcome>) {
+		super('Saved on this device, but the server did not take it', { cause: cause ?? status });
+	}
+}
+
 // 'awaiting-recovery' is a durable local intent, not a server verdict: it
 // throws here just like 'failed', or a caller would report as saved (or show
-// shares for) a row the server does not have yet.
+// shares for) a row the server does not have yet. Queued writes throw
+// StorageNotOnServerError.
 async function settledOnServer(write: UpsertResult): Promise<UserStorageRow> {
 	const sync = await write.sync;
+	if (sync.status === 'queued' || sync.status === 'syncing' || sync.status === 'awaiting-approval') {
+		throw new StorageNotOnServerError(sync.status, sync.error, write.outcome);
+	}
 	if (sync.status !== 'synced') {
 		throw new Error('Saved on this device, but the server did not take it', { cause: sync.error ?? sync.status });
 	}
@@ -439,10 +558,11 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
  * what identifies the owner's row, and nothing else can.
  *
  * An empty array means nothing is stored there — a legitimate answer meaning
- * this secret has no backup on this server.
+ * this secret has no backup on this server. `anonymous` reads as a client
+ * with no account does, even from a signed-in session (readShapeOnce).
  */
 export async function getPublicStorageRowsByUuid(
-	uuid: string, signal?: AbortSignal,
+	uuid: string, signal?: AbortSignal, { anonymous = false }: { anonymous?: boolean } = {},
 ): Promise<UserStorageRow[]> {
 	// Validation, not sanitization, as with every other identifier this layer
 	// puts in a where clause: encodeURIComponent protects the URL, not the SQL
@@ -455,6 +575,6 @@ export async function getPublicStorageRowsByUuid(
 	// parser runs on a raw shape read, so a tombstone arrives as true, 't', 1
 	// or '1' depending on the hop, and misreading one hands back a vault its
 	// owner deliberately revoked.
-	const rows = await readShapeOnce<UserStorageRow>('user_storage', `uuid='${uuid}'`, signal);
+	const rows = await readShapeOnce<UserStorageRow>('user_storage', `uuid='${uuid}'`, signal, { anonymous });
 	return rows.filter((v) => !wireBool(v.deleted_flag));
 }

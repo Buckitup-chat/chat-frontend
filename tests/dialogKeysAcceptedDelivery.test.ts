@@ -1,11 +1,15 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { useMemoryLocalStore, markDialogKeyPublishedHere } from './helpers/dialogKeyPublished';
 import { startLeaderElection, stopLeaderElection, stopDrainLoop, _setLeaderForTests, _setStorageForTests } from '@/lib/data/outbox';
 import { pinActiveSession } from '@/lib/data/sessionGuard';
+import { makeTestIdentity } from './helpers/signedFixtures';
 import { _setAcceptedSnapshotStorageForTests, getAccepted } from '@/lib/data/acceptedSnapshot';
 import { _setIntentStorageForTests } from '@/lib/data/intents';
 
-const MY_HASH = 'u_' + 'a'.repeat(128);
-const PEER_HASH = 'u_' + 'b'.repeat(128);
+const ME = makeTestIdentity(1, 'me');
+const PEER = makeTestIdentity(2, 'peer');
+const MY_HASH = ME.userHash;
+const PEER_HASH = PEER.userHash;
 const DIALOG_HASH = 'di_' + '4'.repeat(128);
 
 const awaitTxIdSpy = vi.fn(async () => true);
@@ -16,7 +20,7 @@ const keysCollection = {
 	utils: { awaitTxId: awaitTxIdSpy },
 };
 const cardsCollection = {
-	rows: new Map<string, unknown>([[PEER_HASH, { user_hash: PEER_HASH, crypt_pkey: 'peer-pkey' }]]),
+	rows: new Map<string, unknown>([[PEER_HASH, PEER.card]]),
 	async preload() {},
 	get: (k: string) => cardsCollection.rows.get(k),
 };
@@ -28,17 +32,16 @@ vi.mock('@/lib/data/collections', () => ({
 vi.mock('@/libs/enigma', () => ({
 	decodeHexOrBase64: (s: string) => (s ? new Uint8Array([1, 2, 3]) : null),
 }));
-vi.mock('@/libs/DialogCrypto', () => ({
-	DialogCrypto: {
-		deriveSenderMsgKey: () => new Uint8Array(32),
-		wrapSenderMsgKey: async () => ({ peerKemWrapKeyB64: 'wrap', peerWrappedMsgKeyB64: 'wrapped' }),
-		encryptContent: async (_key: unknown, text: string) => `enc(${text})`,
-	},
+vi.mock('@buckitup/pq-client/dialogs', async (importOriginal) => ({
+	...(await importOriginal<typeof import('@buckitup/pq-client/dialogs')>()),
+	deriveSenderMsgKey: () => new Uint8Array(32),
+	wrapSenderMsgKey: async () => ({ peer_kem_wrap_key_b64: 'wrap', peer_wrapped_msg_key_b64: 'wrapped' }),
+	encryptContent: async (_key: unknown, text: string) => `enc(${text})`,
 }));
 vi.mock('@/libs/EncryptionManagerPQ', () => ({
 	EncryptionManagerPQ: {
 		getInstance: () => ({
-			exportVaultKeys: async () => ({ sign_skey: 'AAAA', crypt_skey: 'BBBB', evm_skey: 'cc' }),
+			exportVaultKeys: async () => ME.vault,
 		}),
 	},
 }));
@@ -46,8 +49,6 @@ vi.mock('@/libs/EncryptionManagerPQ', () => ({
 let sent: Array<{ relation: string; txid: number }>;
 vi.mock('@/api/client', () => ({
 	api: {
-		createGenericMutation: (relation: string, row: Record<string, unknown>, _skey: unknown, type: string) =>
-			(type === 'insert' ? { type, modified: row, syncMetadata: { relation } } : { type, changes: row, syncMetadata: { relation } }),
 		ingestWithAuthEach: async (mutations: Array<{ syncMetadata: { relation: string } }>) => {
 			const relation = mutations[0].syncMetadata.relation;
 			const txid = 900 + sent.length;
@@ -58,6 +59,13 @@ vi.mock('@/api/client', () => ({
 			} as unknown as Response;
 		},
 	},
+}));
+
+vi.mock('@buckitup/pq-client/rows', async (importOriginal) => ({
+	...(await importOriginal<typeof import('@buckitup/pq-client/rows')>()),
+	signRow: (_relation: string, row: Record<string, unknown>) => row,
+	rowMutation: (relation: string, row: Record<string, unknown>, type: string) =>
+		(type === 'insert' ? { type, modified: row, syncMetadata: { relation } } : { type, changes: row, syncMetadata: { relation } }),
 }));
 
 const { ensureOwnDialogKeyPublished, materializeMessageIntent } = await import('@/lib/data/messageIntent');
@@ -73,7 +81,8 @@ const makeMemoryStore = () => {
 	};
 };
 
-beforeEach(() => {
+beforeEach(async () => {
+	await useMemoryLocalStore();
 	keysCollection.rows.clear();
 	awaitTxIdSpy.mockClear();
 	sent = [];
@@ -113,15 +122,16 @@ describe('dialog_keys insert completes on SERVER_ACCEPTED, never on shape visibi
 			relation: 'dialog_messages',
 			peerHash: PEER_HASH,
 			dialogHash: DIALOG_HASH,
-			messageId: 'dmsg_test-1',
+			messageId: 'dmsg_01920000-0000-7000-8000-000000000001',
 			ownerHash: MY_HASH,
 			ownerTimestamp: 1,
 			parts: [{ kind: 'text', text: 'hello' }],
 			observedTails: {},
 		}, token);
 
-		expect(readyRow.relation).toBe('dialog_messages');
-		expect(readyRow.row.dialog_hash).toBe(DIALOG_HASH);
+		expect(readyRow).not.toBeNull();
+		expect(readyRow!.relation).toBe('dialog_messages');
+		expect(readyRow!.row.dialog_hash).toBe(DIALOG_HASH);
 		expect(sent).toEqual([{ relation: 'dialog_keys', txid: 900 }]);
 		expect(awaitTxIdSpy).not.toHaveBeenCalled();
 		expect(keysCollection.rows.size).toBe(0);

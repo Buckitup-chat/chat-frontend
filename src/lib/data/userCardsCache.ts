@@ -1,34 +1,20 @@
 import { markTouched } from './readCache';
-import type { UserCardRow } from './types';
+import { openDatabase } from './openDatabase';
+import type { UserCardRow } from '@buckitup/pq-client/types';
 
 const DB_NAME = 'user-synced-cache';
 const DB_VERSION = 1;
 const STORE = 'user_cards';
-const MAIN_STORES = ['user_cards', 'user_storage'];
 const TABLE = 'user_cards';
 
-let dbPromise: Promise<IDBDatabase | null> | null = null;
-
 function openDb(): Promise<IDBDatabase | null> {
-	if (dbPromise) return dbPromise;
-	if (typeof indexedDB === 'undefined') {
-		dbPromise = Promise.resolve(null);
-		return dbPromise;
-	}
-	dbPromise = new Promise((resolve) => {
-		const req = indexedDB.open(DB_NAME, DB_VERSION);
-		req.onupgradeneeded = () => {
-			for (const name of MAIN_STORES) {
-				if (!req.result.objectStoreNames.contains(name)) req.result.createObjectStore(name, { keyPath: '__key' });
-			}
-		};
-		req.onsuccess = () => resolve(req.result);
-		req.onerror = () => {
-			console.warn('[userCardsCache] cannot open IndexedDB:', req.error);
-			resolve(null);
-		};
+	if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+	return openDatabase(DB_NAME, DB_VERSION, (db) => {
+		if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE, { keyPath: '__key' });
+	}).catch((e) => {
+		console.warn('[userCardsCache] cannot open IndexedDB:', e);
+		return null;
 	});
-	return dbPromise;
 }
 
 function run<T>(mode: 'readonly' | 'readwrite', fn: (store: IDBObjectStore) => IDBRequest<T>): Promise<T | undefined> {
@@ -43,10 +29,7 @@ function run<T>(mode: 'readonly' | 'readwrite', fn: (store: IDBObjectStore) => I
 	});
 }
 
-const fromDisk = ({ __key: _key, ...record }: Record<string, unknown>): UserCardRow => ({
-	...record,
-	...(typeof record.owner_timestamp === 'bigint' ? { owner_timestamp: Number(record.owner_timestamp) } : {}),
-}) as unknown as UserCardRow;
+const fromDisk = ({ __key: _key, ...record }: Record<string, unknown>): UserCardRow => record as unknown as UserCardRow;
 
 export async function readCachedCards(): Promise<UserCardRow[]> {
 	try {

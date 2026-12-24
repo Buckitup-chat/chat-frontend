@@ -13,6 +13,8 @@ import {
 	getUserCardsCollection,
 	getUserStorageCollection,
 } from './collections';
+import { isShapeBlocked } from './accessGate';
+import { shapeOfTable } from './writeContracts';
 
 interface AwaitableCollection {
 	utils?: { awaitTxId?: (txId: number, timeout?: number) => Promise<boolean> };
@@ -89,12 +91,17 @@ export function scopeForRelation(
  *
  * The wait is retried once with a longer budget before giving up, since the
  * common case is a slow shape rather than a lost one.
+ *
+ * A txid seen is the scope's replicated state catching up, not any row's
+ * verification: whether a row is this operation's revision and verifies is
+ * operationLifecycle's question.
  */
 export async function awaitShapeVisibility(
 	collection: AwaitableCollection | null,
 	txids: number[],
 	label = 'shape'
 ): Promise<boolean> {
+	if (isShapeBlocked(shapeOfTable(label))) return true;
 	const awaitTxId = collection?.utils?.awaitTxId;
 	if (!awaitTxId || txids.length === 0) return true;
 

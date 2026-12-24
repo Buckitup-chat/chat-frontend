@@ -17,15 +17,34 @@ const routes = [
 
 	{
 		path: '/chats',
-		name: 'chats',
-		component: () => import('../views/Page_Empty.vue'),
-		meta: { auth: true, name: 'Chats' },
+		redirect: { name: 'users' },
 	},
 	{
 		path: '/chat/:address',
 		name: 'chat',
 		component: () => import('../views/chats/Page_Chat.vue'),
 		meta: { auth: true, name: 'Chat' },
+	},
+
+	{
+		path: '/notes',
+		name: 'notes',
+		component: () => import('../views/Page_Empty.vue'),
+		meta: { auth: true, name: 'Notes' },
+	},
+	// A note of the account opens in the chat screen, written by its notes identity.
+	{
+		path: '/note/:noteId',
+		name: 'note',
+		component: () => import('../views/chats/Page_Chat.vue'),
+		meta: { auth: true, name: 'Note' },
+	},
+	// A recovered note: its dialog, with no entry in the list — read and deleted only.
+	{
+		path: '/note/unnamed/:peerHash',
+		name: 'note_unnamed',
+		component: () => import('../views/chats/Page_Chat.vue'),
+		meta: { auth: true, name: 'Unnamed note' },
 	},
 
 	{
@@ -53,12 +72,13 @@ const routes = [
 		component: () => import('../views/contacts/Page_Contact.vue'),
 		meta: { auth: true, name: 'Contact' },
 	},
-	// {
-	// 	path: '/users',
-	// 	name: 'users',
-	// 	component: () => import('../views/users/Users_List.vue'),
-	// 	meta: { auth: true, name: 'Users' },
-	// },
+	// Everyone on the connected server: the list lives in the menu (Menu_Users), the page beside it is empty.
+	{
+		path: '/users',
+		name: 'users',
+		component: () => import('../views/Page_Empty.vue'),
+		meta: { auth: true, name: 'Server' },
+	},
 	{
 		path: '/storage-api-client',
 		name: 'storage_api_client',
@@ -90,22 +110,34 @@ const routes = [
 			},
 
 			{
+				path: 'checkpoints',
+				name: 'account_checkpoints',
+				component: () => import('../views/account/Page_Account_Checkpoints.vue'),
+				meta: { auth: true, name: 'Checkpoints', sub: true },
+			},
+			{
 				path: 'notifications',
 				name: 'account_notifications',
 				component: () => import('../views/account/Page_Account_Notifications.vue'),
 				meta: { auth: true, name: 'Account Notifications', sub: true },
 			},
 			{
+				path: 'storage',
+				name: 'account_storage',
+				component: () => import('../views/account/Page_Account_Storage.vue'),
+				meta: { auth: true, name: 'Storage on this device', sub: true },
+			},
+			{
+				path: 'install',
+				name: 'account_install',
+				component: () => import('../views/account/Page_Account_Install.vue'),
+				meta: { auth: true, name: 'Install app', sub: true },
+			},
+			{
 				path: 'settings',
 				name: 'account_settings',
 				component: () => import('../views/account/Page_Account_Settings.vue'),
 				meta: { auth: true, name: 'Account Settings', sub: true },
-			},
-			{
-				path: 'transactions',
-				name: 'account_transactions',
-				component: () => import('../views/account/Page_Account_Transactions.vue'),
-				meta: { auth: true, name: 'Account Transactions', sub: true },
 			},
 		],
 	},

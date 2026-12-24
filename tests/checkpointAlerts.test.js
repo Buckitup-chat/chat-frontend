@@ -4,19 +4,16 @@
 // author's own) and the pointer store backed by memory.
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { setActivePinia, createPinia } from 'pinia';
-import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
-import { ml_kem1024 } from '@noble/post-quantum/ml-kem.js';
-import * as secp from '@noble/secp256k1';
-import { sha3_512 } from '@noble/hashes/sha3';
 import { bytesToHex } from '@noble/hashes/utils';
-import { signFields, deriveSignHash, toBase64 } from '@/lib/pq/signature';
+import { signFields, deriveSignHash } from '@buckitup/pq-client/signature';
 import { resetCardRegistry } from '@/lib/data/cardRegistry';
+import { makeTestIdentity, signedDialogKeyRow } from './helpers/signedFixtures';
 import { _setStoreForTests } from '@/lib/data/localStore';
 import { savePointer, loadPointer } from '@/lib/data/checkpointAlerts';
 import {
 	deriveFrontierRoot, buildViewTree,
 	CHECKPOINT_VERSION, REDUCER_VERSION, TREE_VERSION,
-} from '@/lib/pq/checkpoint';
+} from '@buckitup/pq-client/checkpoint';
 
 let messagePreloads = 0;
 const makeCollection = (rows = {}, counted = false) => ({
@@ -50,36 +47,8 @@ vi.mock('@/libs/EncryptionManagerPQ', () => ({
 }));
 
 const { useDialogsStore } = await import('@/store/dialogs.store');
-const { DialogCrypto } = await import('@/libs/DialogCrypto');
-const { encodeContent } = await import('@/lib/pq/content');
-
-const makeIdentity = (seed) => {
-	const sign = ml_dsa87.keygen(new Uint8Array(32).fill(seed));
-	const kem = ml_kem1024.keygen(new Uint8Array(64).fill(seed));
-	const contactSk = new Uint8Array(32).fill(seed);
-	const contactPk = secp.getPublicKey(contactSk, true);
-	const userHash = 'u_' + bytesToHex(sha3_512(sign.publicKey));
-	const card = {
-		user_hash: userHash,
-		sign_pkey: toBase64(sign.publicKey),
-		crypt_pkey: toBase64(kem.publicKey),
-		crypt_cert: toBase64(ml_dsa87.sign(kem.publicKey, sign.secretKey)),
-		contact_pkey: toBase64(contactPk),
-		contact_cert: toBase64(ml_dsa87.sign(contactPk, sign.secretKey)),
-		name: `u-${seed}`,
-		deleted_flag: false,
-		owner_timestamp: 1_700_000_000,
-	};
-	card.sign_b64 = signFields(card, sign.secretKey);
-	return {
-		sign, kem, contactSk, userHash, card,
-		vault: {
-			sign_skey: toBase64(sign.secretKey),
-			crypt_skey: toBase64(kem.secretKey),
-			evm_skey: bytesToHex(contactSk),
-		},
-	};
-};
+const { deriveSenderMsgKey, encryptContent } = await import('@buckitup/pq-client/dialogs');
+const { encodeContent } = await import('@buckitup/pq-client/content');
 
 const M1 = 'dmsg_0192aaaa-0000-7000-8000-000000000001';
 const M2 = 'dmsg_0192aadd-0000-7000-8000-000000000002';
@@ -93,14 +62,14 @@ describe('checkpoint alerts', () => {
 			message_id: messageId,
 			dialog_hash: dialogHash,
 			sender_hash: me.userHash,
-			content_b64: await DialogCrypto.encryptContent(key, encodeContent(contentParts)),
+			content_b64: await encryptContent(key, encodeContent(contentParts)),
 			deleted_flag: false,
-			refs_map_b64: await DialogCrypto.encryptContent(key, JSON.stringify(refs)),
+			refs_map_b64: await encryptContent(key, JSON.stringify(refs)),
 			parent_sign_hash: null,
 			owner_timestamp: 1_700_000_500,
 			...tweak,
 		};
-		const sign_b64 = signFields(fields, me.sign.secretKey);
+		const sign_b64 = signFields(fields, me.signSkey);
 		return { ...fields, sign_b64, sign_hash: deriveSignHash('dms_', sign_b64) };
 	};
 
@@ -124,15 +93,14 @@ describe('checkpoint alerts', () => {
 	const seed = (...rows) => { for (const r of rows) collections.dialog.messages.rows.set(r.message_id, r); };
 
 	const keyRowId = () => `${dialogHash}|${me.userHash}`;
-	const seedKeyRow = () => collections.dialog.keys.rows.set(keyRowId(), {
-		dialog_hash: dialogHash, sender_hash: me.userHash, peer_hash: peer, deleted_flag: false,
-	});
+	const seedKeyRow = () => collections.dialog.keys.rows.set(keyRowId(),
+		signedDialogKeyRow(me, { dialog_hash: dialogHash, peer_hash: peer }));
 
 	// The sweep only visits dialogs holding a checkpoint pointer — the same
 	// registration signing a checkpoint performs.
 	const indexDialog = () => savePointer(me.userHash, dialogHash, {
 		checkpoint: { messageId: M1, viewRoot: 'dvr_x', frontierRoot: 'dfr_x', createdAt: 1 },
-		scannedTo: 0,
+		scannedTo: null,
 	});
 
 	beforeEach(async () => {
@@ -148,10 +116,10 @@ describe('checkpoint alerts', () => {
 			async keys() { return [...mem.keys()]; },
 			async clear() { mem.clear(); },
 		});
-		me = makeIdentity(11);
+		me = makeTestIdentity(11);
 		HOLDER.user.currentUserHash = me.userHash;
 		HOLDER.vault = me.vault;
-		peer = makeIdentity(12).userHash;
+		peer = makeTestIdentity(12).userHash;
 		collections = {
 			cards: makeCollection({ [me.userHash]: me.card }),
 			dialog: { keys: makeCollection(), messages: makeCollection({}, true), versions: makeCollection(), reactions: makeCollection(), receipts: makeCollection() },
@@ -159,7 +127,7 @@ describe('checkpoint alerts', () => {
 		store = useDialogsStore();
 		dialogHash = store.getDialogHash(peer);
 		seedKeyRow();
-		key = DialogCrypto.deriveSenderMsgKey(me.sign.secretKey, me.kem.secretKey, bytesToHex(me.contactSk), peer);
+		key = deriveSenderMsgKey(me.signSkey, me.kemSkey, peer);
 	});
 
 	// The full pipeline on real rows: a signed checkpoint in the feed, the
@@ -196,6 +164,44 @@ describe('checkpoint alerts', () => {
 		seedKeyRow(); // the key row replicates
 		const found = await store.refreshCheckpointAlert(peer);
 		expect(found).toMatchObject({ changed: false, messageId: CP });
+	});
+
+	// #101: the watermark sits on the newest row the last scan decoded. A
+	// checkpoint signed on another device in that same millisecond, and newer
+	// by id, arrives later; the next scan must still find it, or the dialog
+	// keeps an alert the person already cleared there.
+	it('finds a later-arriving checkpoint in the watermark\'s millisecond', async () => {
+		const M0 = 'dmsg_0192aabb-0000-7000-8000-000000000004';
+		const CP2 = 'dmsg_0192aacc-0000-7000-8000-000000000009'; // CP's millisecond, newer by id
+		const r1 = await row(M1, [{ kind: 'text', text: 'hi' }]);
+		const r0 = await row(M0, [{ kind: 'text', text: 'also here' }]);
+		const cp = await row(CP, [checkpointPart([r1])], { [M1]: r1.sign_hash });
+		seed(r1, r0, cp);
+		expect(await store.refreshCheckpointAlert(peer)).toMatchObject({ changed: true, messageId: CP });
+
+		seed(await row(CP2, [checkpointPart([r1, r0, cp])], { [M1]: r1.sign_hash, [M0]: r0.sign_hash, [CP]: cp.sign_hash }));
+		expect(await store.refreshCheckpointAlert(peer)).toMatchObject({ changed: false, messageId: CP2 });
+	});
+
+	// A rescan from the start (a pointer whose watermark is unset, or was a
+	// millisecond before #101) meets older checkpoints too. While the known
+	// one cannot be read, an older one must not take its place.
+	it('keeps the known checkpoint over an older one while the known one cannot be read', async () => {
+		const CP0 = 'dmsg_0192aabb-0000-7000-8000-000000000005';
+		const r1 = await row(M1, [{ kind: 'text', text: 'hi' }]);
+		const part = checkpointPart([r1]);
+		seed(
+			r1,
+			await row(CP0, [checkpointPart([r1])], { [M1]: r1.sign_hash }),
+			await row(CP, [part], { [M1]: r1.sign_hash }, { content_b64: 'AAAA' }),
+		);
+		await savePointer(me.userHash, dialogHash, {
+			checkpoint: { messageId: CP, viewRoot: part.viewRoot, frontierRoot: part.frontierRoot, createdAt: part.createdAt },
+			scannedTo: null,
+		});
+
+		expect(await store.refreshCheckpointAlert(peer)).toMatchObject({ messageId: CP });
+		expect((await loadPointer(me.userHash, dialogHash)).checkpoint.messageId).toBe(CP);
 	});
 
 	// Roots from other checkpoint semantics are incomparable with locally
@@ -296,6 +302,46 @@ describe('checkpoint alerts', () => {
 		const b = store.scanCheckpointAlerts([peer]);
 		await Promise.all([a, b]);
 		expect(messagePreloads).toBe(1);
+	});
+
+	// The Checkpoints screen lists the dialogs this device holds a pointer
+	// for — the same index the sweep is bounded by.
+	it('checkpointPeers names only the peers whose dialog holds a pointer', async () => {
+		const stranger = makeTestIdentity(13).userHash;
+		expect(await store.checkpointPeers([peer, stranger, me.userHash])).toEqual([]);
+		await indexDialog();
+		expect(await store.checkpointPeers([peer, stranger, me.userHash, ''])).toEqual([peer]);
+	});
+
+	// The pointer keeps the roots, not the frontier the diff needs: the
+	// screen reads the part back from the message the pointer names.
+	it('readCheckpointPart reads the part back from the pointer\'s own message', async () => {
+		const r1 = await row(M1, [{ kind: 'text', text: 'hi' }]);
+		const part = checkpointPart([r1]);
+		seed(r1, await row(CP, [part], { [M1]: r1.sign_hash }));
+
+		expect(await store.readCheckpointPart(peer, CP)).toMatchObject({
+			kind: 'checkpoint', viewRoot: part.viewRoot, frontierRoot: part.frontierRoot, frontier: part.frontier,
+		});
+		expect(await store.readCheckpointPart(peer, M1)).toBe(null); // a message without one
+		expect(await store.readCheckpointPart(peer, M2)).toBe(null); // not in the dialog
+	});
+
+	// The whole path the screen takes for a dialog that moved: the alert,
+	// the part, the dialog's own comparison, and the words for it.
+	it('a moved dialog compares the way the dialog itself shows it', async () => {
+		const { loadCheckpointComparison } = await import('@/lib/data/checkpointComparison');
+		const { countCheckpointChanges, checkpointSummaryText } = await import('@/lib/data/checkpointSummary');
+		const r1 = await row(M1, [{ kind: 'text', text: 'hi' }]);
+		const cp = await row(CP, [checkpointPart([r1])], { [M1]: r1.sign_hash });
+		seed(r1, cp, await row(M2, [{ kind: 'text', text: 'later' }], { [CP]: cp.sign_hash }));
+
+		const alert = await store.refreshCheckpointAlert(peer);
+		expect(alert).toMatchObject({ changed: true, messageId: CP });
+		const part = await store.readCheckpointPart(peer, alert.messageId);
+		const result = await loadCheckpointComparison(store, peer, part, alert.messageId);
+		expect(result).toMatchObject({ kind: 'diff', changes: [], futureAdded: { count: 1, firstMessageId: M2 } });
+		expect(checkpointSummaryText(countCheckpointChanges(result.changes, result.futureAdded))).toBe('1 new after');
 	});
 
 });

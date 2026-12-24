@@ -3,7 +3,7 @@
 // must be distinguishable — "nothing is stored here" and "the server did not
 // answer" lead to opposite next steps for the person recovering.
 import { describe, it, expect } from 'vitest';
-import { newWrapKey, deriveVaultLocator } from '@/lib/pq/vaultEnvelope';
+import { newWrapKey, deriveVaultLocator } from '@buckitup/pq-client/vaultEnvelope';
 import { getPublicStorageRowsByUuid } from '@/lib/data/userStorage';
 
 const row = (locator: string, over: Record<string, unknown> = {}) => ({
@@ -17,7 +17,7 @@ const read = async (locator: string, payload: unknown, status = 200) => {
 	let url = '';
 	globalThis.fetch = (async (requested: string) => {
 		url = String(requested);
-		return { ok: status === 200, status, json: async () => payload };
+		return { ok: status === 200, status, json: async () => (Array.isArray(payload) ? [...payload, { headers: { control: 'up-to-date' } }] : payload) };
 	}) as never;
 	try {
 		return { rows: await getPublicStorageRowsByUuid(locator), url };

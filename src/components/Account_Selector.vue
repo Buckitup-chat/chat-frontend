@@ -29,7 +29,7 @@
 
 			<div class="_list">
 				<div class="_contact" @click="selectPQ(account)" v-for="account in $userPQ.myLocalUsers"
-					:class="{ _selected: account.user_hash === selected?.user_hash, _connected: account.user_hash === $userPQ.currentUser?.user_hash }">
+					:class="{ _selected: account.user_hash === selected?.user_hash, _connected: isOpen(account) }">
 					<Account_Item_PQ :account="account" />
 				</div>
 			</div>
@@ -37,18 +37,23 @@
 
 		<div class="d-flex w-100" v-if="selected">
 			<button type="button" class="btn btn-dark d-flex justify-content-center align-items-center w-100"
-				v-if="selected.user_hash === $userPQ.currentUser?.user_hash" @click="logout()">
-				<i class="_icon_signout bg-white me-2"></i> Logout
+				v-if="isOpen(selected)" @click="logout()">
+				<i class="_icon_logout bg-white me-2"></i> Logout
 			</button>
 
 			<button type="button" class="btn btn-dark d-flex justify-content-center align-items-center w-100"
-				v-if="selected.user_hash !== $userPQ.currentUser?.user_hash" @click="signinPQ()">
+				v-if="isOpen(selected) && !isActive(selected)" data-test="account-return-master" @click="returnToMaster()">
+				<i class="_icon_signin bg-white me-2"></i> Return
+			</button>
+
+			<button type="button" class="btn btn-dark d-flex justify-content-center align-items-center w-100"
+				v-if="!isOpen(selected)" @click="signinPQ()">
 				<i class="_icon_signin bg-white me-2"></i> Sign in
 			</button>
 
 			<button type="button" class="btn btn-dark d-flex justify-content-center align-items-center ms-1"
-				@click="$mitt.emit('modal::open', { id: 'account_backup' })"
-				v-if="selected.user_hash === $userPQ.currentUser?.user_hash" v-tooltip="'Backup account data'">
+				@click="openBackupCenter()"
+				v-if="isActive(selected)" v-tooltip="'Backup account data'">
 				<i class="_icon_backups bg-white px-2"></i>
 			</button>
 
@@ -116,22 +121,15 @@ h6 {
 </style>
 
 <script setup>
-import { web3Store } from '@/store/web3.store';
-
 import { userPQStore } from '@/store/userPQ.store';
 
-import { userStore } from '@/store/user.store';
-
-import { useLoader } from '@/composables/useLoader';
 
 
-import { computed, inject, ref, onMounted, nextTick } from 'vue';
+import { inject, ref, onMounted, nextTick } from 'vue';
 // import Account_Item from '@/components/Account_Item.vue';
 import Account_Item_PQ from '@/components/Account_Item_PQ.vue';
 
 const $mitt = inject('$mitt');
-const $loader = useLoader();
-const $web3 = web3Store();
 // const $user = userStore();
 const $userPQ = userPQStore();
 
@@ -170,10 +168,26 @@ onMounted(async () => {
 // 	signin();
 // };
 
+// The account the passkey opened is open while another identity of it is
+// active: returning to it needs no passkey.
+const isActive = (account) => !!account && account.user_hash === $userPQ.currentUser?.user_hash;
+const isOpen = (account) => isActive(account) || (!!account && account.user_hash === $userPQ.masterUserHash);
+
 const selectPQ = (account) => {
 	reset();
 	selected.value = account;
+	if (isOpen(account)) return;
 	signinPQ();
+};
+
+const returnToMaster = async () => {
+	try {
+		await $userPQ.returnToMaster();
+		$mitt.emit('modal::close');
+	} catch (error) {
+		console.error('return to master', error);
+		$swal.fire({ icon: 'error', title: 'Could not switch', text: error?.message ?? String(error) });
+	}
 };
 
 const reset = () => {
@@ -260,8 +274,6 @@ const reset = () => {
 // 			},
 // 		});
 
-// 		await $user.checkMetaWallet();
-
 // 		nextTick(() => {
 // 			try {
 // 				$router.replace({ name: 'account_info' });
@@ -322,8 +334,6 @@ const signinPQ = async () => {
 		// 	},
 		// });
 
-		// await $user.checkMetaWallet();
-
 		nextTick(() => {
 			try {
 				$router.replace({ name: 'account_info' });
@@ -335,11 +345,36 @@ const signinPQ = async () => {
 		$mitt.emit('modal::close');
 	} catch (error) {
 		console.error('signin', error);
+		if (error?.name === 'LocalVaultMissingError') {
+			$swal.fire({
+				icon: 'error',
+				title: 'Account keys missing on this device',
+				text: 'Restore this account from a backup or another device.',
+			});
+		} else if (error?.name === 'AccountPasskeyMismatchError') {
+			$swal.fire({
+				icon: 'error',
+				title: 'Passkey belongs to another account',
+				text: 'Choose the Bitwarden passkey for the selected account and try again.',
+			});
+		} else if (error?.name === 'PrfMissingError') {
+			$swal.fire({
+				icon: 'error',
+				title: 'This passkey did not unlock the account',
+				text: 'The browser or passkey provider in use here does not support the PRF extension this account is locked with. Sign in where it is supported, or restore the account from a backup.',
+			});
+		}
 	}
 
 	console.log('is loader next')
 
 	// $loader.hide();
+};
+
+// Every backup of the account is in Backup Center: the file, guardians, passkey recovery.
+const openBackupCenter = () => {
+	$mitt.emit('modal::close');
+	$router.push({ name: 'account_backups' });
 };
 
 const deleteAccount = async () => {

@@ -7,7 +7,12 @@
 // success only if the server row is byte-identical to ours, which we can
 // verify by comparing signatures — a retry re-sends the same signed object.
 import { getDialogCollections, getUserCardsCollection, getUserStorageCollection } from './collections';
-import { toBytes } from '@/lib/pq/signature';
+import { toBytes } from '@buckitup/pq-client/signature';
+import { wireBool } from '@buckitup/pq-client/rows';
+import { markSignedRows } from './noteDialogs';
+import type { DerivedSigner } from './sessionIdentities';
+import { cardVerification } from './userCardsLink';
+import type { UserCardRow } from '@buckitup/pq-client/types';
 
 export interface MutationLike {
 	type?: string;
@@ -89,6 +94,49 @@ const sameSignature = (a: string | Uint8Array | null | undefined, b: string | Ui
  * arrives through the shape stream, which may lag the 422 by a moment.
  */
 export async function mutationAppliedOnServer(mutation: MutationLike, opts: { attempts?: number; delayMs?: number } = {}): Promise<boolean> {
+	return rowStandsOnServer(mutation, (remote, row) => sameSignature(remote.sign_b64 as string | Uint8Array | null | undefined, row.sign_b64 as string | Uint8Array | null | undefined), opts);
+}
+
+/**
+ * As mutationAppliedOnServer, for a row signed by an identity derived from the
+ * account (sessionIdentities.ts). Every device derives the same identity but
+ * signs its own card, so for a card any valid one under the same user_hash —
+ * the same key, the hash being its digest — is the one this device meant.
+ * A note's dialog key likewise, when this one is a live key being inserted:
+ * every device wraps the same sender_msg_key, derived from the note, so any
+ * verified live row of the same author to the same peer carries what this one
+ * would. Any other change of a key — its deletion above all — stands only as
+ * the exact row. A persona's card counts the same way; whose it is, the
+ * creation decides from the server's row (EncryptionManagerPQ.createPersona).
+ */
+export async function derivedRowAppliedOnServer(mutation: MutationLike, signer: DerivedSigner = { kind: 'notes' }): Promise<boolean> {
+	// A note identity's dialog row is a note's: its dialog is read as a note's,
+	// even on a reload's replay before any note is opened (noteDialogs.ts).
+	markSignedRows([mutation], signer);
+	const relation = mutation.syncMetadata?.relation;
+	if (relation === 'user_cards') {
+		return rowStandsOnServer(mutation, (remote) => cardVerification(remote as UserCardRow).status === 'verified');
+	}
+	if (relation === 'dialog_keys' && isLiveKeyInsert(mutation)) {
+		return rowStandsOnServer(mutation, async (remote, row) => {
+			if (remote.peer_hash !== row.peer_hash || wireBool(remote.deleted_flag)) return false;
+			const [{ verifyReplicatedRow }, { getVerifiedSignPkey }] = await Promise.all([import('./rowVerification'), import('./cardRegistry')]);
+			return (await verifyReplicatedRow('dialog_keys', remote, getVerifiedSignPkey)).status === 'verified';
+		});
+	}
+	return mutationAppliedOnServer(mutation);
+}
+
+const isLiveKeyInsert = (mutation: MutationLike): boolean => {
+	const row = rowOf(mutation);
+	return mutation.type === 'insert' && !!row && !wireBool(row.deleted_flag);
+};
+
+async function rowStandsOnServer(
+	mutation: MutationLike,
+	matches: (remote: Record<string, unknown>, row: Record<string, unknown>) => boolean | Promise<boolean>,
+	opts: { attempts?: number; delayMs?: number } = {},
+): Promise<boolean> {
 	const { attempts = 4, delayMs = 500 } = opts;
 	const relation = mutation.syncMetadata?.relation;
 	const row = rowOf(mutation);
@@ -97,9 +145,7 @@ export async function mutationAppliedOnServer(mutation: MutationLike, opts: { at
 	for (let i = 0; i < attempts; i++) {
 		try {
 			const remote = await lookup(relation, row);
-			if (remote) {
-				return sameSignature(remote.sign_b64 as string | Uint8Array | null | undefined, row.sign_b64 as string | Uint8Array | null | undefined);
-			}
+			if (remote) return await matches(remote, row);
 		} catch (e) {
 			console.warn('[data] confirm lookup failed:', e);
 		}

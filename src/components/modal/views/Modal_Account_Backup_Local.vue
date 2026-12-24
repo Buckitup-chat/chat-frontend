@@ -1,6 +1,9 @@
 <template>
 	<div>
-		<div class="text-secondary mb-3 mt-3">Save backup file on your device, make sure to set secured password.</div>
+		<div v-if="exportOf" class="text-secondary mb-3 mt-3" data-test="backup-export-of">
+			Save a backup file of <strong>{{ inputData.name }}</strong>, an account added to yours. It restores that account on its own.
+		</div>
+		<div v-else class="text-secondary mb-3 mt-3">Save backup file on your device, make sure to set secured password.</div>
 
 		<div class="mb-3">
 			<div class="form-check form-switch mb-2">
@@ -32,6 +35,10 @@
 				<ul class="small text-danger mt-1" v-if="dirty && passwordErrors.length">
 					<li v-for="error in passwordErrors" :key="error">{{ error }}</li>
 				</ul>
+				<div v-if="!exportOf && $userPQ.activeIsMaster" class="form-check form-switch mt-2">
+					<input class="form-check-input" type="checkbox" role="switch" id="includekeyring" v-model="includeKeyring" data-test="backup-include-keyring" />
+					<label class="form-check-label _pointer" for="includekeyring">Include added accounts and personas</label>
+				</div>
 			</template>
 		</div>
 
@@ -44,14 +51,41 @@
 
 <script setup>
 import { useLocalBackupExport } from '@/composables/useLocalBackupExport';
+import { userPQStore } from '@/store/userPQ.store';
 import { inject } from 'vue';
 import errorMessage from '@/utils/errorMessage';
+
+const props = defineProps({ inputData: { type: Object, default: () => ({}) } });
 
 const $swal = inject('$swal');
 const $mitt = inject('$mitt');
 
-const { protect, showPassword, password, dirty, processing, passwordErrors, exportToFile } =
-	useLocalBackupExport();
+// `exportOf`: an added account of the master, exported from its keyring entry (before detaching it, say).
+// The set's store is loaded only then: the active account's own export does not need it.
+const exportOf = props.inputData?.exportOf;
+const source = exportOf
+	? {
+		name: props.inputData?.name ?? '',
+		load: async () => (await import('@/store/identitySet.store')).useIdentitySetStore().exportAccount(exportOf),
+	}
+	: null;
+
+// The added accounts cannot be checked with the server now: the file can still be saved without them.
+async function saveWithoutKeyring(e) {
+	const answer = await $swal.fire({
+		icon: 'warning',
+		title: 'Added accounts not included',
+		text: errorMessage(e),
+		showCancelButton: true,
+		confirmButtonText: 'Save without them',
+		cancelButtonText: 'Cancel',
+	});
+	return !!answer?.isConfirmed;
+}
+
+const $userPQ = userPQStore();
+const { protect, includeKeyring, showPassword, password, dirty, processing, passwordErrors, exportToFile } =
+	useLocalBackupExport({ source, saveWithoutKeyring });
 
 const backup = async () => {
 	try {

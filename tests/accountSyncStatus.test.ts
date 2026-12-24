@@ -1,11 +1,11 @@
 // @vitest-environment jsdom
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 import { reactive, nextTick, watch } from 'vue';
-import { mount } from '@vue/test-utils';
+import { enableAutoUnmount, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import {
 	_setStorageForTests, enqueue, recordFailure, markServerAccepted, markReconciled, resolveEntry,
-	requeueEntry, discardEntry,
+	requeueEntry, discardEntry, discardCorruptOutboxRecord,
 } from '@/lib/data/outbox';
 import { accountSyncState, useAccountSyncStatus } from '@/composables/useAccountSyncStatus';
 import { _setIntentStorageForTests, enqueueIntent, updateIntent, resolveIntent } from '@/lib/data/intents';
@@ -20,6 +20,7 @@ const PEER = 'u_' + 'a'.repeat(128);
 
 const userPQ = reactive({
 	allNetworkUsers: [{ user_hash: PEER, name: 'Peer' }],
+	contacts: [],
 	currentUserHash: ME,
 	isOnline: true,
 });
@@ -28,11 +29,15 @@ vi.mock('@/store/userPQ.store', () => ({ userPQStore: () => userPQ }));
 vi.mock('@/store/dialogs.store', () => ({
 	useDialogsStore: () => ({ alertingPeers: new Set(), checkpointAlerts: new Map(), scanCheckpointAlerts: () => {} }),
 }));
+// Contacts' photos are not what this file tests; their store pulls in the
+// vault library, which only loads in a browser.
+vi.mock('@/store/avatars.store', () => ({ useAvatarsStore: () => ({ contactAvatarSrc: () => '', peerAvatarSrc: () => '' }) }));
 vi.mock('@/store/transfers.store', () => ({
 	useTransfersStore: () => ({ transferPeers: new Set() }),
 }));
 
-const UserList = (await import('@/components/UserList.vue')).default;
+const UsersList = (await import('@/views/users/Users_List.vue')).default;
+enableAutoUnmount(afterEach);
 
 const memoryStore = () => ({
 	_map: new Map<string, string>(),
@@ -43,11 +48,11 @@ const memoryStore = () => ({
 	async clear() { this._map.clear(); },
 });
 
-const message = { type: 'insert', syncMetadata: { relation: 'dialog_messages' } };
+const message = { type: 'insert', modified: { message_id: 'm1' }, syncMetadata: { relation: 'dialog_messages' } };
 
 const mountList = () => {
 	setActivePinia(createPinia());
-	return mount(UserList, { props: { selected: [] }, global: { stubs: { Account_Item_PQ: true } } });
+	return mount(UsersList, { props: { selected: [] }, global: { stubs: { ServerUserRow: true } } });
 };
 const statusText = (w: ReturnType<typeof mountList>) => w.find('.sync-status .status-text').text();
 const statusDot = (w: ReturnType<typeof mountList>) => w.find('.sync-status .status-dot');
@@ -109,6 +114,19 @@ describe('global sync status', () => {
 		await vi.waitFor(() => expect(statusText(w)).toBe('Synced'));
 	});
 
+	it('a corrupt stored record is Needs attention until it is explicitly discarded', async () => {
+		const w = mountList();
+		const id = await enqueue([message], ME) as string;
+		const entry = JSON.parse(await currentStore.get(id) as string);
+		await currentStore.set(id, JSON.stringify({ ...entry, mutations: [null] }));
+		await enqueue([message], ME);
+
+		await vi.waitFor(() => expect(statusText(w)).toBe('Needs attention'));
+
+		await discardCorruptOutboxRecord(ME, id);
+		await vi.waitFor(() => expect(statusText(w)).toBe('Syncing')); // the second write is still pending
+	});
+
 	it('a quarantined write is Needs attention, never the green Synced', async () => {
 		const w = mountList();
 		await vi.waitFor(() => expect(statusText(w)).toBe('Synced'));
@@ -164,6 +182,23 @@ describe('global sync status', () => {
 	});
 });
 
+describe('global sync status: read access awaiting approval', () => {
+	it('a blocked shape keeps the chip off Synced; unblocking restores Synced', async () => {
+		const gate = await import('@/lib/data/accessGate');
+		const w = mountList();
+		await vi.waitFor(() => expect(statusText(w)).toBe('Synced'));
+
+		gate.markShapeBlocked('user_card');
+		await nextTick();
+		expect(statusText(w)).not.toBe('Synced');
+
+		gate.markShapeUnblocked('user_card');
+		await nextTick();
+		expect(statusText(w)).toBe('Synced');
+		gate.resetGate();
+	});
+});
+
 describe('global sync status priority', () => {
 	it('orders offline, unknown, attention, unfinished, synced', () => {
 		expect(accountSyncState(false, { intents: 0, unfinished: 0, quarantined: 1 })).toBe('offline');
@@ -171,6 +206,11 @@ describe('global sync status priority', () => {
 		expect(accountSyncState(true, { intents: 1, unfinished: 3, quarantined: 1 })).toBe('needs_attention');
 		expect(accountSyncState(true, { intents: 0, unfinished: 0, quarantined: 1 })).toBe('needs_attention');
 		expect(accountSyncState(true, { intents: 0, unfinished: 1, quarantined: 0 })).toBe('syncing');
+		// every unfinished write waits for the server's owner: not syncing, and nothing to attend to
+		expect(accountSyncState(true, { intents: 0, unfinished: 2, quarantined: 0, awaitingOwner: 2 })).toBe('awaiting_owner');
+		expect(accountSyncState(true, { intents: 0, unfinished: 2, quarantined: 0, awaitingOwner: 1 })).toBe('syncing');
+		expect(accountSyncState(true, { intents: 1, unfinished: 2, quarantined: 0, awaitingOwner: 2 })).toBe('syncing');
+		expect(accountSyncState(true, { intents: 0, unfinished: 2, quarantined: 1, awaitingOwner: 2 })).toBe('needs_attention');
 		expect(accountSyncState(true, { intents: 1, unfinished: 0, quarantined: 0 })).toBe('syncing');
 		expect(accountSyncState(true, { intents: 0, unfinished: 0, quarantined: 0 })).toBe('synced');
 	});

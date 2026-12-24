@@ -78,6 +78,9 @@ const CONTRACTS: Record<string, { insert: WriteContract; update?: WriteContract 
 		// the manifest is read back only by resume's salted one-shot reader
 		insert: { dependencyClass: 'independent', confirmation: 'accepted' },
 	},
+	vouch_tokens: {
+		insert: { dependencyClass: 'independent', confirmation: 'accepted' },
+	},
 };
 
 const FALLBACK: WriteContract = { dependencyClass: 'chained', confirmation: 'visible' };
@@ -91,7 +94,63 @@ export const OWNER_FIELD: Record<string, string> = {
 	dialog_message_reactions: 'reactor_hash',
 	dialog_message_receipts: 'peer_hash',
 	files: 'uploader_hash',
+	vouch_tokens: 'issuer_hash',
 };
+
+/** Who wrote a batch: the owner field of its first mutation's row, or '' when it cannot be read. */
+export const ownerOf = (mutations: unknown[]): string => {
+	const first = mutations[0] as {
+		modified?: Record<string, unknown>;
+		changes?: Record<string, unknown>;
+		original?: Record<string, unknown>;
+		syncMetadata?: { relation?: string };
+	} | undefined;
+	const relation = first?.syncMetadata?.relation;
+	if (!relation) return '';
+	const row = first?.modified ?? first?.changes;
+	const field = OWNER_FIELD[relation];
+	const value = field ? row?.[field] ?? first?.original?.[field] : undefined;
+	return typeof value === 'string' ? value : '';
+};
+
+const SHAPE_OF_TABLE: Record<string, string> = {
+	user_cards: 'user_card',
+	user_storage_versions: 'user_storage',
+	files: 'file',
+	file_chunks: 'file_chunk',
+	origins: 'origin',
+	vouch_tokens: 'vouch_token',
+	dialog_messages_versions: 'dialog_messages',
+	review_versions: 'review',
+};
+
+export function shapeOfTable(table: string): string {
+	return SHAPE_OF_TABLE[table] ?? table;
+}
+
+const ENTITY_KEY_FIELD: Record<string, string> = {
+	dialog_messages: 'message_id',
+	dialog_message_reactions: 'reaction_hash',
+	dialog_message_receipts: 'receipt_hash',
+	user_cards: 'user_hash',
+};
+
+export function entityKeyOf(relation: string, row: Record<string, unknown> | null | undefined): string | null {
+	if (!row) return null;
+	const text = (field: string): string | null => (typeof row[field] === 'string' && row[field] ? row[field] as string : null);
+	if (relation === 'user_storage') {
+		const userHash = text('user_hash');
+		const uuid = text('uuid');
+		return userHash && uuid ? `${userHash}|${uuid}` : null;
+	}
+	if (relation === 'dialog_keys') {
+		const dialogHash = text('dialog_hash');
+		const senderHash = text('sender_hash');
+		return dialogHash && senderHash ? `${dialogHash}|${senderHash}` : null;
+	}
+	const field = ENTITY_KEY_FIELD[relation];
+	return field ? text(field) : null;
+}
 
 /**
  * The contract for one mutation. Unknown relations get the conservative

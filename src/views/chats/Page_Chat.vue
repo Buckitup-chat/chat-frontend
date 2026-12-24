@@ -1,48 +1,70 @@
 <template>
     <div class="h-100 w-100">
         <ChatWindow ref="chatWindowRef" :title="chatName" :avatarUrl="avatarUrl" :avatarHash="avatarHash" :messages="displayMessages"
-            :showAuthorName="false" :my-hash="$userPQ.currentUserHash" :peer-hash="peerHash" :reactions="displayReactions"
+            :showAuthorName="false" :my-hash="selfHash" :peer-hash="peerHash" :reactions="displayReactions"
+            :capabilities="capabilities" :avatar-icon="isNote ? 'notes' : ''" :draft-key="draftKey" :acting-as="actingAs"
+            :peer-status="peerStatus" :peer-short-id="peerShortId" :adding-contact="!!addingContact"
+            @open-profile="openPeerProfile" @add-contact="addPeerToContacts" @confirm-handshake="openHandshake"
             :version-counts="versionCountByMsgId"
-            :downloads="downloadsByFileId" :images="imagesByFileId"
-            :availability="availabilityByFileId" :videos="videosByFileId"
-            @show-history="handleShowHistory" @delete-message="handleDeleteMessage"
+            :downloads="downloadsByKey" :images="imagesByKey"
+            :availability="availabilityByKey" :videos="videosByKey" :audios="audiosByKey" :refused="refusedFiles"
+            :kept="keptFiles.kept.value" :keeping="keptFiles.keeping.value" :kept-by-message="keptFiles.keptByMessage.value"
+            @show-history="handleShowHistory" @delete-message="handleDeleteMessage" @switch-identity="openSwitcher"
             @send-file="handleSendFile" @download-file="handleDownloadFile" @show-file-state="handleShowFileState" @discard-message="(id) => $dialogs.discardFailedItem(id)"
-            @show-image="handleShowImage" @play-video="handlePlayVideo"
+            @show-image="handleShowImage" @play-video="handlePlayVideo" @play-audio="handlePlayAudio"
+            :avatar-src="$avatars.photoUrl" @show-avatar="openGallery"
             :checkpoint-signing="checkpointSigning"
             @create-checkpoint="handleCreateCheckpoint" @checkpoint-info="handleCheckpointInfo"
+            :invites="inviteViewsByMsgId" :can-invite="peerConfirmed" :inviting="inviting"
+            @invite-guardian="guardianInvites.inviteGuardian" @answer-invite="guardianInvites.answerInvite"
+            :shares="shareViewsByMsgId" :giving-back="givingBack" @give-back-share="recoveryShares.giveBack"
             @sendMessage="handleSendMessage"
             @toggleReaction="handleToggleReaction" @editMessage="handleEditMessage"
             @acknowledgeMessage="handleAcknowledge">
-            <template #above-input><TransferPanel :current-peer="peerHash" /></template>
+            <template #above-input><TransferPanel v-if="capabilities.attachments" :current-peer="peerHash || draftKey" /></template>
+            <template #header-actions>
+                <template v-if="isNote">
+                    <!-- The header's own pill buttons (ChatWindow's guardian invitation). -->
+                    <button v-if="capabilities.write" type="button" class="note-action btn btn-light btn-sm rounded-pill me-2" title="Rename"
+                        aria-label="Rename note" :disabled="!!deletion" @click="handleRenameNote"><i class="_icon_edit_pen"></i></button>
+                    <button type="button" class="note-action btn btn-light btn-sm rounded-pill me-2" title="Delete note" aria-label="Delete note"
+                        :disabled="!!deletion && deletion.kind !== 'failed'" @click="handleDeleteNote"><i class="_icon_delete"></i></button>
+                </template>
+            </template>
         </ChatWindow>
         <CheckpointDiffModal v-if="checkpointDiff" :created-at="checkpointDiff.createdAt"
             :changes="checkpointDiff.changes" :future-added="checkpointDiff.futureAdded"
             @close="checkpointDiff = null" @jump="handleCheckpointJump" />
-        <EditHistoryModal v-if="editHistory"
-            :current-text="editHistory.msg.text"
-            :current-sign-hash="editHistory.msg._raw?.sign_hash || ''"
-            :current-time="editHistory.msg.timestamp"
-            :history="editHistory.history"
-            :reactions-by-version="editHistory.reactionsByVersion"
-            @close="editHistory = null" />
+        <EditHistoryModal v-if="historyMsg && history"
+            :current-text="historyMsg.text"
+            :current-sign-hash="historyMsg._raw?.sign_hash || ''"
+            :current-time="historyMsg.timestamp"
+            :history="history"
+            :reactions-by-version="historyReactions"
+            @close="historyFor = null" />
         <FileStateModal v-if="fileState" :part="fileState.part"
-            :availability="availabilityByFileId[fileState.part.fileId] || null"
-            :log="backfillLog(fileState.part.fileId)"
+            :availability="availabilityByKey[fileKey(fileState.part)] || null"
+            :refused="!!refusedFiles[fileKey(fileState.part)]"
+            :log="backfillLog(fileKey(fileState.part))"
             :from="fileState.msg?.isMine ? 'me' : chatName"
             :sent-at="fileState.msg?.timestamp || ''"
             :checking="fileStateChecking"
-            @close="fileState = null" @refresh="handleFileStateAction" />
+            :kept="!!keptFiles.kept.value[fileKey(fileState.part)]"
+            :keeping="keptFiles.keeping.value[fileKey(fileState.part)] || null"
+            :keep-error="keptFiles.errors.value[fileKey(fileState.part)] || ''"
+            :message-deleted="!!fileState.msg?._deleted"
+            @close="fileState = null" @refresh="handleFileStateAction" @keep="handleKeepFile" />
+        <GalleryViewer v-if="viewer.index.value !== null && viewer.frames.value.length" :frames="viewer.frames.value"
+            :index="viewer.index.value" count-join="of" @update:index="viewer.show" @close="viewer.close" />
     </div>
 </template>
-
-<style lang="scss" scoped>
-@import '@/scss/variables.scss';
-</style>
 
 <script setup>
 import { ref, computed, watch, inject, nextTick, onBeforeUnmount } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import ChatWindow from '@/components/chat/ChatWindow.vue';
+import { useActingAs } from '@/composables/useIdentitySwitcher';
+import { useAddContact } from '@/composables/useAddContact';
 import { userPQStore } from '@/store/userPQ.store';
 import { useDialogsStore } from '@/store/dialogs.store';
 import { useTransfersStore } from '@/store/transfers.store';
@@ -50,28 +72,92 @@ import TransferPanel from '@/components/chat/TransferPanel.vue';
 import { getDialogCollections } from '@/lib/data/collections';
 import { useCollectionRows } from '@/lib/data/useCollection';
 import { getCachedMedia, putCachedMedia } from '@/lib/data/mediaCache';
-import { feedOrderKey } from '@/lib/data/feedOrder';
+import { useAudioPlayback } from '@/composables/useAudioPlayback';
+import { compareFeedOrder } from '@/lib/data/feedOrder';
 import { recordAvailability, backfillLog } from '@/lib/data/availabilityLog';
+import { isRefusedFile } from '@/lib/data/fileIntegrity';
+import { isDeletedFile } from '@/lib/data/fileTransfer';
+import { useKeptFiles, askKeepNearQuota } from '@/composables/useKeptFiles';
+import { fileKey } from '@/lib/data/fileKey';
 import FileStateModal from '@/components/chat/FileStateModal.vue';
 import EditHistoryModal from '@/components/chat/EditHistoryModal.vue';
 import CheckpointDiffModal from '@/components/chat/CheckpointDiffModal.vue';
+import { loadCheckpointComparison, withAuthors } from '@/lib/data/checkpointComparison';
+import { shortDayTime } from '@/lib/shortDate';
 import { getUserCardsCollection } from '@/lib/data/collections';
 import { reconcileOptimisticReactions } from '@/lib/data/reactionReconcile';
-import { claimPendingEdit, submitPendingEdit, failPendingEdit, reconcilePendingEditsWithVerifiedRows } from '@/lib/data/pendingEditTracker';
-import { presentedRowFingerprint } from '@/lib/pq/verifyDialogRow';
+import { claimPendingEdit, submitPendingEdit, failPendingEdit, awaitPendingEditUnlock, reconcilePendingEditsWithVerifiedRows } from '@/lib/data/pendingEditTracker';
+import { presentedRowFingerprint } from '@buckitup/pq-client/verifyDialogRow';
 import { v7 as uuidv7 } from 'uuid';
+import GalleryViewer from '@/components/GalleryViewer.vue';
+import { useAvatarsStore } from '@/store/avatars.store';
+import { usePeerGallery } from '@/composables/usePeerGallery';
+import { useGuardianInvites } from '@/composables/useGuardianInvites';
+import { useRecoveryShares } from '@/composables/useRecoveryShares';
+import { useNotesStore } from '@/store/notes.store';
+import { CONTACT_DIALOG, noteDialog } from '@/lib/data/dialogCapabilities';
+import { promptNoteName, confirmNoteDeletion } from '@/lib/notes/notePrompts';
+const { actingAs, openSwitcher } = useActingAs();
 
 const $route = useRoute();
 const $router = useRouter();
 const $swal = inject('$swal');
+const $mitt = inject('$mitt', null);
 const $userPQ = userPQStore();
 const $dialogs = useDialogsStore();
 const $transfers = useTransfersStore();
+const $avatars = useAvatarsStore();
+// The notes list, for a note's name and its deletion; a contact's chat never loads it.
+let notesStore = null;
+const $notes = () => (notesStore ??= useNotesStore());
 
-const peerHash = computed(() => $route.params.address);
-const dialogHash = computed(() => $dialogs.getDialogHash(peerHash.value));
+// A note of the account (route `note`) or a recovered one (`note_unnamed`)
+// opens in this same screen: its writer is the notes identity, never the
+// account, and what only a contact's dialog takes — receipts, reactions,
+// checkpoints, guardians, the peer's photos — is not offered. A named note
+// adds files; a recovered one opens the files it has and adds none.
+const noteTarget = computed(() => {
+    if ($route.name === 'note') return { noteId: String($route.params.noteId) };
+    if ($route.name === 'note_unnamed') return { notePeer: String($route.params.peerHash) };
+    return null;
+});
+const isNote = computed(() => !!noteTarget.value);
+const isRecovered = computed(() => $route.name === 'note_unnamed');
+// What this dialog offers (dialogCapabilities.ts): the one place a note differs from a contact's dialog in the window.
+const capabilities = computed(() => (isNote.value ? noteDialog(isRecovered.value) : CONTACT_DIALOG));
+const noteIdentity = computed(() => {
+    if (!noteTarget.value || !$userPQ.currentUserHash) return null;
+    try {
+        return $dialogs.getDialogIdentity(noteTarget.value);
+    } catch (e) {
+        console.warn('[chat] the note is not open in this session:', e);
+        return null;
+    }
+});
+// What the dialog store takes: a contact's peer hash, or the note.
+const dialogTarget = computed(() => noteTarget.value ?? $route.params.address);
+// A contact's peer hash; a note has none.
+const peerHash = computed(() => (isNote.value ? '' : $route.params.address));
+const dialogHash = computed(() => (isNote.value ? noteIdentity.value?.dialogHash ?? null : $dialogs.getDialogHash(peerHash.value)));
+// Who "me" is here: the notes identity in a note, the account otherwise.
+const selfHash = computed(() => (isNote.value ? noteIdentity.value?.selfHash ?? '' : $userPQ.currentUserHash));
+const deletionKey = computed(() => (noteTarget.value ? ('notePeer' in noteTarget.value ? `peer:${noteTarget.value.notePeer}` : noteTarget.value.noteId) : ''));
+const deletion = computed(() => (deletionKey.value ? $notes().deletions[deletionKey.value] ?? null : null));
+// Each note keeps its own unsent text: every note is written by the same notes identity.
+const draftKey = computed(() => (deletionKey.value ? `note:${deletionKey.value}` : ''));
+
+// A note belongs to the account it was opened under: when the account
+// changes, the note's route means nothing to the new one — back to its notes.
+watch(() => $userPQ.currentUserHash, (now, before) => {
+    if (isNote.value && before && now !== before) void $router.replace({ name: 'notes' });
+});
 
 const chatName = computed(() => {
+    if (noteTarget.value) {
+        if ('notePeer' in noteTarget.value) return 'Unnamed note';
+        const id = noteTarget.value.noteId;
+        return $notes().notes.find((n) => n.id === id)?.name ?? 'Note';
+    }
     const address = peerHash.value;
     if (!address) return 'User';
 
@@ -83,14 +169,53 @@ const chatName = computed(() => {
     return address;
 });
 
-const avatarUrl = computed(() => {
-    const address = peerHash.value;
-    if (!address) return '';
-    const contact = $userPQ.contacts.find((e) => e.user_hash === address) || $userPQ.getUserByHash(address);
-    return contact?.avatar || '';
-});
 
 const avatarHash = computed(() => peerHash.value || '');
+
+// Who the peer is to this account, from the stored contact alone: met in person (the QR handshake
+// set `confirmed`), saved without it, or not a contact. A note has no peer and keeps its header.
+const peerContact = computed(() => (peerHash.value ? $userPQ.contacts.find((e) => e.user_hash === peerHash.value) ?? null : null));
+const peerStatus = computed(() => {
+    if (isNote.value || !peerHash.value) return null;
+    if (!peerContact.value) return 'stranger';
+    return peerContact.value.confirmed === true ? 'confirmed' : 'contact';
+});
+const peerShortId = computed(() => (peerHash.value ? peerHash.value.slice(2, 7) : ''));
+
+const { adding: addingContact, addContact } = useAddContact();
+const addPeerToContacts = () => addContact(peerHash.value, chatName.value === peerHash.value ? '' : chatName.value);
+// Adding someone does not confirm them: the handshake is its own step, in person.
+const openHandshake = () => $mitt?.emit('modal::open', { id: 'add_contact_handshake' });
+// The profile, marked as opened from this dialog: its Back returns here.
+const openPeerProfile = () => {
+    if (peerHash.value) $router.push({ name: 'contact', params: { address: peerHash.value }, query: { from: 'chat' } });
+};
+
+const handleRenameNote = async () => {
+    const target = noteTarget.value;
+    if (!target || !('noteId' in target)) return;
+    const name = await promptNoteName($swal, { title: 'Rename note', confirm: 'Rename', value: chatName.value });
+    if (name === null || name === chatName.value) return;
+    try {
+        await $notes().rename(target.noteId, name);
+    } catch (e) {
+        $swal.fire({ icon: 'error', title: 'Note not renamed', text: String(e?.message || e) });
+    }
+};
+
+// Deleting a note goes on by itself, across reloads, until the note is gone
+// (notes.store deleteNote); the list shows how far it is.
+const handleDeleteNote = async () => {
+    const target = noteTarget.value;
+    if (!target || !(await confirmNoteDeletion($swal, chatName.value))) return;
+    try {
+        if ('notePeer' in target) await $notes().deleteRecovered(target.notePeer);
+        else await $notes().deleteNote(target.noteId);
+        await $router.push({ name: 'notes' });
+    } catch (e) {
+        $swal.fire({ icon: 'error', title: 'Note not deleted', text: String(e?.message || e) });
+    }
+};
 
 // Electric shape → TanStack DB collections for this dialog (lazy, per-dialog)
 const dialogCollections = computed(() => (dialogHash.value ? getDialogCollections(dialogHash.value) : null));
@@ -164,6 +289,23 @@ const scheduleDecrypt = (newRows) => {
     decryptTimer = setTimeout(async () => {
         if (generation !== dialogGeneration) return;
 
+        // A delivered receipt of this pass is bound to the dialog the pass
+        // started in, read now: the route can move on while a row is being
+        // verified, and every computed here then names the next dialog. It
+        // goes only for that dialog's own rows, and only while this page is
+        // still mounted on it.
+        const receiptTarget = capabilities.value.receipts && peerHash.value && dialogHash.value
+            ? { peerHash: peerHash.value, dialogHash: dialogHash.value, me: $userPQ.currentUserHash }
+            : null;
+        const sendDeliveredReceipt = (row) => {
+            if (!receiptTarget || !pageAlive || generation !== dialogGeneration) return;
+            if (dialogHash.value !== receiptTarget.dialogHash || row.dialog_hash !== receiptTarget.dialogHash) return;
+            if (!row.sign_hash || row.sender_hash === receiptTarget.me) return;
+            $dialogs.sendDeliveredReceipt(receiptTarget.peerHash, {
+                messageId: row.message_id, messageSignHash: row.sign_hash,
+            });
+        };
+
         // Tombstones go through admission like any row: a deletion is a
         // signed tip revision that outgoing refs_map entries point at
         // (pq_dialogs.md §Tail calculation), so a gate that never sees the
@@ -201,16 +343,12 @@ const scheduleDecrypt = (newRows) => {
                 // which stays a deliberate act. A tombstone is a revision
                 // like any other and gets its own receipt: the sender learns
                 // the deletion reached the peer, not just the server.
-                if (verdict.status === 'verified' && row.sender_hash !== $userPQ.currentUserHash && row.sign_hash) {
-                    $dialogs.sendDeliveredReceipt(peerHash.value, {
-                        messageId: row.message_id, messageSignHash: row.sign_hash,
-                    });
-                }
+                if (verdict.status === 'verified') sendDeliveredReceipt(row);
                 const date = new Date(row.owner_timestamp * 1000);
                 const timestamp = `${date.getHours().toString().padStart(2, '0')}:${date.getMinutes().toString().padStart(2, '0')}`;
                 const base = {
                     id: row.message_id,
-                    isMine: row.sender_hash === $userPQ.currentUserHash,
+                    isMine: row.sender_hash === selfHash.value,
                     timestamp,
                     _syncStatus: 'synced',
                     _fingerprint: presentedRowFingerprint(row),
@@ -259,6 +397,7 @@ const scheduleDecrypt = (newRows) => {
                     parts: decrypted.parts || [],
                     authorName: decrypted.isMine ? 'Me' : name,
                     _decrypted: decrypted.decrypted === true,
+                    _awaitingKey: decrypted.awaitingKey === true,
                 }];
                 })(row));
             }
@@ -284,11 +423,7 @@ const scheduleDecrypt = (newRows) => {
                 // inside the gate rather than at its own admission, and
                 // once it is marked verified the pending filter above
                 // excludes it from every later pass.
-                if (entry._raw.sender_hash !== $userPQ.currentUserHash) {
-                    $dialogs.sendDeliveredReceipt(peerHash.value, {
-                        messageId: entry._raw.message_id, messageSignHash: entry._raw.sign_hash,
-                    });
-                }
+                sendDeliveredReceipt(entry._raw);
             }
         }
 
@@ -363,32 +498,51 @@ watch(() => rawVersions.value, async (rows) => {
 
 // Screen 06: the edit history opens as its own view, differences highlighted
 // inside the text, reactions pinned to the exact version they were made on.
-const editHistory = ref(null); // { msg, history, reactionsByVersion }
+const historyFor = ref(null); // the message whose history is open
+const historyMsg = computed(() => historyFor.value && decryptedMessages.value.find((m) => m.id === historyFor.value));
+const history = ref(null);
 
 const fmtClock = (unixSec) => {
     const d = new Date(unixSec * 1000);
     return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 };
 
-const handleShowHistory = async (messageId) => {
-    const msg = decryptedMessages.value.find((m) => m.id === messageId);
-    if (!msg) return;
-    const history = (await $dialogs.getMessageHistory(dialogHash.value, messageId))
-        .map((v) => ({ ...v, time: v.ownerTimestamp ? fmtClock(v.ownerTimestamp) : '' }));
+// A peer's edit reaches the message, versions and keys shapes separately, so
+// a history can open before what it should show has arrived. It loads again
+// whenever the message's current revision, its archived versions or the
+// dialog's keys change while it is open, and only the latest load is shown.
+const versionsOf = (messageId) => (rawVersions.value || [])
+    .filter((v) => v.message_id === messageId).map((v) => v.sign_hash).join(',');
+watch(
+    [historyFor, () => historyMsg.value?._raw?.sign_hash, () => historyFor.value && versionsOf(historyFor.value), rawKeys],
+    async ([messageId], [openBefore], onCleanup) => {
+        if (messageId !== openBefore) history.value = null;
+        if (!messageId) return;
+        let stale = false;
+        onCleanup(() => { stale = true; });
+        const loaded = (await $dialogs.getMessageHistory(dialogHash.value, messageId))
+            .map((v) => ({ ...v, time: v.ownerTimestamp ? fmtClock(v.ownerTimestamp) : '' }));
+        if (!stale) history.value = loaded;
+    },
+);
+const handleShowHistory = (messageId) => { historyFor.value = messageId; };
+watch(dialogHash, () => { historyFor.value = null; });
 
-    // Reactions belong to the exact version: group verified ones by the
-    // message_sign_hash they were made against, historical revisions included.
-    const reactionsByVersion = {};
+// Reactions belong to the exact version: group verified ones by the
+// message_sign_hash they were made against, historical revisions included.
+const historyReactions = computed(() => {
+    const byVersion = {};
+    const messageId = historyFor.value;
+    if (!messageId) return byVersion;
     for (const r of rawAllReactions.value || []) {
         if (r.message_id !== messageId || r.deleted_flag) continue;
         if (!verifiedReactionKeys.value.has(`${r.reaction_hash}|${r.owner_timestamp}`)) continue;
         // the emoji itself is encrypted; the aggregated view already decrypts
         // current-revision ones — for history the count is what matters
-        (reactionsByVersion[r.message_sign_hash] ??= []).push('•');
+        (byVersion[r.message_sign_hash] ??= []).push('•');
     }
-    editHistory.value = { msg, history, reactionsByVersion };
-};
-watch(dialogHash, () => { editHistory.value = null; });
+    return byVersion;
+});
 
 // Reactions (deleted rows filtered below — the shape carries the full table slice)
 const { rows: rawAllReactions } = useCollectionRows(
@@ -544,10 +698,12 @@ const aggregateReactions = (newRows) => {
         // a row still pointing at the previous revision has not yet absorbed
         // this click, even though it is live (§3.5 — see reactionReconcile.ts
         // for the echo-race invariant this dual guard proves).
-        for (const id of reconcileOptimisticReactions(
+        const confirmed = reconcileOptimisticReactions(
             $dialogs.optimisticItems.values(), rawAllReactions.value, dialogHashVal, currentSignHashOf
-        )) {
-            $dialogs.removeOptimisticItem(id);
+        );
+        if (confirmed.length) {
+            const rows = new Map((rawAllReactions.value || []).map((r) => [r.reaction_hash, r]));
+            await $dialogs.retireReactionProjections(confirmed, (hash) => rows.get(hash) ?? null);
         }
     }, 200);
 };
@@ -568,26 +724,12 @@ watch(() => rawKeys.value, () => {
 
 // Merge optimistic messages with server rows
 const displayMessages = computed(() => {
-    const dbIds = new Set((rawMessages.value || []).map(r => r.message_id));
-    const canonicalIds = new Set(
-        decryptedMessages.value.filter((m) => m._verify === 'verified' || m._deleted
-            || m._verify === 'blocked' || (m._verify === 'invalid' && m._verifyTerminal)).map((m) => m.id)
-    );
-    const verifiedRevisionOf = new Map(decryptedMessages.value
-        .filter((m) => m._verify === 'verified' && !m._deleted && m._raw?.sign_hash).map((m) => [m.id, m._raw.sign_hash]));
     const activeOptimisticIds = new Set();
     const activeOptimistic = [];
     for (const item of $dialogs.optimisticItems.values()) {
         if (item.type !== 'message' || item.dialogHash !== dialogHash.value) continue;
-        // If a verified (or tombstone) canonical entry is ready, drop the
-        // optimistic placeholder in its favor — for a verified entry, only
-        // the exact revision this placeholder signed (not any row that merely
-        // shares its message_id).
-        if (dbIds.has(item.id) && canonicalIds.has(item.id)) {
-            const verifiedRevision = verifiedRevisionOf.get(item.id);
-            // tombstone / terminal verdict: final by id; verified: exact revision only
-            if (!verifiedRevision || verifiedRevision === item.signHash) continue;
-        }
+        // A placeholder stands until retireProjections replaces it with
+        // verified canonical state; meanwhile it shadows the shape row.
         activeOptimisticIds.add(item.id);
         activeOptimistic.push({
             id: item.id,
@@ -623,18 +765,19 @@ const displayMessages = computed(() => {
     // owner_timestamp: that is the revision counter, an edit must raise it,
     // and sorting by it teleported edited messages to the end of the feed.
     return [...activeOptimistic, ...withEdits].sort((a, b) =>
-        feedOrderKey(a.id, a._raw?.owner_timestamp || a.ownerTimestamp || 0)
-        - feedOrderKey(b.id, b._raw?.owner_timestamp || b.ownerTimestamp || 0));
+        compareFeedOrder(a.id, a._raw?.owner_timestamp || a.ownerTimestamp || 0, b.id, b._raw?.owner_timestamp || b.ownerTimestamp || 0));
 });
 
 watch(dialogHash, (hash) => { if (hash) void $dialogs.ensureProjectionsHydrated(); }, { immediate: true });
 
-watch(() => decryptedMessages.value, (entries) => {
+watch([() => decryptedMessages.value, () => $dialogs.acceptanceRevision], ([entries]) => {
     if (!dialogHash.value) return;
-    const verified = new Map(entries.filter((m) => m._verify === 'verified' && !m._deleted && m._raw?.sign_hash).map((m) => [m.id, m._raw.sign_hash]));
-    const final = new Set(entries.filter((m) => m._deleted || m._verify === 'blocked' || (m._verify === 'invalid' && m._verifyTerminal)).map((m) => m.id));
-    if (verified.size || final.size) $dialogs.retireProjections(dialogHash.value, verified, final);
+    const canonical = new Map(entries.filter((m) => m._verify === 'verified' && m._raw?.sign_hash).map((m) => [m.id, m._raw]));
+    if (canonical.size) void $dialogs.retireProjections(dialogHash.value, canonical);
 });
+
+// An acceptance recorded after the reaction's echo: decide those reactions again.
+watch(() => $dialogs.acceptanceRevision, () => aggregateReactions(rawReactions.value || []));
 
 // Merge optimistic reactions with aggregated reactions
 const displayReactions = computed(() => {
@@ -691,61 +834,82 @@ const handleToggleReaction = async (messageId, emoji) => {
     }
 
     try {
-        // The store owns the optimistic state (deterministic reaction_hash,
-        // desired end state) — see dialogs.store toggleReaction
-        await $dialogs.toggleReaction(peerHash.value, { messageId, messageSignHash, emoji });
+        // The toggle inverts what the user sees (optimistic state included);
+        // the store keeps the desired end state durably — see toggleReaction.
+        const active = !!displayReactions.value?.[messageId]?.[emoji]?.hasMine;
+        await $dialogs.toggleReaction(peerHash.value, { messageId, messageSignHash, emoji, active });
     } catch (e) {
         console.error("Failed to toggle reaction:", e);
     }
 };
+
+// ---------- profile photos (pq_avatars) ----------
+
+const { avatarUrl, viewer, openGallery } = usePeerGallery({ peerHash, messages: decryptedMessages });
 
 // ---------- §2.3 downloads ----------
 
 // One batch = one composed message (screen 02); the queue store owns the
 // rest — per-row pause/resume/cancel, ordering, and sending the message when
 // the last live row lands.
+// A note's files go to the note itself (`{ noteId }`), uploaded by the notes identity.
 const handleSendFile = (files, caption) => {
-    $transfers.enqueueBatch(peerHash.value, files, caption).catch((e) => {
+    if (!capabilities.value.addAttachments) return; // ChatWindow offers none
+    $transfers.enqueueBatch(isNote.value ? noteTarget.value : peerHash.value, files, caption).catch((e) => {
         console.error('Failed to enqueue transfers:', e);
     });
+};
+
+// Files whose manifest or chunks contradict their sender's signatures
+// (docs/invariants.md §6a), by fileKey. One record for every way a file is
+// shown — row, picture, video, the state screen — and no handler starts on
+// one again: another attempt gets the same bytes and the same answer. The
+// media maps below (*ByKey) are keyed by fileKey too.
+const refusedFiles = ref({});
+const refuseOn = (e, key) => {
+    if (!isRefusedFile(e)) return false;
+    refusedFiles.value = { ...refusedFiles.value, [key]: true };
+    return true;
 };
 
 // §1.3: images fetch themselves — the picture IS the message, so waiting for
 // a tap would leave the bubble showing a blur nobody asked to resolve.
 // Decrypted bytes live in the module-level media cache: chunks are immutable,
 // so re-entering the dialog reuses the picture instead of re-downloading it.
-const imagesByFileId = ref({});
+const imagesByKey = ref({});
 
 const fetchImage = async (part) => {
-    const id = part.fileId;
-    if (imagesByFileId.value[id]?.url || imagesByFileId.value[id]?.status === 'downloading') return;
+    const id = fileKey(part);
+    if (refusedFiles.value[id] || imagesByKey.value[id]?.url || imagesByKey.value[id]?.status === 'downloading') return;
 
     const cached = getCachedMedia(id);
     if (cached) {
-        imagesByFileId.value = { ...imagesByFileId.value, [id]: { status: 'done', url: cached } };
+        imagesByKey.value = { ...imagesByKey.value, [id]: { status: 'done', url: cached } };
         return;
     }
 
-    imagesByFileId.value = { ...imagesByFileId.value, [id]: { status: 'downloading', done: 0, total: 0 } };
+    imagesByKey.value = { ...imagesByKey.value, [id]: { status: 'downloading', done: 0, total: 0 } };
     try {
         const bytes = await $dialogs.fetchFile(part, {
             onProgress: (p) => {
-                const cur = imagesByFileId.value[id];
+                const cur = imagesByKey.value[id];
                 if (cur?.status === 'downloading') {
-                    imagesByFileId.value = { ...imagesByFileId.value, [id]: { status: 'downloading', done: p.done, total: p.total } };
+                    imagesByKey.value = { ...imagesByKey.value, [id]: { status: 'downloading', done: p.done, total: p.total } };
                 }
             },
         });
         const url = putCachedMedia(id, bytes, part.mimeType || 'image/*');
-        imagesByFileId.value = { ...imagesByFileId.value, [id]: { status: 'done', url } };
+        imagesByKey.value = { ...imagesByKey.value, [id]: { status: 'done', url } };
     } catch (e) {
         console.error('Image download failed:', e);
-        imagesByFileId.value = { ...imagesByFileId.value, [id]: { status: 'error' } };
+        imagesByKey.value = { ...imagesByKey.value, [id]: refuseOn(e, id) ? {} : { status: 'error' } };
     }
 };
 
-// Kick off fetches for images that appeared in the rendered list.
+// Kick off fetches for images that appeared in the rendered list. A note's
+// are read as the notes identity's files (fileReadAuth.ts).
 watch(() => decryptedMessages.value, (msgs) => {
+    if (!capabilities.value.attachments) return;
     for (const m of msgs || []) {
         for (const p of m.parts || []) {
             if (p.kind === 'image') fetchImage(p);
@@ -760,23 +924,25 @@ const handleShowImage = (part) => fetchImage(part);
 // Per-dialog view state resets; the media cache underneath persists, so a
 // return to this dialog repopulates instantly from it.
 watch(dialogHash, () => {
-    imagesByFileId.value = {};
+    imagesByKey.value = {};
 });
 
 // §2.4: how much of each attachment this node can serve. Checked once per
 // attachment when it first appears — the answer only changes as chunks
 // arrive, and a download attempt refreshes it.
-const availabilityByFileId = ref({});
+const availabilityByKey = ref({});
 const availabilityAsked = new Set();
 
-const checkAvailability = async (fileId) => {
+const checkAvailability = async (part) => {
+    const key = fileKey(part);
     try {
-        const a = await $dialogs.getFileAvailability(fileId);
-        availabilityByFileId.value = { ...availabilityByFileId.value, [fileId]: a };
+        const a = await $dialogs.getFileAvailability(part);
+        availabilityByKey.value = { ...availabilityByKey.value, [key]: a };
         // Screen 05, backfill progress: what this client has observed, when.
-        if (!a.unknown) recordAvailability(fileId, a.present, a.total);
+        if (!a.unknown) recordAvailability(key, a.present, a.total);
     } catch (e) {
-        console.warn('Availability check failed for', fileId, e);
+        console.warn('Availability check failed for', part.fileId, e);
+        refuseOn(e, key);
     }
 };
 
@@ -787,92 +953,129 @@ const fileStateChecking = ref(false);
 
 const handleShowFileState = (part, msg) => {
     fileState.value = { part, msg };
-    checkAvailability(part.fileId);
+    checkAvailability(part);
 };
 
 // One button, two honest meanings: complete → download; partial → re-poll
-// the counts now (the closest a client can get to "prioritize this").
+// the counts now (the closest a client can get to "prioritize this"). A kept
+// file is complete on this device whatever the node holds.
 const handleFileStateAction = async () => {
     const st = fileState.value;
-    if (!st) return;
-    const a = availabilityByFileId.value[st.part.fileId];
-    if (a && !a.unknown && a.present >= a.total) {
+    const key = st && fileKey(st.part);
+    if (!st || refusedFiles.value[key]) return;
+    const a = availabilityByKey.value[key];
+    if (keptFiles.kept.value[key] || (a && !a.unknown && a.present >= a.total)) {
         fileState.value = null;
         await handleDownloadFile(st.part);
         return;
     }
     fileStateChecking.value = true;
-    try { await checkAvailability(st.part.fileId); }
+    try { await checkAvailability(st.part); }
     finally { fileStateChecking.value = false; }
 };
 
+// Keep on this device (keptFiles.ts): the account's kept files, the switch in
+// the file state screen, and a failure said out loud — a keep that did not
+// fit is not a cache miss to swallow.
+const keptFiles = useKeptFiles({
+    owner: () => $userPQ.currentUserHash,
+    onError: (message) => $swal.fire({ icon: 'error', title: 'File not kept', text: message }),
+    confirmNearQuota: askKeepNearQuota($swal, () => $router.push({ name: 'account_storage' })),
+});
+
+const handleKeepFile = async (on) => {
+    const st = fileState.value;
+    if (!st) return;
+    const key = fileKey(st.part);
+    // The only copy left: letting it go cannot be undone from here.
+    const onlyCopy = !!st.msg?._deleted || !!availabilityByKey.value[key]?.deleted;
+    if (!on && onlyCopy && !window.confirm('Only this device has this file. Remove it from this device?')) return;
+    await keptFiles.setKept(st.part, st.msg?.id || '', on, peerHash.value);
+};
+
 watch(() => decryptedMessages.value, (msgs) => {
+    if (!capabilities.value.attachments) return; // nor looked up
     for (const m of msgs || []) {
         for (const p of m.parts || []) {
-            if ((p.kind === 'file' || p.kind === 'image') && !availabilityAsked.has(p.fileId)) {
-                availabilityAsked.add(p.fileId);
-                checkAvailability(p.fileId);
+            const key = fileKey(p);
+            if ((p.kind === 'file' || p.kind === 'image') && !availabilityAsked.has(key)) {
+                availabilityAsked.add(key);
+                checkAvailability(p);
             }
         }
     }
 });
 
 watch(dialogHash, () => {
-    availabilityByFileId.value = {};
+    availabilityByKey.value = {};
     availabilityAsked.clear();
 });
 
 // §1.4: a video opens on demand — streaming through the Service Worker when
 // it is available, or as a downloaded blob when it is not.
-const videosByFileId = ref({});
+const videosByKey = ref({});
 const videoSources = new Map();
 
 const handlePlayVideo = async (part) => {
-    const id = part.fileId;
-    if (videosByFileId.value[id]?.url) return;
-    videosByFileId.value = { ...videosByFileId.value, [id]: { status: 'opening' } };
+    const id = fileKey(part);
+    if (refusedFiles.value[id] || videosByKey.value[id]?.url) return;
+    videosByKey.value = { ...videosByKey.value, [id]: { status: 'opening' } };
     try {
         const source = await $dialogs.openVideoSource(part, {
             onProgress: (p) => {
-                const cur = videosByFileId.value[id] || {};
-                videosByFileId.value = {
-                    ...videosByFileId.value,
+                const cur = videosByKey.value[id] || {};
+                videosByKey.value = {
+                    ...videosByKey.value,
                     [id]: { ...cur, status: cur.url ? cur.status : 'opening', done: p.done, total: p.total },
                 };
             },
             // §1.4, playback starts from the first chunk: the prefix becomes a
             // playable src immediately; the full file replaces it when done.
             onPartial: (url) => {
-                videosByFileId.value = {
-                    ...videosByFileId.value,
-                    [id]: { ...videosByFileId.value[id], status: 'ready', url, partial: true },
+                videosByKey.value = {
+                    ...videosByKey.value,
+                    [id]: { ...videosByKey.value[id], status: 'ready', url, partial: true },
                 };
+            },
+            // A chunk that failed while streaming ends this playback and its
+            // session: refused for good, or a failure the user may retry.
+            onFailed: (e) => {
+                videoSources.get(id)?.release();
+                videoSources.delete(id);
+                videosByKey.value = { ...videosByKey.value, [id]: refuseOn(e, id) ? {} : { status: 'error' } };
             },
         });
         videoSources.set(id, source);
-        videosByFileId.value = {
-            ...videosByFileId.value,
+        videosByKey.value = {
+            ...videosByKey.value,
             [id]: { status: 'ready', url: source.url, streaming: source.streaming, partial: false },
         };
     } catch (e) {
         console.error('Video open failed:', e);
-        videosByFileId.value = { ...videosByFileId.value, [id]: { status: 'error' } };
+        videosByKey.value = { ...videosByKey.value, [id]: refuseOn(e, id) ? {} : { status: 'error' } };
     }
 };
+
+const { audios: audiosByKey, load: handlePlayAudio } = useAudioPlayback(
+    // A refusal joins the record every other view of a file reads.
+    (part, opts) => $dialogs.fetchFile(part, opts).catch((e) => { refuseOn(e, fileKey(part)); throw e; }),
+    () => [dialogHash.value, $userPQ.currentUserHash],
+);
 
 // Video state survives dialog switches on purpose: streaming sessions are a
 // map entry in the worker, downloaded videos live in the media cache — both
 // cheap to keep, and re-entering the chat replays without re-fetching.
 
-const downloadsByFileId = ref({});
+const downloadsByKey = ref({});
 
 const handleDownloadFile = async (filePart) => {
-    const fileId = filePart.fileId;
-    downloadsByFileId.value = { ...downloadsByFileId.value, [fileId]: { status: 'downloading', done: 0, total: 0 } };
+    const key = fileKey(filePart);
+    if (refusedFiles.value[key]) return;
+    downloadsByKey.value = { ...downloadsByKey.value, [key]: { status: 'downloading', done: 0, total: 0 } };
     try {
         const bytes = await $dialogs.fetchFile(filePart, {
             onProgress: (p) => {
-                downloadsByFileId.value = { ...downloadsByFileId.value, [fileId]: { status: 'downloading', done: p.done, total: p.total } };
+                downloadsByKey.value = { ...downloadsByKey.value, [key]: { status: 'downloading', done: p.done, total: p.total } };
             },
         });
         // Decrypted client-side; hand the plaintext to the browser's save flow.
@@ -883,19 +1086,21 @@ const handleDownloadFile = async (filePart) => {
         a.download = filePart.name || 'file';
         a.click();
         setTimeout(() => URL.revokeObjectURL(url), 60_000);
-        downloadsByFileId.value = { ...downloadsByFileId.value, [fileId]: { status: 'done' } };
+        downloadsByKey.value = { ...downloadsByKey.value, [key]: { status: 'done' } };
     } catch (e) {
         console.error('Download failed:', e);
-        downloadsByFileId.value = { ...downloadsByFileId.value, [fileId]: { status: 'error' } };
+        // Deleted by its uploader: a state of the file, not a failure to retry;
+        // the manifest re-read below says so.
+        downloadsByKey.value = { ...downloadsByKey.value, [key]: refuseOn(e, key) || isDeletedFile(e) ? {} : { status: 'error' } };
         // A failure usually means chunks are still travelling — re-read the
         // counts so the row can say how far along it is instead of just "failed".
-        checkAvailability(fileId);
+        checkAvailability(filePart);
     }
 };
 
 const handleDeleteMessage = async (messageId) => {
     try {
-        await $dialogs.deleteMessage(peerHash.value, messageId);
+        await $dialogs.deleteMessage(dialogTarget.value, messageId);
     } catch (e) {
         console.error('Failed to delete message:', e);
     }
@@ -922,6 +1127,13 @@ const handleCreateCheckpoint = async () => {
         // it WILL be retried and the marker appears when a connection
         // returns. Telling the user it failed outright would be the inverse
         // of the old false "signed" — both misreport the outbox contract.
+        if (e?.message === 'CHECKPOINT_AWAITING_APPROVAL') {
+            $swal.fire({
+                icon: 'info', title: 'Checkpoint waits for approval',
+                text: 'The signed checkpoint is stored on this device and is sent once the device owner approves your account.',
+            });
+            return;
+        }
         const queued = e?.cause && e.cause.name === 'IngestError' && !e.cause.permanent;
         if (queued) {
             $swal.fire({
@@ -939,6 +1151,20 @@ const handleCreateCheckpoint = async () => {
     }
 };
 
+// Guardian invitations (pq_recovery_shares § Inviting).
+const guardianInvites = useGuardianInvites({
+    peerHash, dialogHash, messages: decryptedMessages,
+    peerName: chatName, swal: $swal, isAlive: () => pageAlive,
+});
+const { views: inviteViewsByMsgId, peerConfirmed, inviting } = guardianInvites;
+
+// Backup pieces (pq_recovery_shares § Holding): kept when the dialog opens.
+const recoveryShares = useRecoveryShares({
+    peerHash, messages: decryptedMessages,
+    peerName: chatName, swal: $swal, isAlive: () => pageAlive,
+});
+const { views: shareViewsByMsgId, givingBack } = recoveryShares;
+
 watch(dialogHash, (dh) => {
     if (!dh || !peerHash.value) return;
     // warn, not swallow: this visit is the index's only bootstrap path, and
@@ -948,34 +1174,16 @@ watch(dialogHash, (dh) => {
 }, { immediate: true });
 
 const chatWindowRef = ref(null);
-const checkpointDiff = ref(null); // { createdAt, changes } → CheckpointDiffModal
+const checkpointDiff = ref(null); // { createdAt, changes, futureAdded } → CheckpointDiffModal
 
 const handleCheckpointInfo = async ({ part, messageId }) => {
     try {
-        const [verify, compare] = await Promise.all([
-            $dialogs.verifyDialogCheckpoint(peerHash.value, part),
-            $dialogs.compareDialogCheckpoint(peerHash.value, part, { pointerMessageId: messageId }),
-        ]);
-        // The interesting case gets the real diff: attested history detailed
-        // message by message, the unbounded continuation as one marker.
-        if (verify.status === 'valid' && compare.verdict === 'VIEW_CHANGED') {
-            const diff = await $dialogs.describeCheckpointDiff(peerHash.value, part, { pointerMessageId: messageId });
-            if (diff.status === 'ok' && (diff.changes.length || diff.futureAdded.count)) {
-                checkpointDiff.value = {
-                    createdAt: part.createdAt,
-                    futureAdded: diff.futureAdded,
-                    changes: diff.changes.map((c) => ({
-                        ...c,
-                        authorName: c.senderHash === $userPQ.currentUserHash ? 'Me' : chatName.value,
-                    })),
-                };
-                return;
-            }
+        const result = await loadCheckpointComparison($dialogs, peerHash.value, part, messageId);
+        if (result.kind === 'diff') {
+            checkpointDiff.value = withAuthors(result, $userPQ.currentUserHash, chatName.value);
+            return;
         }
-        const text = `Commitments: ${verify.status}` +
-            (verify.status === 'incomplete_history' ? ` (${verify.missingEventIds.length} missing)` : '') +
-            `\nAgainst current state: ${compare.verdict}`;
-        $swal.fire({ title: `Checkpoint · ${new Date(part.createdAt * 1000).toLocaleString()}`, text });
+        $swal.fire({ title: `Checkpoint · ${shortDayTime(part.createdAt)}`, text: result.text });
     } catch (e) {
         $swal.fire({ icon: 'error', title: 'Checkpoint check failed', text: String(e.message || e) });
     }
@@ -1005,7 +1213,7 @@ const resolveCheckpointMessage = (wanted) => {
         if (!msg.isMine) continue;
         const part = checkpointPartOf(msg);
         if (!part) continue;
-        if (!best || feedOrderKey(msg.id, part.createdAt) > feedOrderKey(best.messageId, best.part.createdAt)) {
+        if (!best || compareFeedOrder(msg.id, part.createdAt, best.messageId, best.part.createdAt) > 0) {
             best = { part, messageId: msg.id };
         }
     }
@@ -1036,7 +1244,7 @@ const handleCheckpointJump = async (messageId) => {
 };
 
 const handleSendMessage = (text, replyTo = null) => {
-    if (!text.trim() || !peerHash.value || !dialogHash.value) return;
+    if (!text.trim() || !dialogTarget.value || !dialogHash.value || !capabilities.value.write) return;
     const dialogHashVal = dialogHash.value;
     const nowSec = Math.floor(Date.now() / 1000);
     const messageId = "dmsg_" + uuidv7();
@@ -1056,7 +1264,7 @@ const handleSendMessage = (text, replyTo = null) => {
     (async () => {
         let captured;
         try {
-            captured = await $dialogs.captureMessageIntent(peerHash.value, content, messageId, nowSec);
+            captured = await $dialogs.captureMessageIntent(dialogTarget.value, content, messageId, nowSec);
         } catch (e) {
             console.error("Failed to store message:", e);
             $swal.fire({ icon: 'error', title: 'Could not send', text: String(e.message || e) });
@@ -1073,13 +1281,19 @@ const handleSendMessage = (text, replyTo = null) => {
 const pendingEdits = ref(new Map()); // message_id -> { text, status, token, targetSignHash, targetOwnerTimestamp, error? }
 
 const handleEditMessage = async (messageId, newText) => {
-    if (!peerHash.value || !newText.trim()) return;
+    if (!dialogTarget.value || !newText.trim() || !capabilities.value.write) return;
     const text = newText.trim();
-    const myToken = claimPendingEdit(pendingEdits.value, messageId, text);
+    const edited = decryptedMessages.value.find((m) => m.id === messageId);
+    const myToken = claimPendingEdit(pendingEdits.value, messageId, text, edited?._raw?.sign_hash ?? null);
     pendingEdits.value = new Map(pendingEdits.value);
     try {
-        const { signHash, ownerTimestamp } = await $dialogs.editMessage(peerHash.value, messageId, text);
-        if (submitPendingEdit(pendingEdits.value, messageId, myToken, signHash, ownerTimestamp)) {
+        const { status, signHash, ownerTimestamp } = await $dialogs.editMessage(dialogTarget.value, messageId, text);
+        if (status === 'awaiting_unlock') {
+            // Stored; it goes out after the unlock. Shown as waiting, not as failed.
+            if (awaitPendingEditUnlock(pendingEdits.value, messageId, myToken)) pendingEdits.value = new Map(pendingEdits.value);
+            return;
+        }
+        if (submitPendingEdit(pendingEdits.value, messageId, myToken, signHash, ownerTimestamp, { awaitingApproval: status === 'awaiting_approval' })) {
             pendingEdits.value = new Map(pendingEdits.value);
             reconcilePendingEdits();
         }
@@ -1105,9 +1319,4 @@ const reconcilePendingEdits = () => {
     if (cleared.length) pendingEdits.value = new Map(pendingEdits.value);
 };
 watch(decryptedMessages, reconcilePendingEdits);
-
-const retryEdit = (messageId) => {
-    const pending = pendingEdits.value.get(messageId);
-    if (pending) handleEditMessage(messageId, pending.text);
-};
 </script>

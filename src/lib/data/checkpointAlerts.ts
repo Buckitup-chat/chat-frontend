@@ -13,8 +13,8 @@
 // account key and its key name is derived — another account sharing the
 // browser profile learns neither the pointer nor which dialog it belongs to.
 import { kvGet, kvSet } from './localStore';
-import { buildViewTree, CHECKPOINT_SEMANTICS } from '@/lib/pq/checkpoint';
-import { isWireMessageId } from '@/lib/pq/content';
+import { buildViewTree, CHECKPOINT_SEMANTICS } from '@buckitup/pq-client/checkpoint';
+import { isWireMessageId } from '@buckitup/pq-client/content';
 
 export interface CheckpointPointer {
 	/** Newest checkpoint this user signed in the dialog; null = none found. */
@@ -31,13 +31,14 @@ export interface CheckpointPointer {
 		createdAt: number;
 	} | null;
 	/**
-	 * Feed-order key of the newest message the scan has already decoded. Older
-	 * messages cannot hold a newer checkpoint, so the next scan skips them.
+	 * Id of the newest message the scan has already decoded; null before the
+	 * first scan. Older messages in feed order (compareFeedOrder) cannot hold
+	 * a newer checkpoint, so the next scan skips them.
 	 */
-	scannedTo: number;
+	scannedTo: string | null;
 }
 
-const EMPTY: CheckpointPointer = { sem: CHECKPOINT_SEMANTICS, checkpoint: null, scannedTo: 0 };
+const EMPTY: CheckpointPointer = { sem: CHECKPOINT_SEMANTICS, checkpoint: null, scannedTo: null };
 
 const key = (userHash: string, dialogHash: string) => `cpptr|${userHash}|${dialogHash}`;
 
@@ -63,7 +64,7 @@ export const savePointer = async (
 ): Promise<void> => {
 	if (!userHash || !dialogHash) return;
 	try {
-		await kvSet(key(userHash, dialogHash), { ...pointer, sem: CHECKPOINT_SEMANTICS });
+		await kvSet(key(userHash, dialogHash), { ...pointer, sem: CHECKPOINT_SEMANTICS }, userHash);
 		// The sweep only visits indexed dialogs, so a pointer that carries a
 		// checkpoint must register its dialog or no alert will ever fire there.
 		if (pointer.checkpoint) await rememberPointerDialog(userHash, dialogHash);
@@ -81,18 +82,13 @@ export interface AlertRow {
 }
 
 /**
- * The dialog's view as stored, without consulting the receive gate.
- *
- * A checkpoint can only be signed when every row is admitted, so at signing
- * time the raw and verified views are the same set; afterwards the raw view is
- * the stabler of the two, since it does not flicker while author cards sync.
- * A row that later fails verification still counts as a change — something
- * happened in that dialog worth looking at.
+ * The dialog's view over the rows given. Callers pass only revisions the
+ * dialog gate admitted — the same set a checkpoint is signed over — so an
+ * invalid, waiting or blocked row neither moves the view nor raises an alert.
  */
-// Hostile keys die here, not inside the hasher: this path runs on raw
-// replicated rows (see below), and buildViewTree throws on non-ASCII keys
-// by design. The server's Ecto type makes such an id unreplicable; the
-// filter is the client-side half of that belt.
+// Hostile keys die here, not inside the hasher: buildViewTree throws on
+// non-ASCII keys by design. The server's Ecto type makes such an id
+// unreplicable; the filter is the client-side half of that belt.
 export const rawViewState = (
 	rows: AlertRow[],
 	excludeMessageId?: string,
@@ -164,7 +160,7 @@ export const rememberPointerDialog = (userHash: string, dialogHash: string): Pro
 		if (dialogs === null) return;
 		if (dialogs.has(dialogHash)) return;
 		dialogs.add(dialogHash);
-		await kvSet(indexKey(userHash), [...dialogs]);
+		await kvSet(indexKey(userHash), [...dialogs], userHash);
 	});
 	// The chain absorbs failures so one bad write cannot wedge the next;
 	// the caller gets THIS task (with its own failure surfaced as a warn),

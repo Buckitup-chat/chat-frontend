@@ -1,89 +1,8 @@
 # Backlog
 
-A living list. The top block is what blocks work right now; below it are product
-and technical tasks with no urgency attached.
-
----
-
-## 1. A rig with automatable WebAuthn (blocks autonomous testing)
-
-**The problem.** Logging into the app requires Touch ID. Every check that needs
-a live account — dialog sync, message delivery, avatars, offline → online, two
-accounts in one browser — runs into a human pressing a finger. A scenario cannot
-be run autonomously, let alone in CI. Right now every login costs one
-interruption of whoever owns the laptop.
-
-**What is needed.** A mode where `navigator.credentials.create/get` answer
-without a human, while the production path stays untouched.
-
-### Option A — a virtual authenticator over CDP (recommended)
-
-Chrome has a first-class `WebAuthn` domain in the DevTools Protocol:
-
-```js
-const client = await page.context().newCDPSession(page);
-await client.send('WebAuthn.enable');
-await client.send('WebAuthn.addVirtualAuthenticator', {
-  options: {
-    protocol: 'ctap2',
-    transport: 'internal',
-    hasUserVerification: true,
-    isUserVerified: true,
-    automaticPresenceSimulation: true,
-  },
-});
-```
-
-After that `create()` and `get()` return instantly and without prompts.
-
-- **Upside:** zero changes in application code — what is exercised is exactly
-  the path that ships, including `@lo-fi/webauthn-local-client` and unlocking
-  the vault. Works locally and in CI.
-- **Downside:** a `playwright` (or `puppeteer`) dependency plus a Chromium
-  download (~150 MB) — devDependencies only.
-- **Size:** about a day. A `tests/e2e/authenticator.ts` helper, a "logged-in
-  account" fixture, and one or two scenarios on top of it.
-
-### Option B — a test flag in the application
-
-`VITE_FAKE_AUTHENTICATOR=1` replaces the WebAuthn calls with a stub holding a
-deterministic key.
-
-- **Upside:** no new dependencies, works in any browser, including the preview
-  panel.
-- **Downside:** what is exercised is not the code that ships, and the codebase
-  gains a branch that bypasses authentication — one that must never be built
-  into a release by accident. It takes discipline (a CI check that the flag is
-  off in the production build).
-- **Size:** half a day.
-
-### Option C — vault fixtures without the UI
-
-Lay a ready unlocked vault straight into IndexedDB before the app starts,
-skipping the login screen.
-
-- **Upside:** the fastest of the three, no WebAuthn at all.
-- **Downside:** it covers neither login nor account creation — which is exactly
-  the stretch that breaks most often. The fixture has to be repaired every time
-  the vault format changes.
-
-**Recommendation:** A as the main route, C as an accelerator for tests that do
-not care about login. B only if A turns out to be incompatible with the build.
-
----
-
-## 2. Exchanging avatars between users
-
-There is no mechanism today. `EncryptionManagerPQ.loadAvatar` reads the
-`user_storage` row of **its own** `user_hash` and decrypts it with a key from
-**its own** `crypt_skey` (salt `avatar-encryption`). There is nothing to decrypt
-someone else's avatar with, and `user_cards` has no avatar field at all. A
-contact's avatar is shown only if they are saved in local contacts; otherwise a
-generated placeholder is drawn.
-
-Options: put the avatar in `user_card` in the clear (cards are public anyway),
-or encrypt it with the dialog key instead of a personal one. Needs a product
-decision.
+A living list of product and technical tasks with no urgency attached. Numbers
+are stable: a finished item leaves a gap, so references keep pointing at the
+same item.
 
 ---
 
@@ -170,40 +89,51 @@ external review.
 
 ---
 
-## 9. Drag and drop files into the composer (desktop)
+## 10. A keyring write re-planned forever after the server loses the slot's row
 
-**What.** On a desktop browser, dropping files anywhere over an open dialog
-starts the same upload the 📎 button starts today, captioned by whatever is in
-the input.
+Origin: caused by 9865945 (PR #160); found by CI on main (e4548c3).
 
-**Why it is small.** The picker path already does the work: `onFilePicked`
-(`ChatWindow.vue`) turns a `FileList` into `emit('sendFile', files, caption)`,
-and `transfers.store` enqueues and drains it. A drop handler produces the same
-`File[]` and calls the same emit — no new upload code, no protocol change.
+Kind: bug.
 
-**What the change has to get right:**
+**What.** A device writes its keyring slot (a `jsonPatch` write planned
+against the latest row, `planAgainstLatest`) several times in quick
+succession. Each row is stamped "last + 1" (`nextOwnerTimestamp`), so the
+latest one runs a second or more ahead of the wall clock. The server then
+loses that row, and another device of the same
+account writes the slot again. That device has no memory of the lost row and
+stamps its row with the plain clock, which is older than the lost one.
 
-- **Drop target is the dialog pane**, not the 40 px input — a drop zone the
-  size of a text field is a target users miss. Show an overlay while a file is
-  dragged over it (`Drop to send to <name>`).
-- **`dragover` must call `preventDefault()`.** Without it the browser navigates
-  away to the dropped file and the open dialog is lost — the classic way this
-  feature ships broken.
-- **Ignore drags that carry no files** (dragged text, links, images from
-  another tab arrive with different `dataTransfer` types) and ignore in-app
-  drags, so reordering the upload queue in `TransferPanel` does not turn into a
-  send.
-- **Folders**: `DataTransferItem.webkitGetAsEntry()` — either walk the tree or
-  refuse with a visible reason. Silently dropping a dragged folder on the floor
-  is the one outcome to avoid.
-- **Caption follows the picker rule**: the text in the input becomes the
-  caption of the composed message and the input clears. One behaviour, two
-  entry points.
-- **No open dialog, no drop target.**
+The first device's next write then never lands:
 
-**Natural companion, same entry point:** pasting a screenshot from the
-clipboard (`paste` event with `clipboardData.files`). Same `File[]`, same emit;
-worth doing in the same change while the handler is open.
+- `decideStorageBase` (`src/lib/data/storageIntent.ts`) takes the freshest of
+  the server's verified latest row, this device's accepted snapshot of the
+  slot and its freshest pending outbox or intent row of the slot. The snapshot
+  holds the lost row, whose timestamp is higher, so the write is built on it.
+- `requirePatchRowCurrent` (`src/lib/data/ingest.ts`) sees that the write's
+  parent is not the server's latest row and puts it back into a waiting intent
+  (`replanPatchWrites`); materializing that intent asks `decideStorageBase`
+  again and gets the same base.
+  The write stays pending; the keyring copy never settles.
 
-Touch platforms have no file drag and drop, so this is desktop-only by nature —
-nothing to hide or degrade on mobile.
+**Why the obvious fix is unsafe.** "Always build on the server's verified latest
+row" breaks the normal case. Account-storage writes are confirmed on
+`'accepted'` (`writeContracts.ts`), not on shape visibility, so for a short while
+after a write the accepted snapshot is legitimately newer than the synced view.
+Building on the synced row then would drop this device's own accepted write.
+The current data cannot tell "the shape has not caught up yet" from "the server
+lost the row".
+
+**What a fix needs.** New state that tells the two apart, for example: record
+when each accepted snapshot was accepted, and when the session's synced view of
+the slot went live (or the shape offset it reached). An accepted snapshot older
+than a live view that does not contain it was lost and is no longer a base; a
+newer one is still in flight.
+
+**Coverage.** `tests/personaMaster.test.ts` ("restores the v2 persona from her
+copy while the server records the v1 one's move at that index") stamps the
+other device's row newer than the lost one, so the restore scenario is
+deterministic. The loop itself is the `it.todo` next to it; a fix turns that
+into a test. A fix must also keep a pending row built on the lost revision from
+winning, not only the accepted snapshot. Notes-list writes are planned again
+the same way (`requireNotesRowCurrent`, `replanNotesWrites`); whether they can
+loop on a lost row is not checked yet, and a fix checks them too.

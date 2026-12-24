@@ -4,6 +4,7 @@
 import { describe, it, expect } from 'vitest';
 import { mount } from '@vue/test-utils';
 import CheckpointDiffModal from '@/components/chat/CheckpointDiffModal.vue';
+import { HIDDEN_MESSAGE_LABEL } from '@/lib/data/hiddenMessages';
 
 const M1 = 'dmsg_1';
 const M2 = 'dmsg_2';
@@ -65,9 +66,9 @@ describe('CheckpointDiffModal', () => {
 		expect(w.find('.cd-sub').text()).toContain('no changes');
 	});
 
-	// The overlay is position:fixed over the whole screen; the ✕ and the
+	// The overlay is position:fixed over the whole screen; the close button and the
 	// backdrop are its only two exits.
-	it('closes from the ✕ button', async () => {
+	it('closes from the close button', async () => {
 		const w = mountWith([]);
 		await w.find('.cd-close').trigger('click');
 		expect(w.emitted('close')).toHaveLength(1);
@@ -86,15 +87,65 @@ describe('CheckpointDiffModal', () => {
 			props: {
 				createdAt: 1788470000,
 				changes: [{ type: 'MESSAGE_EDITED', messageId: M1, oldText: 'a', newText: 'b' }],
-				futureAdded: { count: 57, firstMessageId: M2 },
+				futureAdded: { count: 57, firstMessageId: M2, hidden: [] },
 			},
 		});
 		const future = w.find('.cd-change._future');
 		expect(future.text()).toContain('57 new messages since the checkpoint');
 		// exactly two rows: the detailed past change and the single marker
 		expect(w.findAll('.cd-change')).toHaveLength(2);
-		expect(w.find('.cd-sub').text()).toContain('1 change to attested history · 57 new after');
+		expect(w.find('.cd-sub').text()).toContain('1 change to signed history · 57 new after');
 		await future.trigger('click');
 		expect(w.emitted('jump')[0]).toEqual([M2]);
+	});
+	// The feed shows no row for a gallery grant or a photo update, so the
+	// report names each one, with its sender, instead of counting it as new.
+	it('names each hidden message after the checkpoint, with who sent it', () => {
+		const w = mount(CheckpointDiffModal, {
+			props: {
+				createdAt: 1788470000,
+				changes: [],
+				futureAdded: {
+					count: 0, firstMessageId: null,
+					hidden: [
+						{ messageId: M1, senderHash: 'u_me', authorName: 'Me', label: HIDDEN_MESSAGE_LABEL.galleryAccess },
+						{ messageId: M2, senderHash: 'u_peer', authorName: 'Ирина', label: HIDDEN_MESSAGE_LABEL.photoUpdate },
+					],
+				},
+			},
+		});
+		const rows = w.findAll('[data-test="checkpoint-hidden-after"]');
+		expect(rows.map((r) => [r.find('.cd-author').text(), r.find('.cd-text').text()])).toEqual([
+			['Me', HIDDEN_MESSAGE_LABEL.galleryAccess],
+			['Ирина', HIDDEN_MESSAGE_LABEL.photoUpdate],
+		]);
+		expect(w.find('.cd-change._future').exists()).toBe(false);
+		expect(w.text()).not.toContain('Nothing changed.');
+		expect(w.find('.cd-sub').text()).toContain('2 hidden messages after');
+	});
+
+	it('a hidden message in the signed history is named, not shown as an empty one', () => {
+		const w = mountWith([{ type: 'MESSAGE_ADDED', messageId: M1, newText: '', authorName: 'Ирина', hidden: HIDDEN_MESSAGE_LABEL.photoUpdate }]);
+		expect(w.find('[data-test="checkpoint-hidden"]').text()).toBe(HIDDEN_MESSAGE_LABEL.photoUpdate);
+		expect(w.text()).not.toContain('…');
+	});
+
+	// The feed has no row for it, so there is nothing to jump to.
+	it('a hidden message in the signed history is not a link to the feed', async () => {
+		const w = mountWith([{ type: 'MESSAGE_ADDED', messageId: M1, newText: '', hidden: HIDDEN_MESSAGE_LABEL.galleryAccess }]);
+		const row = w.find('.cd-change');
+		expect(row.attributes('role')).toBeUndefined();
+		expect(row.attributes('tabindex')).toBeUndefined();
+		await row.trigger('click');
+		await row.trigger('keydown.enter');
+		expect(w.emitted('jump')).toBeUndefined();
+	});
+
+	it('an edit into a hidden message keeps what it said at the checkpoint', () => {
+		const w = mountWith([{
+			type: 'MESSAGE_EDITED', messageId: M1, oldText: 'встреча в 19:00', newText: '', hidden: HIDDEN_MESSAGE_LABEL.galleryAccess,
+		}]);
+		expect(w.find('[data-test="checkpoint-hidden-old"]').text()).toBe('встреча в 19:00');
+		expect(w.find('[data-test="checkpoint-hidden"]').text()).toBe(HIDDEN_MESSAGE_LABEL.galleryAccess);
 	});
 });

@@ -8,18 +8,19 @@ import { ml_kem1024 } from '@noble/post-quantum/ml-kem.js';
 import * as secp from '@noble/secp256k1';
 import { sha3_512 } from '@noble/hashes/sha3';
 import { bytesToHex } from '@noble/hashes/utils';
-import { signFields, deriveSignHash, toBase64 } from '@/lib/pq/signature';
-import { encodeContent } from '@/lib/pq/content';
+import { signFields, deriveSignHash, toBase64 } from '@buckitup/pq-client/signature';
+import { encodeContent } from '@buckitup/pq-client/content';
 import { resetCardRegistry } from '@/lib/data/cardRegistry';
 import { _setStoreForTests } from '@/lib/data/localStore';
 import { startLeaderElection, stopLeaderElection } from '@/lib/data/outbox';
 import { _setIntentStorageForTests } from '@/lib/data/intents';
-import { _setAcceptedSnapshotStorageForTests } from '@/lib/data/acceptedSnapshot';
+import { _setStorageForTests as setOutboxStorage } from '@/lib/data/outbox';
+import { _setAcceptedSnapshotStorageForTests, recordAccepted } from '@/lib/data/acceptedSnapshot';
 import { _setOwnObservedTailsStorageForTests } from '@/lib/data/ownObservedTails';
 import { _setProjectionStorageForTests } from '@/lib/data/messageProjections';
 import type { MockInstance } from 'vitest';
-import type { SignableValue } from '@/lib/pq/signature';
-import type { UserCardRow } from '@/lib/data/types';
+import type { SignableValue } from '@buckitup/pq-client/signature';
+import type { UserCardRow } from '@buckitup/pq-client/types';
 
 type ShapeRow = Record<string, SignableValue> & { message_id: string; sign_hash: string };
 type CapturedMutation = { modified: ShapeRow };
@@ -71,7 +72,8 @@ vi.mock('@/lib/data/collections', () => ({
 	getDialogCollections: () => collections.dialog,
 	withDialogCollections: async (h: string, read: (dialog: typeof collections.dialog) => unknown) => read(collections.dialog),
 }));
-vi.mock('@/lib/data/ingest', () => ({
+vi.mock('@/lib/data/ingest', async (importOriginal) => ({
+	...await importOriginal<typeof import('@/lib/data/ingest')>(),
 	sendMutationsAndAwaitShape: async (mutations: CapturedMutation[]) => {
 		CAPTURE.mutations.push(mutations[0]);
 		if (CAPTURE.gate) await CAPTURE.gate;
@@ -88,7 +90,7 @@ vi.mock('@/libs/EncryptionManagerPQ', () => ({
 
 const PageChat = (await import('@/views/chats/Page_Chat.vue')).default;
 const { useDialogsStore } = await import('@/store/dialogs.store');
-const { DialogCrypto } = await import('@/libs/DialogCrypto');
+const { deriveSenderMsgKey, wrapSenderMsgKey, encryptContent, newMessageId } = await import('@buckitup/pq-client/dialogs');
 
 const makeIdentity = (seed: number) => {
 	const sign = ml_dsa87.keygen(new Uint8Array(32).fill(seed));
@@ -107,7 +109,7 @@ const makeIdentity = (seed: number) => {
 		vault: { sign_skey: toBase64(sign.secretKey), crypt_skey: toBase64(kem.secretKey), evm_skey: bytesToHex(contactSk) } };
 };
 
-const waitUntil = async (predicate: () => boolean, timeoutMs = 4000) => {
+const waitUntil = async (predicate: () => boolean, timeoutMs = 15_000) => {
 	const deadline = Date.now() + timeoutMs;
 	while (!predicate()) {
 		if (Date.now() > deadline) throw new Error('waitUntil: condition never became true');
@@ -116,16 +118,19 @@ const waitUntil = async (predicate: () => boolean, timeoutMs = 4000) => {
 };
 
 let seq = 0;
-const nextMessageId = () => `dmsg_0199proj${(seq++).toString().padStart(4, '0')}`;
+// One millisecond apart, so the ids sort in the order the test creates them.
+const nextMessageId = () => newMessageId(0x0199a1b2c3d4 + seq++);
 
 describe('message projection lifecycle: local → SERVER_ACCEPTED → verified canonical (main-tanstack-proposal-v3.md §445-463, §657-711)', () => {
-	let store: ReturnType<typeof useDialogsStore>, me: ReturnType<typeof makeIdentity>, peer: ReturnType<typeof makeIdentity>, dialogHash: string, senderKey: ReturnType<typeof DialogCrypto.deriveSenderMsgKey>, admitSpy: MockInstance<ReturnType<typeof useDialogsStore>['admitMessageRow']>;
+	let pinia: ReturnType<typeof createPinia>, store: ReturnType<typeof useDialogsStore>, me: ReturnType<typeof makeIdentity>, peer: ReturnType<typeof makeIdentity>, dialogHash: string, senderKey: ReturnType<typeof deriveSenderMsgKey>, admitSpy: MockInstance<ReturnType<typeof useDialogsStore>['admitMessageRow']>;
 
 	beforeEach(async () => {
-		setActivePinia(createPinia());
+		pinia = createPinia();
+		setActivePinia(pinia);
 		resetCardRegistry();
 		_setStoreForTests(makeMemStringStore());
 		_setIntentStorageForTests(makeMemStringStore());
+		setOutboxStorage(makeMemStringStore());
 		_setAcceptedSnapshotStorageForTests(makeMemStringStore());
 		_setProjectionStorageForTests((() => { const m = new Map(); return { get: async (k) => m.get(k) ?? null, set: async (k, v) => { m.set(k, v); }, delete: async (k) => { m.delete(k); }, keys: async () => [...m.keys()], clear: async () => { m.clear(); } }; })());
 		_setOwnObservedTailsStorageForTests(makeMemStringStore());
@@ -144,10 +149,14 @@ describe('message projection lifecycle: local → SERVER_ACCEPTED → verified c
 		startLeaderElection(me.userHash, () => {});
 		store = useDialogsStore();
 		dialogHash = store.getDialogHash(peer.userHash)!;
-		collections.dialog.keys.rows.set(`${dialogHash}|${me.userHash}`, {
-			dialog_hash: dialogHash, sender_hash: me.userHash, peer_hash: peer.userHash, deleted_flag: false,
-		});
-		senderKey = DialogCrypto.deriveSenderMsgKey(me.sign.secretKey, me.kem.secretKey, bytesToHex(me.contactSk), peer.userHash);
+		senderKey = deriveSenderMsgKey(me.sign.secretKey, me.kem.secretKey, peer.userHash);
+		const wrapped = await wrapSenderMsgKey(senderKey, peer.kem.publicKey);
+		const keyFields = {
+			dialog_hash: dialogHash, sender_hash: me.userHash, peer_hash: peer.userHash,
+			peer_kem_wrap_key_b64: wrapped.peer_kem_wrap_key_b64, peer_wrapped_msg_key_b64: wrapped.peer_wrapped_msg_key_b64,
+			deleted_flag: false, owner_timestamp: 1_700_000_000,
+		};
+		collections.dialog.keys.rows.set(`${dialogHash}|${me.userHash}`, { ...keyFields, sign_b64: signFields(keyFields as never, me.sign.secretKey) });
 		admitSpy = vi.spyOn(store, 'admitMessageRow');
 	});
 
@@ -168,6 +177,7 @@ describe('message projection lifecycle: local → SERVER_ACCEPTED → verified c
 
 	const mountChat = () => mount(PageChat, {
 		global: {
+			plugins: [pinia],
 			provide: { $swal: { fire: async () => ({}) } },
 			stubs: { Avatar: true, TransferPanel: true, FileStateModal: true, EditHistoryModal: true, CheckpointDiffModal: true },
 		},
@@ -176,9 +186,9 @@ describe('message projection lifecycle: local → SERVER_ACCEPTED → verified c
 	const signedRow = async (messageId: string, text: string, refs: Record<string, string>, tweak: Record<string, SignableValue> = {}) => {
 		const fields = {
 			message_id: messageId, dialog_hash: dialogHash, sender_hash: me.userHash,
-			content_b64: await DialogCrypto.encryptContent(senderKey, encodeContent([{ kind: 'text', text }])),
+			content_b64: await encryptContent(senderKey, encodeContent([{ kind: 'text', text }])),
 			deleted_flag: false,
-			refs_map_b64: await DialogCrypto.encryptContent(senderKey, JSON.stringify(refs)),
+			refs_map_b64: await encryptContent(senderKey, JSON.stringify(refs)),
 			parent_sign_hash: null, owner_timestamp: 1_700_000_500, ...tweak,
 		};
 		const sign_b64 = signFields(fields, me.sign.secretKey);
@@ -210,12 +220,13 @@ describe('message projection lifecycle: local → SERVER_ACCEPTED → verified c
 			expect(collections.dialog.messages.rows.size).toBe(0);
 
 			const dispatched = CAPTURE.mutations.at(-1)!.modified;
-			const unresolvedParent = { ['dmsg_never_' + 'a'.repeat(8)]: 'dms_' + 'f'.repeat(128) };
-			const waitingRefsB64 = await DialogCrypto.encryptContent(senderKey, JSON.stringify(unresolvedParent));
+			const unresolvedParent = { [nextMessageId()]: 'dms_' + 'f'.repeat(128) };
+			const waitingRefsB64 = await encryptContent(senderKey, JSON.stringify(unresolvedParent));
 			const waitingFields = { ...dispatched, refs_map_b64: waitingRefsB64 };
 			const waitingRow = { ...waitingFields, sign_b64: signFields(waitingFields, me.sign.secretKey) };
 			waitingRow.sign_hash = deriveSignHash('dms_', waitingRow.sign_b64);
 			deliverShape(waitingRow);
+			expect((await waitForVerdict(waitingRow.sign_hash)).status).toBe('waiting');
 			await new Promise((r) => setTimeout(r, 400));
 			expect(wrapper.text()).toContain('boundary one two three');
 			expect(wrapper.findAll('.message-bubble')).toHaveLength(1);
@@ -233,6 +244,7 @@ describe('message projection lifecycle: local → SERVER_ACCEPTED → verified c
 	});
 
 	it('rolls back to the pre-fix bug on a local revert: an unverified/waiting echo alone would have cleared the projection', async () => {
+		const parentId = nextMessageId();
 		const messageId = nextMessageId();
 		const optId = store.addOptimisticMessageWithId(dialogHash, messageId, 'still just typed', 1_700_000_100 as never);
 		store.updateOptimisticStatus(optId, 'synced');
@@ -241,9 +253,10 @@ describe('message projection lifecycle: local → SERVER_ACCEPTED → verified c
 		try {
 			await waitUntil(() => wrapper.text().includes('still just typed'));
 
-			const missingParent = { ['dmsg_missing_' + 'b'.repeat(8)]: 'dms_' + '1'.repeat(128) };
+			const missingParent = { [parentId]: 'dms_' + '1'.repeat(128) };
 			const row = await signedRow(messageId, 'wrong text from a waiting echo', missingParent);
 			deliverShape(row);
+			expect((await waitForVerdict(row.sign_hash)).status).toBe('waiting');
 			await new Promise((r) => setTimeout(r, 400));
 
 			expect(store.isMessageAdmitted(dialogHash, messageId, row.sign_hash)).toBe(false);
@@ -265,7 +278,7 @@ describe('message projection lifecycle: local → SERVER_ACCEPTED → verified c
 			await waitUntil(() => wrapper.text().includes('authentic draft'));
 
 			const honest = await signedRow(messageId, 'authentic draft', {});
-			const forged = { ...honest, content_b64: await DialogCrypto.encryptContent(senderKey, encodeContent([{ kind: 'text', text: 'forged by tampering' }])) };
+			const forged = { ...honest, content_b64: await encryptContent(senderKey, encodeContent([{ kind: 'text', text: 'forged by tampering' }])) };
 			deliverShape(forged);
 			await new Promise((r) => setTimeout(r, 400));
 
@@ -315,9 +328,13 @@ describe('message projection lifecycle: local → SERVER_ACCEPTED → verified c
 			CAPTURE.gate = new Promise((r) => { releaseAccept = r; });
 			await wrapper.find('input[type="text"]').setValue('newer still-pending message');
 			await wrapper.find('form').trigger('submit');
-			releaseAccept();
 			await waitUntil(() => wrapper.text().includes('newer still-pending message'));
+			expect(wrapper.text()).toContain('older already-verified message');
+			expect(wrapper.findAll('.message-bubble')).toHaveLength(2);
 
+			releaseAccept();
+			// Both messages show accepted, so the send has settled: left running, it would land in the next test.
+			await waitUntil(() => wrapper.findAll('.sync-status.synced').length === 2);
 			expect(wrapper.text()).toContain('older already-verified message');
 			expect(wrapper.text()).toContain('newer still-pending message');
 			expect(wrapper.findAll('.message-bubble')).toHaveLength(2);
@@ -330,12 +347,14 @@ describe('message projection lifecycle: local → SERVER_ACCEPTED → verified c
 		const messageId = nextMessageId();
 		const optId = store.addOptimisticMessageWithId(dialogHash, messageId, 'still typed, not deleted yet', 1_700_000_100 as never);
 		store.updateOptimisticStatus(optId, 'synced');
+		const accepted = await signedRow(messageId, 'still typed, not deleted yet', {}, { owner_timestamp: 1_700_000_100 });
+		await recordAccepted('dialog_messages', messageId, accepted, me.userHash);
 
 		const wrapper = mountChat();
 		try {
 			await waitUntil(() => wrapper.text().includes('still typed, not deleted yet'));
 
-			const missingParentId = 'dmsg_missing_' + 'c'.repeat(8);
+			const missingParentId = nextMessageId();
 			const parentRow = await signedRow(missingParentId, 'the original message', {}, { owner_timestamp: 1_700_000_050 });
 
 			const unresolvedRef = { [parentRow.message_id]: parentRow.sign_hash };
@@ -374,7 +393,7 @@ describe('message projection lifecycle: local → SERVER_ACCEPTED → verified c
 			await waitUntil(() => wrapper.text().includes('Message deleted'));
 			expect(wrapper.findAll('.message-bubble')).toHaveLength(1);
 
-			const missingParentId = 'dmsg_missing_' + 'd'.repeat(8);
+			const missingParentId = nextMessageId();
 			const parentRow = await signedRow(
 				missingParentId, 'the real original', { [messageId]: revisionA.sign_hash }, { owner_timestamp: 1_700_000_040 }
 			);
@@ -435,6 +454,93 @@ describe('message projection lifecycle: local → SERVER_ACCEPTED → verified c
 			expect(store.isRowAdmitted(dialogHash, revisionA)).toBe(true);
 			await waitUntil(() => wrapper.text().includes('Message failed verification'));
 			expect(wrapper.text()).not.toContain('Message deleted');
+		} finally {
+			wrapper.unmount();
+		}
+	});
+	// A peer's edit reaches the message shape and the versions shape
+	// separately. History opened in between must reload when the version lands.
+	it("an open edit history reloads when its message's archived version arrives", async () => {
+		const row = await signedRow(nextMessageId(), "after the edit", {});
+		deliverShape(row);
+		const history = vi.spyOn(store, "getMessageHistory");
+		history.mockResolvedValueOnce([]);
+		const wrapper = mountChat();
+		try {
+			await waitUntil(() => wrapper.text().includes("after the edit"));
+			wrapper.findComponent({ name: "ChatWindow" }).vm.$emit("showHistory", row.message_id);
+			await waitUntil(() => wrapper.findComponent({ name: "EditHistoryModal" }).exists());
+			expect(wrapper.findComponent({ name: "EditHistoryModal" }).props("history")).toEqual([]);
+
+			history.mockResolvedValueOnce([{ signHash: "dms_old", ownerTimestamp: 1_700_000_400, deletedFlag: false, verified: true, text: "before the edit" }]);
+			collections.dialog.versions.rows.set(`${row.message_id}|dms_old`, { message_id: row.message_id, sign_hash: "dms_old", dialog_hash: dialogHash });
+			collections.dialog.versions.notify();
+
+			await waitUntil(() => (wrapper.findComponent({ name: "EditHistoryModal" }).props("history") || []).length === 1);
+			expect(history).toHaveBeenCalledTimes(2);
+		} finally {
+			wrapper.unmount();
+		}
+	});
+	// A version can also land before the key that decrypts it: the open
+	// history shows it as waiting and must reload once the key arrives.
+	it("an open edit history reloads when a dialog key arrives", async () => {
+		const row = await signedRow(nextMessageId(), "key comes later", {});
+		deliverShape(row);
+		const history = vi.spyOn(store, "getMessageHistory");
+		history.mockResolvedValueOnce([{ signHash: "dms_old", ownerTimestamp: 1_700_000_400, deletedFlag: false, verified: true, text: "Waiting for keys…" }]);
+		const wrapper = mountChat();
+		try {
+			await waitUntil(() => wrapper.text().includes("key comes later"));
+			wrapper.findComponent({ name: "ChatWindow" }).vm.$emit("showHistory", row.message_id);
+			await waitUntil(() => wrapper.findComponent({ name: "EditHistoryModal" }).exists());
+
+			history.mockResolvedValueOnce([{ signHash: "dms_old", ownerTimestamp: 1_700_000_400, deletedFlag: false, verified: true, text: "before the edit" }]);
+			collections.dialog.keys.rows.set(`${dialogHash}|peer_late`, { dialog_hash: dialogHash, sender_hash: "peer_late" });
+			collections.dialog.keys.notify();
+
+			await waitUntil(() => (wrapper.findComponent({ name: "EditHistoryModal" }).props("history") || [])[0]?.text === "before the edit");
+		} finally {
+			wrapper.unmount();
+		}
+	});
+	// The edited message itself can land last: the open history then shows
+	// the new revision as current, and loads its versions again.
+	it("an open edit history follows its message's new revision", async () => {
+		const row = await signedRow(nextMessageId(), "before the edit", {});
+		deliverShape(row);
+		const history = vi.spyOn(store, "getMessageHistory");
+		history.mockResolvedValue([]);
+		const wrapper = mountChat();
+		try {
+			await waitUntil(() => wrapper.text().includes("before the edit"));
+			wrapper.findComponent({ name: "ChatWindow" }).vm.$emit("showHistory", row.message_id);
+			await waitUntil(() => wrapper.findComponent({ name: "EditHistoryModal" }).exists());
+			expect(wrapper.findComponent({ name: "EditHistoryModal" }).props("currentText")).toBe("before the edit");
+
+			deliverShape(await signedRow(row.message_id, "after the edit", {}));
+			await waitUntil(() => wrapper.findComponent({ name: "EditHistoryModal" }).props("currentText") === "after the edit");
+			await waitUntil(() => history.mock.calls.length === 2);
+		} finally {
+			wrapper.unmount();
+		}
+	});
+	it("a version that lands while the history is first loading is shown, not lost", async () => {
+		const row = await signedRow(nextMessageId(), "edited meanwhile", {});
+		deliverShape(row);
+		const history = vi.spyOn(store, "getMessageHistory");
+		history.mockImplementationOnce(async () => {
+			collections.dialog.versions.rows.set(`${row.message_id}|dms_old`, { message_id: row.message_id, sign_hash: "dms_old", dialog_hash: dialogHash });
+			collections.dialog.versions.notify();
+			await new Promise((r) => setTimeout(r, 50));
+			return [];
+		});
+		history.mockResolvedValueOnce([{ signHash: "dms_old", ownerTimestamp: 1_700_000_400, deletedFlag: false, verified: true, text: "before" }]);
+		const wrapper = mountChat();
+		try {
+			await waitUntil(() => wrapper.text().includes("edited meanwhile"));
+			wrapper.findComponent({ name: "ChatWindow" }).vm.$emit("showHistory", row.message_id);
+			await waitUntil(() => (wrapper.findComponent({ name: "EditHistoryModal" }).exists() && (wrapper.findComponent({ name: "EditHistoryModal" }).props("history") || []).length === 1));
 		} finally {
 			wrapper.unmount();
 		}

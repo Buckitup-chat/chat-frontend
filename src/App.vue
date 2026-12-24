@@ -1,13 +1,22 @@
 <template>
 	<!-- The app runs offline (vault login, persisted history, outbox) — the
 	     banner only names the state, nothing below it is disabled. -->
-	<div v-if="!$userPQ.isOnline" class="_offline_banner">
+	<div v-if="!$userPQ.isOnline" ref="offlineBanner" class="_offline_banner">
 		Offline — showing local data; sending resumes when the network returns
 	</div>
 
 	<QuarantinedWritesBanner v-if="$userPQ.currentUser" />
+	<AccessGateBanner v-if="$userPQ.currentUser" />
+	<PasskeyRecoveryReminder v-if="$userPQ.currentUser && $userPQ.activeIsMaster && !$restore.active" />
+	<RecoveryAlertBanner v-if="$userPQ.currentUser && !$restore.active" />
+	<RecoveryFinaleBanner v-if="$userPQ.currentUser && !$restore.active" />
 
-	<div class="wrapper" v-if="$userPQ.currentUser">
+	<!-- Signed in as a temporary account that is recovering another: the recovery is all there is (plan § 7.5). -->
+	<div v-if="$restore.active" class="_recovering">
+		<RecoverScreen />
+	</div>
+
+	<div class="wrapper" v-else-if="$userPQ.currentUser">
 		<Menu class="_menu" :class="{ _opened: $menuOpened }" />
 
 		<div class="_menu_backdrop" :class="{ _opened: $menuOpened && $breakpoint.lt('md') }"
@@ -19,6 +28,9 @@
 				<component :is="Component" :key="route.path" />
 			</router-view>
 		</div>
+
+		<!-- Outside the menu: on a phone the menu is moved off screen while a chat is open. -->
+		<IdentitySwitcherDialog />
 	</div>
 
 	<div v-if="!$userPQ.currentUser" class="_login">
@@ -52,6 +64,13 @@
 	opacity: .92;
 }
 
+._recovering {
+	min-height: 100vh;
+	min-height: 100dvh;
+	overflow-y: auto;
+	padding: 16px 0;
+}
+
 ._login {
 	width: 100vw;
 	/* full browser width */
@@ -63,22 +82,26 @@
 	/* vertically center items */
 }
 
+// The offline banner is fixed over the top of the screen: the shell starts under it,
+// however many lines it wraps to (--offline-inset, measured in the script below).
 .wrapper {
 	display: flex;
+	box-sizing: border-box;
 	height: 100vh;
 	height: 100dvh;
+	padding-top: var(--offline-inset, 0px);
 	flex-direction: row;
 }
 
 ._menu {
 	z-index: 10;
 	white-space: nowrap;
-	height: 100%;
+	height: calc(100% - var(--offline-inset, 0px));
 	flex-shrink: 0;
 	position: fixed;
-	top: 0;
+	top: var(--offline-inset, 0px);
 	left: 0;
-	width: 360px;
+	width: 100%;
 	transform: translateX(-100%);
 	transition: transform 0.3s ease;
 
@@ -88,10 +111,11 @@
 
 	@include media-breakpoint-up(md) {
 		position: unset;
+		width: unset;
+		height: 100%;
 		transform: none;
 	}
 
-	box-shadow: 15px 0rem 1rem 0px rgb(0 0 0 / 12%);
 	overflow: hidden;
 }
 
@@ -135,38 +159,47 @@
 </style>
 
 <script setup>
-import { web3Store } from '@/store/web3.store';
 
 import { userPQStore } from '@/store/userPQ.store';
+import { useRecoveryHoldingsStore } from '@/store/recoveryHoldings.store';
+import { useRecoveryHelpStore } from '@/store/recoveryHelp.store';
+import { useAvatarsStore } from '@/store/avatars.store';
+import { useTransfersStore } from '@/store/transfers.store';
 import { initPersistence } from '@/lib/data/persistence';
 
-import { userStore } from '@/store/user.store';
 
 import { useBreakpoint } from '@/composables/useBreakpoint';
 
-import { useLoader } from '@/composables/useLoader';
 
 
 import { useMenu } from '@/composables/useMenu';
 
 import Loader from './components/Loader.vue';
 import QuarantinedWritesBanner from '@/components/QuarantinedWritesBanner.vue';
+import AccessGateBanner from '@/components/AccessGateBanner.vue';
+import PasskeyRecoveryReminder from '@/components/PasskeyRecoveryReminder.vue';
+import RecoveryAlertBanner from '@/components/RecoveryAlertBanner.vue';
+import RecoverScreen from '@/components/recovery/restore/RecoverScreen.vue';
+import RecoveryFinaleBanner from '@/components/RecoveryFinaleBanner.vue';
+import { useRecoveryRestoreStore } from '@/store/recoveryRestore.store';
 import Menu from '@/views/menu/Menu_.vue';
+import IdentitySwitcherDialog from '@/components/identity/IdentitySwitcherDialog.vue';
 import Modal from '@/components/modal/Modal_.vue';
 import Swal from '@/components/swal/Swal_.vue';
-import { ref, provide, watch, onMounted, inject, computed, nextTick } from 'vue';
+import { ref, provide, watch, onMounted } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 
-const $socket = inject('$socket');
-const $mitt = inject('$mitt');
-const $user = userStore();
 const $userPQ = userPQStore();
+const $restore = useRecoveryRestoreStore();
+// Created with the app, not with the first screen that shows a photo: it
+// sends the gallery into a dialog the first time this account writes there.
+useAvatarsStore();
+// Uploads a reload interrupted come back paused with the account they belong to.
+const $transfers = useTransfersStore();
+watch(() => $userPQ.currentUser?.user_hash, (owner) => void $transfers.signedIn(owner ?? null), { immediate: true });
 const $breakpoint = useBreakpoint();
 
-const $encryptionManager = inject('$encryptionManager');
-const $encryptionManagerPQ = inject('$encryptionManagerPQ');
 
-// const $web3 = web3Store();
 // const $swal = inject('$swal');
 // const $loader = useLoader();
 // const $isProd = inject('$isProd');
@@ -188,8 +221,26 @@ provide('$modal', $modal);
 const $swalModal = ref();
 provide('$swalModal', $swalModal);
 
-const timestamp = ref();
-provide('$timestamp', timestamp);
+// The offline banner's height, wrapped or not, for everything laid out under it (--offline-inset).
+const offlineBanner = ref(null);
+let bannerObserver = null;
+watch(offlineBanner, (banner) => {
+	bannerObserver?.disconnect();
+	bannerObserver = null;
+	const root = document.documentElement.style;
+	if (!banner) {
+		root.removeProperty('--offline-inset');
+		return;
+	}
+	bannerObserver = new ResizeObserver(() => root.setProperty('--offline-inset', `${banner.offsetHeight}px`));
+	bannerObserver.observe(banner);
+}, { flush: 'post' });
+
+$userPQ.setLegacyLockConsent(() => $swalModal.value?.open({
+	id: 'confirm',
+	title: 'This passkey cannot lock the account the new way',
+	content: 'Your browser or passkey provider does not support the PRF extension. The account can still be locked with the older method, which keeps the key to this device\'s account data in the passkey\'s account details, where password managers do not guard it as a secret. Continue with the older lock?',
+}) ?? false);
 
 watch(
 	() => $breakpoint.current,
@@ -199,18 +250,15 @@ watch(
 );
 
 	onMounted(async () => {
-		window.addEventListener('online', () => ($user.isOnline = navigator.onLine));
-		window.addEventListener('offline', () => ($user.isOnline = navigator.onLine));
-		setTimeout(function tick() {
-			timestamp.value = Math.floor(Date.now().valueOf() / 1000);
-			setTimeout(tick, 1000);
-		}, 1000);
-
 		// Must resolve before the first collection is built: collections
 		// created earlier would silently run in-memory. Resolves false (and
 		// the app runs exactly as before) when OPFS is unavailable.
 		await initPersistence();
 
 		$userPQ.initialize();
+		// The shares this account keeps as a guardian: read again on chain every few minutes (plan § 7.3).
+		useRecoveryHoldingsStore().watchWhileOpen();
+		// The pieces this account approved returning go by themselves once the send gate opens (plan § 7.5).
+		useRecoveryHelpStore().watchWhileOpen();
 	});
 </script>

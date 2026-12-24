@@ -7,9 +7,9 @@
 // user_storage write. Fetching is done by nobody — the account is what is
 // being recovered — so it takes the wrap key and nothing else, and reads the
 // public shape rather than an account's collection.
-import { deriveVaultLocator, sealVault, openVault, VaultEnvelopeError } from '@/lib/pq/vaultEnvelope';
+import { deriveVaultLocator, sealVault, openVault, VaultEnvelopeError } from '@buckitup/pq-client/vaultEnvelope';
 import { putStorageRow, getPublicStorageRowsByUuid } from '@/lib/data/userStorage';
-import { parseBackupContents, type BackupContents } from '@/lib/backupContents';
+import { parseBackupContents, BackupMismatchError, type BackupContents } from '@/lib/backupContents';
 
 // A stalled /shapes request would otherwise hold the restore screen — and the
 // key in memory — until the tab is closed.
@@ -32,16 +32,62 @@ export const publishVault = async (opts: {
 	signSkey: Uint8Array;
 	wrapKey: Uint8Array;
 	json: string;
+	beforeWrite?: () => void;
 }): Promise<string> => {
 	const uuid = deriveVaultLocator(opts.wrapKey);
+	const valueB64 = await sealVault(opts.json, opts.wrapKey);
+	opts.beforeWrite?.();
 	await putStorageRow({
 		userHash: opts.userHash,
 		uuid,
-		valueB64: await sealVault(opts.json, opts.wrapKey),
+		valueB64,
 		hashB64: null,
 		signSkey: opts.signSkey,
 	});
 	return uuid;
+};
+
+export const assertVaultReadableAnonymously = async (wrapKey: Uint8Array): Promise<void> => {
+	await getPublicStorageRowsByUuid(deriveVaultLocator(wrapKey), AbortSignal.timeout(FETCH_TIMEOUT_MS), { anonymous: true });
+};
+
+/**
+ * Every backup at the key's address that opens under the key, one per
+ * account, ordered by name and then user hash — never by the server's row
+ * order. One passkey can keep a copy of more than one account: after a master
+ * change on a device (task-subaccounts-client.md § Switching the master), each
+ * account may turn on recovery with the same passkey, and every copy lives at
+ * the one address its PRF gives. Which to restore is the person's choice
+ * (recoverWithPasskey). A copy that opens but is not a backup counts only
+ * when no other one is: then it is reported as fetchVault reports it.
+ */
+export const fetchVaults = async (wrapKey: Uint8Array): Promise<BackupContents[]> => {
+	const rows = await getPublicStorageRowsByUuid(deriveVaultLocator(wrapKey), AbortSignal.timeout(FETCH_TIMEOUT_MS));
+	if (!rows.length) throw new VaultLookupError('No backup is stored for this key.', 'absent');
+	const found = new Map<string, BackupContents>();
+	let notABackup: unknown = null;
+	for (const row of rows) {
+		if (!row.value_b64) continue;
+		let text: string;
+		try {
+			text = await openVault(row.value_b64, wrapKey);
+		} catch (e) {
+			if (e instanceof VaultEnvelopeError) continue;
+			throw e;
+		}
+		try {
+			const backup = parseBackupContents(JSON.parse(text));
+			if (!found.has(backup.identity.user_hash)) found.set(backup.identity.user_hash, backup);
+		} catch (e) {
+			notABackup ??= e;
+		}
+	}
+	if (found.size) {
+		return [...found.values()].sort((a, b) => String(a.identity.name ?? '').localeCompare(String(b.identity.name ?? ''))
+			|| (a.identity.user_hash < b.identity.user_hash ? -1 : a.identity.user_hash > b.identity.user_hash ? 1 : 0));
+	}
+	if (notABackup) throw new BackupMismatchError('The vault opened, but it is not an account backup.', { cause: notABackup });
+	throw new VaultLookupError('Something is stored at this address, but not under this key.', 'foreign');
 };
 
 /**
@@ -66,7 +112,7 @@ export const fetchVault = async (wrapKey: Uint8Array): Promise<BackupContents> =
 		try {
 			return parseBackupContents(JSON.parse(text));
 		} catch (e) {
-			throw new Error('The vault opened, but it is not an account backup.', { cause: e });
+			throw new BackupMismatchError('The vault opened, but it is not an account backup.', { cause: e });
 		}
 	}
 	throw new VaultLookupError('Something is stored at this address, but not under this key.', 'foreign');

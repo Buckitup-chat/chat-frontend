@@ -1,6 +1,7 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { DecryptFailedError } from '@/lib/data/secureStore';
 import {
-	enqueueIntent, getIntent, updateIntent, resolveIntent, intentsOf,
+	enqueueIntent, getIntent, updateIntent, resolveIntent, intentsOf, hasMessageIntent,
 	_setIntentStorageForTests, _clearIntentsForTests,
 } from '@/lib/data/intents';
 
@@ -28,6 +29,17 @@ beforeEach(async () => {
 });
 
 describe('durable intent, before signing', () => {
+	it('lists intents captured in one millisecond in capture order across a base-36 counter rollover', async () => {
+		const clock = vi.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
+		try {
+			for (let i = 0; i < 40; i++) await enqueueIntent({ n: i }, A, 'dialog_messages');
+			const listed = (await intentsOf(A)).entries.map((entry) => (entry.intent as { n: number }).n);
+			expect(listed).toEqual(Array.from({ length: 40 }, (_, i) => i));
+		} finally {
+			clock.mockRestore();
+		}
+	});
+
 	it('persists the exact captured payload — reload does not refresh it to something newer', async () => {
 		const captured = { refs: ['tail-a', 'tail-b'], text: 'first draft' };
 		const id = await enqueueIntent(captured, A, 'dialog_messages');
@@ -151,7 +163,7 @@ describe('intentsOf distinguishes an empty queue from a broken scan (§4)', () =
 		_setIntentStorageForTests({
 			...storage,
 			async get(k) {
-				if (k === 'unreadable-key') throw new Error('[secureStore] cannot decrypt record');
+				if (k === 'unreadable-key') throw new DecryptFailedError('[secureStore] cannot decrypt record');
 				return realGet(k);
 			},
 			async keys() {
@@ -163,6 +175,26 @@ describe('intentsOf distinguishes an empty queue from a broken scan (§4)', () =
 
 		expect(entries.map((e) => e.id)).toEqual([idGood]);
 		expect(issues).toContainEqual(expect.objectContaining({ key: 'unreadable-key', kind: 'foreign' }));
+	});
+
+	it('a per-key read failure that is not a decrypt error is reported as "unavailable" — this account\'s record may be behind it', async () => {
+		const idGood = await enqueueIntent({ text: 'still readable' }, A, 'dialog_messages');
+		const realGet = storage.get.bind(storage);
+		_setIntentStorageForTests({
+			...storage,
+			async get(k) {
+				if (k === 'unreadable-key') throw new Error('disk read error');
+				return realGet(k);
+			},
+			async keys() {
+				return [...(await storage.keys()), 'unreadable-key'];
+			},
+		});
+
+		const { entries, issues } = await intentsOf(A);
+
+		expect(entries.map((e) => e.id)).toEqual([idGood]);
+		expect(issues).toContainEqual(expect.objectContaining({ key: 'unreadable-key', kind: 'unavailable' }));
 	});
 
 	it('a corrupt record is never deleted and never silently treated as accepted/resolved', async () => {
@@ -203,5 +235,35 @@ describe('durability failure (ADR §11: fail visibly, never look queued)', () =>
 	it('returns null (never throws) for an empty userHash — nothing to own the intent', async () => {
 		const id = await enqueueIntent({ text: 'x' }, '', 'dialog_messages');
 		expect(id).toBeNull();
+	});
+});
+
+describe('hasMessageIntent', () => {
+	it('finds a message stored for sending, pending or resolved, and only as a message of this account', async () => {
+		await enqueueIntent({ kind: 'reaction', messageId: 'dmsg_reacted' }, A, 'dialog_reactions');
+		await enqueueIntent({ kind: 'message', messageId: 'dmsg_other' }, B, 'dialog_messages');
+		const sent = await enqueueIntent({ kind: 'message', messageId: 'dmsg_sent' }, A, 'dialog_messages');
+		await enqueueIntent({ kind: 'message', messageId: 'dmsg_pending' }, A, 'dialog_messages');
+		await resolveIntent(sent!, { outcome: 'accepted' });
+
+		expect(await hasMessageIntent(A, 'dmsg_pending')).toBe(true);
+		expect(await hasMessageIntent(A, 'dmsg_sent')).toBe(true);
+		expect(await hasMessageIntent(A, 'dmsg_reacted')).toBe(false);
+		expect(await hasMessageIntent(A, 'dmsg_other')).toBe(false);
+	});
+
+	it('does not answer while an intent that may be this account\'s does not read', async () => {
+		const realGet = storage.get.bind(storage);
+		_setIntentStorageForTests({
+			...storage,
+			async get(k) {
+				if (k === 'unreadable-key') throw new Error('disk read error');
+				return realGet(k);
+			},
+			async keys() {
+				return [...(await storage.keys()), 'unreadable-key'];
+			},
+		});
+		await expect(hasMessageIntent(A, 'dmsg_x')).rejects.toThrow(/unknown/);
 	});
 });

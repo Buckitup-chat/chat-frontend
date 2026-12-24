@@ -15,6 +15,7 @@ vi.mock('@lo-fi/local-vault', () => ({
 		if (addNewVault) {
 			const id = `vault-${vaults.size + 1}`;
 			vaults.set(id, makeVault(id));
+			await rawStore.set(`local-vault-${id}`, { accountID: `account-${id}`, data: 'sealed' });
 			return vaults.get(id);
 		}
 		return vaults.get(vaultID);
@@ -28,9 +29,12 @@ vi.mock('@/lib/data/collections', () => ({
 	getUserCardsCollection: () => ({ async preload() {}, get: () => undefined, get toArray() { return []; } }),
 }));
 vi.mock('@/lib/data/ingest', () => ({
+	DurabilityError: class DurabilityError extends Error {},
 	sendMutationsAndAwaitShape: async () => ({ outboxId: 'test-outbox-id', phase: 'accepted', result: { ok: true }, acceptance: Promise.resolve({ kind: 'accepted' }) }),
 	drainPendingWrites: async () => {},
 	stopDrainLoop: () => {},
+	// EncryptionManagerPQ releases held writes as a session ends.
+	holdWrites: () => {},
 }));
 vi.mock('@/lib/data/userStorage', () => ({
 	getStorageRow: async (_userHash, uuid) =>
@@ -52,6 +56,7 @@ vi.mock('@/lib/data/userStorage', () => ({
 		return { uuid, value_b64: valueB64 };
 	},
 	saveStorageJsonPatch: async ({ uuid, jsonPatch, deletedFlag }) => {
+		if (pendingMissingBase) return 'awaiting-recovery';
 		const valueB64 = JSON.stringify(jsonPatch);
 		rows.set(uuid, { valueB64, deletedFlag: !!deletedFlag });
 		upsertCalls.push({ uuid, valueB64, deletedFlag: !!deletedFlag });
@@ -61,8 +66,9 @@ vi.mock('@/lib/data/userStorage', () => ({
 
 const WINNER_UUID = 'uuid-from-the-device-that-won-the-race';
 let resolvedUuid = null;
+let pendingMissingBase = false;
 
-vi.mock('@/lib/data/slots', () => ({
+vi.mock('@buckitup/pq-client/slots', () => ({
 	createSlotResolver: () => ({
 		getSlotUuid: async (name) => (name === 'contacts' ? resolvedUuid : null),
 		requireSlotUuid: async (name) => {
@@ -70,6 +76,10 @@ vi.mock('@/lib/data/slots', () => ({
 			throw new Error(`user_storage slot "${name}" is missing from the root record`);
 		},
 		ensureSlotUuid: async (_name, { mint, writeRow }) => {
+			if (pendingMissingBase) {
+				await writeRow(resolvedUuid);
+				return { uuid: resolvedUuid, created: false };
+			}
 			const mine = mint();
 			await writeRow(mine);
 			resolvedUuid = WINNER_UUID;
@@ -80,10 +90,30 @@ vi.mock('@/lib/data/slots', () => ({
 }));
 
 const { EncryptionManagerPQ } = await import('@/libs/EncryptionManagerPQ');
+const { _setIntentStorageForTests } = await import('@/lib/data/intents');
+const { _setStorageForTests: setOutboxStorage } = await import('@/lib/data/outbox');
+const { _setAcceptedSnapshotStorageForTests } = await import('@/lib/data/acceptedSnapshot');
+
+const memoryStore = () => {
+	const map = new Map();
+	return {
+		async get(k) { return map.get(k) ?? null; },
+		async set(k, v) { map.set(k, v); },
+		async delete(k) { map.delete(k); },
+		async keys() { return [...map.keys()]; },
+		async clear() { map.clear(); },
+	};
+};
+
+beforeEach(() => {
+	_setIntentStorageForTests(memoryStore());
+	setOutboxStorage(memoryStore());
+	_setAcceptedSnapshotStorageForTests(memoryStore());
+});
 
 const login = async () => {
 	const em = new EncryptionManagerPQ();
-	await em.createUserVault({ name: 'Tester' });
+	await em.createUserVault({ name: 'Tester', lock: 'legacy' });
 	return em;
 };
 
@@ -93,6 +123,7 @@ describe('slot creation race (§4.7): EncryptionManagerPQ acts on an orphaned sl
 		vaults = new Map();
 		upsertCalls = [];
 		resolvedUuid = null;
+		pendingMissingBase = false;
 		const store = new Map();
 		rawStore = {
 			async get(k) { return store.get(k); },
@@ -122,5 +153,15 @@ describe('slot creation race (§4.7): EncryptionManagerPQ acts on an orphaned sl
 
 		expect(await em.loadContacts()).toEqual([{ user_hash: 'mine' }]);
 		expect(rows.has(WINNER_UUID)).toBe(true);
+	});
+	it('an unreadable existing contacts slot queued for recovery is not a known-empty previous list', async () => {
+		const em = await login();
+		// The root names an existing slot, but this client has no readable row.
+		// This matches saveStorageJsonPatch's documented awaiting-recovery outcome.
+		resolvedUuid = WINNER_UUID;
+		pendingMissingBase = true;
+		const result = await em.saveContacts({ someone: { user_hash: 'someone', confirmed: true } });
+		expect(result.status).toBe('awaiting-recovery');
+		expect(result.prior).toEqual({ state: 'unknown' });
 	});
 });

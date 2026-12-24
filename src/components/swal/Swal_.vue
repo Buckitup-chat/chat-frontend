@@ -17,7 +17,7 @@
 </style>
 
 <script setup>
-import { ref, defineAsyncComponent, onMounted, inject, shallowRef, computed } from 'vue';
+import { ref, defineAsyncComponent, onMounted, inject, shallowRef } from 'vue';
 import { Modal } from 'bootstrap';
 
 const modalSizes = ['modal-sm', 'modal-lg', 'modal-xl'];
@@ -48,10 +48,6 @@ const modalRegistry = {
 		modalClass: 'modal-sm',
 	},
 
-	update_backup_share_delay: {
-		component: 'Swal_UpdateBackupShareDelay',
-		modalClass: 'modal-sm',
-	},
 };
 
 onMounted(() => {

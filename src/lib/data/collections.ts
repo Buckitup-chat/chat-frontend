@@ -10,11 +10,11 @@ import { electricCollectionOptions } from '@tanstack/electric-db-collection';
 import { persistedCollectionOptions } from '@tanstack/browser-db-sqlite-persistence';
 import { getPersistence } from './persistence';
 import { alwaysActiveVisibility } from './visibility';
-import { mirrorInto } from './readCache';
 import { mirrorDialogTable } from './dialogCache';
-import { userCardsFetch, reportUserCardsStreamError, userCardsShapeLink } from './userCardsLink';
+import { userCardsFetch, userCardsShapeLink } from './userCardsLink';
 import { mirrorUserCards } from './userCardsCache';
 import { createShapeLink, registerShapeLink, type ShapeLink } from './shapeLink';
+import { AccountMismatchError } from './keyCustody';
 import type {
 	UserCardRow,
 	UserStorageRow,
@@ -23,9 +23,13 @@ import type {
 	DialogMessageVersionRow,
 	DialogMessageReactionRow,
 	DialogMessageReceiptRow,
-} from './types';
+} from '@buckitup/pq-client/types';
 
 import { electricUrl } from './shapeRead';
+import { FetchError } from '@electric-sql/client';
+import { bearerFor, handleShapeAuth401, whenSignedIn, notesBearerFor, notesReadSucceeded, openNotesSession, waitForNotesReadAccess, type NotesReadOwner } from './readSession';
+import { isNoteDialog, isNoteDialogIdentity } from './noteDialogs';
+import { isShapeBlocked, markShapeUnblocked, waitForUnblock } from './accessGate';
 
 // Electric serializes Postgres bigint (int8) as string; timestamps fit in 2^53.
 const parser = { int8: (v: string) => Number(v) };
@@ -53,6 +57,65 @@ const assertUserHash = (value: string): string => {
 };
 
 const shapeDefaults = { parser, runtimeVisibility: alwaysActiveVisibility };
+
+// `notesOwner`: whose notes identity a read is, when it is a note's (null otherwise).
+const gatedStream = (link: ShapeLink, table: string, fetchClient: typeof fetch = link.fetchClient, notesOwner: () => NotesReadOwner | null = () => null) => {
+	let parkedOn: string | null = null;
+	// A note read parked on a refused session or a missing card, until it reads again.
+	let notesParked: NotesReadOwner | null = null;
+	return {
+		fetchClient: (async (input, init) => {
+			const response = await fetchClient(input, init);
+			if (response.ok && parkedOn) {
+				markShapeUnblocked(parkedOn);
+				parkedOn = null;
+			}
+			// Read again, with a session or with none needed (the server left
+			// `trust`): the wait is over, and so is the status it raised.
+			if (response.ok && notesParked) {
+				notesReadSucceeded(notesParked);
+				notesParked = null;
+			}
+			return response;
+		}) as typeof fetch,
+		onError: async (error: Error) => {
+			// A note's dialog is read as the notes identity, never with the
+			// account's session. Refused by the trust chain, it waits for the
+			// account's vouch (notesAccess.ts); before the notes identity's
+			// card is on the server, it waits for the card (ingest.ts). Either
+			// way it tries again when woken. With no session to be had at all
+			// (no account, another account's note), it is unavailable and stops.
+			const owns = notesOwner();
+			if (error instanceof FetchError && error.status === 401 && owns) {
+				const json = error.json as { error?: string; shape?: string } | undefined;
+				const opened = json?.error === 'read_session_required' && json.shape ? await openNotesSession(json.shape, table, owns) : 'unavailable';
+				if (opened === 'opened') return {};
+				link.report();
+				if (opened === 'unavailable') return;
+				notesParked = owns;
+				await waitForNotesReadAccess(opened === 'no_card' ? 'card' : 'access');
+				return {};
+			}
+			if (error instanceof FetchError && error.status === 401) {
+				const json = error.json as { error?: string; shape?: string } | undefined;
+				if (json?.error === 'read_session_required' && json.shape) {
+					const ok = await handleShapeAuth401({ error: json.error, shape: json.shape }, table);
+					if (ok) return {};
+					if (!isShapeBlocked(json.shape)) {
+						await whenSignedIn();
+						return {};
+					}
+					parkedOn = json.shape;
+					link.report();
+					await waitForUnblock(json.shape);
+					return {};
+				}
+			}
+			link.report();
+			return {};
+		},
+	};
+};
 
 // Wrap an Electric collection config with the shared SQLite persistence when
 // it is available (initPersistence() ran and OPFS exists). Electric stores its
@@ -95,11 +158,8 @@ const buildUserCards = () =>
 				url: electricUrl('/shapes'),
 				params: { table: 'user_cards' },
 				...shapeDefaults,
-				fetchClient: userCardsFetch,
-				onError: () => {
-					reportUserCardsStreamError();
-					return {};
-				},
+				headers: { Authorization: () => bearerFor('user_cards') },
+				...gatedStream(userCardsShapeLink, 'user_cards', userCardsFetch),
 			},
 			getKey: (r) => r.user_hash,
 		}))
@@ -122,18 +182,24 @@ export function getUserCardsCollection() {
 let userStorage: ReturnType<typeof buildUserStorage> | null = null;
 let userStorageOwner: string | null = null;
 
-const buildUserStorage = (userHash: string) =>
-	createCollection(
+const buildUserStorage = (userHash: string) => {
+	const link = createShapeLink();
+	const coll = createCollection(
 		persisted(electricCollectionOptions<UserStorageRow>({
 			id: `us-${userHash.slice(0, 24)}`,
 			shapeOptions: {
 				url: electricUrl('/shapes'),
 				params: { table: 'user_storage', where: `user_hash = '${assertUserHash(userHash)}'` },
 				...shapeDefaults,
+				headers: { Authorization: () => bearerFor('user_storage') },
+				...gatedStream(link, 'user_storage'),
 			},
 			getKey: (r) => `${r.user_hash}|${r.uuid}`,
 		}))
 	);
+	registerShapeLink(coll, link);
+	return coll;
+};
 
 /**
  * Storage collection for the signed-in account.
@@ -142,28 +208,170 @@ const buildUserStorage = (userHash: string) =>
  * user_storage, and falling back to an unfiltered shape would quietly restore
  * the network-wide sync this replaced.
  */
-let userStorageUnmirror: (() => void) | null = null;
-
 export function getUserStorageCollection(userHash?: string) {
 	const owner = userHash ?? userStorageOwner;
 	if (!owner) {
 		throw new Error('user_storage collection requires a user_hash; is anyone signed in?');
 	}
-	if (!userStorage || userStorageOwner !== owner) {
-		userStorageUnmirror?.();
+	if (userStorage && userStorageOwner !== owner) {
+		throw new AccountMismatchError(`user_storage is open for another account; refusing ${owner}`);
+	}
+	if (!userStorage) {
 		userStorage = buildUserStorage(owner);
 		userStorageOwner = owner;
-		userStorageUnmirror = mirrorInto(userStorage, 'user_storage');
 	}
 	return userStorage;
 }
 
 /** Drops the per-account collection on logout. */
 export function resetUserStorageCollection() {
-	userStorageUnmirror?.();
-	userStorageUnmirror = null;
 	userStorage = null;
 	userStorageOwner = null;
+}
+
+const peerGalleryRows = new Map<string, ReturnType<typeof buildPeerGalleryRow>>();
+
+const buildPeerGalleryRow = (ownerHash: string, where: string) => {
+	const link = createShapeLink();
+	const coll = createCollection(
+		electricCollectionOptions<UserStorageRow>({
+			id: `us-gallery-${ownerHash.slice(0, 24)}`,
+			shapeOptions: {
+				url: electricUrl('/shapes'),
+				params: { table: 'user_storage', where },
+				...shapeDefaults,
+				headers: { Authorization: () => bearerFor('user_storage') },
+				...gatedStream(link, 'user_storage'),
+			},
+			getKey: (r) => `${r.user_hash}|${r.uuid}`,
+			gcTime: DIALOG_GC_MS,
+		}),
+	);
+	registerShapeLink(coll, link);
+	return coll;
+};
+
+export function getPeerGalleryRowCollection(ownerHash: string, where: string) {
+	const key = `${assertUserHash(ownerHash)}|${where}`;
+	let coll = peerGalleryRows.get(key);
+	if (!coll) {
+		coll = buildPeerGalleryRow(ownerHash, where);
+		peerGalleryRows.set(key, coll);
+	}
+	return coll;
+}
+
+export function readyPeerGalleryRowCollection(ownerHash: string, where: string) {
+	const coll = peerGalleryRows.get(`${ownerHash}|${where}`);
+	return coll?.isReady() ? coll : null;
+}
+
+// ---------- dialogs others opened with an account ----------
+
+// The dialog_keys rows naming an account as peer: who opened a dialog with it
+// (chat repo: pq_dialogs § Participation). A recovering device's temporary
+// account follows them to find the guardians who wrote to it; one collection
+// per account, kept live while followed, instead of a fresh read every pass.
+const inboundKeys = new Map<string, ReturnType<typeof buildInboundKeys>>();
+
+const buildInboundKeys = (userHash: string) => {
+	const link = createShapeLink();
+	const coll = createCollection(
+		electricCollectionOptions<DialogKeyRow>({
+			id: `dk-in-${userHash.slice(0, 24)}`,
+			shapeOptions: {
+				url: electricUrl('/shapes'),
+				params: { table: 'dialog_keys', where: `peer_hash = '${assertUserHash(userHash)}'` },
+				...shapeDefaults,
+				headers: { Authorization: () => bearerFor('dialog_keys') },
+				...gatedStream(link, 'dialog_keys'),
+			},
+			getKey: (r) => `${r.dialog_hash}|${r.sender_hash}`,
+			gcTime: DIALOG_GC_MS,
+		}),
+	);
+	registerShapeLink(coll, link);
+	return coll;
+};
+
+export function getInboundDialogKeysCollection(userHash: string) {
+	let coll = inboundKeys.get(userHash);
+	if (!coll) {
+		coll = buildInboundKeys(userHash);
+		inboundKeys.set(userHash, coll);
+	}
+	return coll;
+}
+
+const outboundKeys = new Map<string, ReturnType<typeof buildOutboundKeys>>();
+
+const buildOutboundKeys = (userHash: string) => {
+	const link = createShapeLink();
+	const coll = createCollection(
+		electricCollectionOptions<DialogKeyRow>({
+			id: `dk-out-${userHash.slice(0, 24)}`,
+			shapeOptions: {
+				url: electricUrl('/shapes'),
+				params: { table: 'dialog_keys', where: `sender_hash = '${assertUserHash(userHash)}'` },
+				...shapeDefaults,
+				headers: { Authorization: () => bearerFor('dialog_keys') },
+				...gatedStream(link, 'dialog_keys'),
+			},
+			getKey: (r) => `${r.dialog_hash}|${r.sender_hash}`,
+			gcTime: DIALOG_GC_MS,
+		}),
+	);
+	registerShapeLink(coll, link);
+	return coll;
+};
+
+export function getOutboundDialogKeysCollection(userHash: string) {
+	let coll = outboundKeys.get(userHash);
+	if (!coll) {
+		coll = buildOutboundKeys(userHash);
+		outboundKeys.set(userHash, coll);
+	}
+	return coll;
+}
+
+// ---------- the dialogs of the account's notes ----------
+
+// The notes identity's own dialog_keys rows: one per note it ever wrote in,
+// named or not (SDK noteDialogDirectory finds the recovered ones among them).
+// Read with no credential of the account, as a note's dialog is
+// (noteDialogs.ts): with the notes identity's read session where one is
+// needed, never the account's, which would tie the two.
+const notesKeys = new Map<string, ReturnType<typeof buildNotesKeys>>();
+
+const buildNotesKeys = (notesHash: string) => {
+	const link = createShapeLink();
+	const ownsKeys: NotesReadOwner = (identity) => identity === notesHash;
+	const coll = createCollection(
+		electricCollectionOptions<DialogKeyRow>({
+			id: `dk-notes-${notesHash.slice(0, 24)}`,
+			shapeOptions: {
+				url: electricUrl('/shapes'),
+				params: { table: 'dialog_keys', where: `sender_hash = '${assertUserHash(notesHash)}'` },
+				...shapeDefaults,
+				headers: { Authorization: () => notesBearerFor('dialog_keys', ownsKeys) },
+				...gatedStream(link, 'dialog_keys', link.fetchClient, () => ownsKeys),
+			},
+			getKey: (r) => `${r.dialog_hash}|${r.sender_hash}`,
+			gcTime: DIALOG_GC_MS,
+		}),
+	);
+	registerShapeLink(coll, link);
+	return coll;
+};
+
+/** The dialog_keys rows of the notes identity `notesHash`, read with no credential of the account (the notes identity's session in `trust`). */
+export function getNotesKeysCollection(notesHash: string) {
+	let coll = notesKeys.get(notesHash);
+	if (!coll) {
+		coll = buildNotesKeys(notesHash);
+		notesKeys.set(notesHash, coll);
+	}
+	return coll;
 }
 
 // ---------- per-dialog collections ----------
@@ -176,13 +384,18 @@ export interface DialogCollections {
 	receipts: ReturnType<typeof buildDialogCollections>['receipts'];
 }
 
-const dialogShape = (table: string, dialogHash: string, link: ShapeLink) => ({
-	url: electricUrl('/shapes'),
-	params: { table, where: `dialog_hash = '${assertDialogHash(dialogHash)}'` },
-	...shapeDefaults,
-	fetchClient: link.fetchClient,
-	onError: link.onError,
-});
+// A note's dialog is read with no credential of the account: the notes identity's session in `trust` (noteDialogs.ts).
+const dialogShape = (table: string, dialogHash: string, link: ShapeLink) => {
+	// Read only by the notes identity of this note, as marked (noteDialogs.ts).
+	const ownsNote: NotesReadOwner = (identity) => isNoteDialogIdentity(dialogHash, identity);
+	return {
+		url: electricUrl('/shapes'),
+		params: { table, where: `dialog_hash = '${assertDialogHash(dialogHash)}'` },
+		...shapeDefaults,
+		headers: { Authorization: () => (isNoteDialog(dialogHash) ? notesBearerFor(table, ownsNote) : bearerFor(table)) },
+		...gatedStream(link, table, link.fetchClient, () => (isNoteDialog(dialogHash) ? ownsNote : null)),
+	};
+};
 
 const buildDialogCollections = (dialogHash: string) => {
 	const suffix = dialogHash.slice(0, 24);
@@ -311,13 +524,6 @@ export async function withDialogCollections<T>(
  * actually in. */
 export function isDialogWarm(dialogHash: string): boolean {
 	return dialogRegistry.has(dialogHash);
-}
-
-/** Drop a dialog's collections immediately (e.g. after deleting a dialog). */
-export function releaseDialogCollections(dialogHash: string): void {
-	dialogRegistry.delete(dialogHash);
-	dialogUnmirror.get(dialogHash)?.();
-	dialogUnmirror.delete(dialogHash);
 }
 
 /** Test/inspection helper. */

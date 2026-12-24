@@ -5,9 +5,7 @@
 // did not take it — so what is exercised is the joining logic and not a lie
 // about the transport.
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { newWrapKey, deriveVaultLocator, sealVault } from '@/lib/pq/vaultEnvelope';
-import { BackupFormatError } from '@/lib/backupCrypto';
-import { splitWrapKey, restoreFromShares } from '@/lib/wrapKeyShares';
+import { newWrapKey, deriveVaultLocator, sealVault } from '@buckitup/pq-client/vaultEnvelope';
 
 interface Row {
 	user_hash: string;
@@ -38,7 +36,9 @@ vi.mock('@/lib/data/userStorage', () => ({
 	},
 }));
 
-import { publishVault, fetchVault, VaultLookupError } from '@/lib/recovery/vault';
+import { publishVault, fetchVault, fetchVaults, VaultLookupError } from '@/lib/recovery/vault';
+import { BackupMismatchError } from '@/lib/backupContents';
+import { recoveryFailureOf } from '@/lib/recovery/passkeyRecovery';
 
 const OWNER = 'u_owner';
 const SIGN_SKEY = new Uint8Array(32).fill(7);
@@ -101,7 +101,16 @@ describe('the vault, published by an account and found by a key', () => {
 	it('refuses a row that opens but is not an account backup', async () => {
 		const s = newWrapKey();
 		await publish(s, '{"hello":1}');
-		await expect(fetchVault(s)).rejects.toThrow(/not an account backup/);
+		const failure = await fetchVault(s).catch((e) => e);
+		expect(failure).toBeInstanceOf(BackupMismatchError);
+		expect(failure.message).toMatch(/not an account backup/);
+		expect(recoveryFailureOf(failure)).toBe('invalid');
+	});
+
+	it('refuses a row that opens but is not JSON, as the same managed failure', async () => {
+		const s = newWrapKey();
+		await publish(s, 'not json');
+		expect(recoveryFailureOf(await fetchVault(s).catch((e) => e))).toBe('invalid');
 	});
 
 	it('is not a backup until the server has it', async () => {
@@ -111,25 +120,60 @@ describe('the vault, published by an account and found by a key', () => {
 		await expect(fetchVault(s)).rejects.toBeInstanceOf(VaultLookupError);
 	});
 
-	it('comes back from any k of the shares the key was split into', async () => {
-		const s = newWrapKey();
-		await publish(s);
-		const shares = splitWrapKey(s, 5, 3);
-		expect((await restoreFromShares([shares[3], shares[0], shares[4]])).identity.user_hash).toBe(OWNER);
-	});
-
-	it('refuses shares that do not combine before asking the server anything', async () => {
-		serverAnswers = false;
-		const [a] = splitWrapKey(newWrapKey(), 3, 2);
-		const [, b] = splitWrapKey(newWrapKey(), 3, 2);
-		await expect(restoreFromShares([a, b])).rejects.toBeInstanceOf(BackupFormatError);
-	});
-
 	it('lets a transport failure through untouched', async () => {
 		// "Nothing is stored" and "the server did not answer" are different
 		// answers; turning the second into the first would send the person
 		// recovering off to look for shares that would not help.
 		serverAnswers = false;
 		await expect(fetchVault(newWrapKey())).rejects.toThrow(/HTTP 503/);
+	});
+});
+
+describe('every account\'s copy at one address', () => {
+	const copyOf = (userHash: string, name: string) => JSON.stringify({ version: 1, identity: { user_hash: userHash, name }, keys: { sign_skey: 'x' } });
+	const publishAs = (wrapKey: Uint8Array, userHash: string, name: string) =>
+		publishVault({ userHash, signSkey: SIGN_SKEY, wrapKey, json: copyOf(userHash, name) });
+
+	it.each([
+		['Alice\'s row first', ['u_alice', 'u_bob']],
+		['Bob\'s row first', ['u_bob', 'u_alice']],
+	])('%s: comes back in one order, by name, whatever the row order', async (_, order) => {
+		const s = newWrapKey();
+		for (const hash of order) await publishAs(s, hash, hash === 'u_alice' ? 'Alice' : 'Bob');
+		expect([...table.values()].map((r) => r.user_hash)).toEqual(order);
+		expect((await fetchVaults(s)).map((b) => b.identity.user_hash)).toEqual(['u_alice', 'u_bob']);
+	});
+
+	it('orders accounts of one name by user hash', async () => {
+		const s = newWrapKey();
+		await publishAs(s, 'u_b2', 'Sam');
+		await publishAs(s, 'u_a1', 'Sam');
+		expect((await fetchVaults(s)).map((b) => b.identity.user_hash)).toEqual(['u_a1', 'u_b2']);
+	});
+
+	it('is the one copy, past rows that do not open, as fetchVault finds it', async () => {
+		const s = newWrapKey();
+		const uuid = deriveVaultLocator(s);
+		squat(uuid, 'AAAA');
+		squat(uuid, await sealVault('{}', newWrapKey()), 'u_other');
+		await publish(s);
+		expect((await fetchVaults(s)).map((b) => b.identity.user_hash)).toEqual([OWNER]);
+	});
+
+	it('passes over a copy that opens but is not a backup when another one is', async () => {
+		const s = newWrapKey();
+		squat(deriveVaultLocator(s), await sealVault('{"not":"a backup"}', s));
+		await publish(s);
+		expect((await fetchVaults(s)).map((b) => b.identity.user_hash)).toEqual([OWNER]);
+	});
+
+	it('reports nothing there, nothing that opens, and only a non-backup as fetchVault does', async () => {
+		await expect(fetchVaults(newWrapKey())).rejects.toMatchObject({ reason: 'absent' });
+		const foreign = newWrapKey();
+		squat(deriveVaultLocator(foreign), await sealVault('{}', newWrapKey()));
+		await expect(fetchVaults(foreign)).rejects.toMatchObject({ reason: 'foreign' });
+		const odd = newWrapKey();
+		squat(deriveVaultLocator(odd), await sealVault('{"not":"a backup"}', odd));
+		expect(recoveryFailureOf(await fetchVaults(odd).catch((e) => e))).toBe('invalid');
 	});
 });

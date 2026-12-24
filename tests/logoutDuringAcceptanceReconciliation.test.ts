@@ -45,6 +45,7 @@ const {
 	pendingEntries, pendingReconciliation, readyEntries, awaitEntryOutcome, drainOutbox,
 	startLeaderElection, stopLeaderElection, stopDrainLoop, currentSessionUserHash,
 	_setStorageForTests, _setLeaderForTests,
+	SessionFencedError,
 } = await import('@/lib/data/outbox');
 const { getAccepted, _setRawAcceptedSnapshotStorageForTests } = await import('@/lib/data/acceptedSnapshot');
 
@@ -90,7 +91,7 @@ describe('acceptance arriving after the owner logged out mid-request', () => {
 		ambientUserHash = A;
 
 		const started = new Promise<void>((resolve) => { requestStarted = resolve; });
-		const handlePromise = sendMutationsAndAwaitShape(message('logout-race', A), SKEY_A, { retries: 0 });
+		const handlePromise = sendMutationsAndAwaitShape(message('logout-race', A), SKEY_A);
 
 		await started;
 		const inFlight = await pendingEntries(A);
@@ -104,8 +105,8 @@ describe('acceptance arriving after the owner logged out mid-request', () => {
 		expect(currentSessionUserHash()).toBeNull();
 
 		releaseHttp!();
-		const handle = await handlePromise;
-		expect(handle.phase).toBe('accepted');
+		await expect(handlePromise).rejects.toBeInstanceOf(SessionFencedError);
+		await vi.waitFor(async () => expect((await pendingReconciliation(A)).map((e) => e.id)).toContain(outboxId));
 		expect(sent).toHaveLength(1);
 
 		const stuckAfterLogout = await pendingReconciliation(A);
@@ -120,7 +121,7 @@ describe('acceptance arriving after the owner logged out mid-request', () => {
 		startLeaderElection(B, () => {});
 		ambientUserHash = B;
 		const sendMustNotFire = async () => { throw new Error('transport must not be called again'); };
-		const drainUnderB = await drainOutbox(A, sendMustNotFire, reconcileAccepted);
+		const drainUnderB = await drainOutbox(A, sendMustNotFire, (mutations, result) => reconcileAccepted(mutations, result));
 		expect(drainUnderB.sent).toBe(0);
 		expect(sent).toHaveLength(1);
 
@@ -133,7 +134,7 @@ describe('acceptance arriving after the owner logged out mid-request', () => {
 		ambientUserHash = null;
 		startLeaderElection(A, () => {});
 		ambientUserHash = A;
-		const finalDrain = await drainOutbox(A, sendMustNotFire, reconcileAccepted);
+		const finalDrain = await drainOutbox(A, sendMustNotFire, (mutations, result) => reconcileAccepted(mutations, result));
 		expect(finalDrain.sent).toBe(0);
 		expect(sent).toHaveLength(1);
 

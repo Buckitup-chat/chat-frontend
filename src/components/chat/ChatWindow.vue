@@ -1,32 +1,104 @@
 <template>
-  <div class="chat-window d-flex flex-column w-100 h-100">
+  <div class="chat-window d-flex flex-column w-100 h-100"
+    @dragenter="onDragEnter" @dragover="onDragOver" @dragleave="onDragLeave" @drop="onDrop"
+    @dragstart="onPageDragStart" @dragend="onPageDragEnd">
+    <!-- Files dropped anywhere over the dialog send as the attach button does. -->
+    <div v-if="dropActive" class="drop-overlay">Drop to send to {{ title }}</div>
     <!-- Header -->
-    <div class="chat-header d-flex align-items-center justify-content-between px-3 py-2 border-bottom">
-      <div class="d-flex align-items-center text-dark">
+    <!-- A person's dialog: who they are to this account (a contact met in person, a contact
+         without the handshake, or someone outside the contacts), and their profile one tap away. -->
+    <div v-if="peerDialog" class="chat-header peer-header" :class="`_${peerStatus}`" data-test="peer-header">
+      <UiBackToList />
+      <div class="peer-main">
+      <button type="button" class="peer-profile" :aria-label="`Open ${title}’s profile`" data-test="peer-profile"
+        @click="emit('openProfile')">
+        <span class="peer-avatar">
+          <img v-if="avatarUrl" :src="avatarUrl" alt="" @error="(event) => (event.target.src = defaultAvatar)" />
+          <Avatar v-else-if="avatarHash" :name="avatarHash" variant="bauhaus" :size="40" />
+        </span>
+        <span class="peer-names">
+          <span class="peer-name-line">
+            <span class="peer-name">{{ title }}</span>
+            <span class="peer-id" data-test="peer-short-id">[{{ peerShortId }}]</span>
+            <span v-if="peerStatus === 'confirmed'" class="peer-met-icon" role="img" aria-label="Met in person"><UiIcon name="shield" :size="20" /></span>
+          </span>
+          <span v-if="peerStatus === 'confirmed'" class="peer-status _met" data-test="peer-status">Met in person</span>
+          <span v-else-if="peerStatus === 'stranger'" class="peer-status" data-test="peer-status">Not in your contacts</span>
+          <!-- The handshake chip's line: the chip is a button of its own, laid over this space. -->
+          <span v-else-if="peerStatus === 'contact'" class="peer-status _chip-slot" aria-hidden="true"></span>
+        </span>
+      </button>
+      <!-- Saved without the in-person handshake: the way to do it, under the name but apart from the profile button. -->
+      <button v-if="peerStatus === 'contact'" type="button" class="handshake-chip" aria-label="Handshake not done. Scan to confirm"
+        data-test="peer-handshake" @click="emit('confirmHandshake')">
+        <UiIcon name="qr" :size="14" />Handshake not done<UiIcon name="chevronRight" :size="14" />
+      </button>
+      </div>
+      <button v-if="peerStatus === 'stranger'" type="button" class="peer-add" :disabled="addingContact" data-test="peer-add"
+        :aria-label="`Add ${title} to contacts`" @click="emit('addContact')">
+        <UiIcon name="personAdd" :size="18" />Add
+      </button>
+      <slot name="header-actions"></slot>
+      <button v-if="capabilities.checkpoints" type="button" class="checkpoint-btn" title="Sign a checkpoint of this dialog's history"
+        aria-label="Sign a checkpoint" :disabled="checkpointSigning" @click="emit('createCheckpoint')"><i class="_icon_checkpoint"></i></button>
+      <!-- Only a contact confirmed in person can be asked (pq_recovery_shares § Inviting). -->
+      <button v-if="canInvite" type="button" class="btn btn-light btn-sm rounded-pill" title="Ask to be your guardian"
+        aria-label="Ask to be your guardian" :disabled="inviting" @click="emit('inviteGuardian')">🛡</button>
+      <button v-if="actingAs" type="button" class="acting-as-btn" :class="{ _other: !actingAs.master }"
+        :aria-label="`You: ${actingAs.name}. Switch identity`" :title="`You: ${actingAs.name}`" data-test="chat-acting-as"
+        @click="emit('switchIdentity')">
+        <span class="acting-as-avatar"><Avatar :name="actingAs.userHash" variant="bauhaus" :size="28" /></span>
+        <span class="acting-as-label">You</span>
+      </button>
+    </div>
+    <div v-else class="chat-header d-flex align-items-center justify-content-between px-3 py-2 border-bottom">
+      <div class="d-flex align-items-center text-dark overflow-hidden">
+        <UiBackToList />
         <!-- Avatar -->
-        <div
+        <!-- Tapping the peer's picture opens their photo gallery. -->
+        <!-- A note is a chat with yourself: its tile is the notes icon, not a peer's picture. -->
+        <div v-if="avatarIcon" class="note-tile bg-secondary rounded-circle me-2 d-flex align-items-center justify-content-center"
+          style="width: 40px; height: 40px; flex-shrink: 0;"><i :class="`_icon_${avatarIcon}`" class="bg-white"></i></div>
+        <div v-else
           class="avatar bg-secondary rounded-circle me-2 d-flex align-items-center justify-content-center overflow-hidden"
-          style="width: 40px; height: 40px; flex-shrink: 0;">
+          :class="{ _pointer: peerHash }" :role="peerHash ? 'button' : undefined"
+          style="width: 40px; height: 40px; flex-shrink: 0;"
+          @click="peerHash && emit('showAvatar', { senderHash: peerHash })">
           <img loading="lazy" v-if="avatarUrl" :src="avatarUrl" @error="(event) => (event.target.src = defaultAvatar)"
             style="width: 100%; height: 100%; object-fit: cover;" />
           <Avatar v-else-if="avatarHash" :name="avatarHash" variant="bauhaus" style="width: 100%; height: 100%;" />
         </div>
-        <div class="fw-bold fs-5">{{ title }}</div>
+        <div class="fw-bold fs-5 text-truncate">{{ title }}</div>
       </div>
-      <div class="d-flex align-items-center">
+      <div class="d-flex align-items-center flex-shrink-0 ms-2">
+        <slot name="header-actions"></slot>
         <!-- Rooms mount this component too and bind no checkpoint handler;
              without a peer there is no dialog to attest. -->
-        <button v-if="peerHash" type="button" class="btn btn-light btn-sm rounded-pill me-2" title="Sign a checkpoint of this dialog's history"
-          :disabled="checkpointSigning" @click="emit('createCheckpoint')">🔏</button>
-        <div class="_toggler" @click="toggleMenu()" v-if="$breakpoint.lt('md')">
-          <div :class="{ _open: $menuOpened }"><span></span><span></span><span></span><span></span></div>
-        </div>
+        <button v-if="peerHash && capabilities.checkpoints" type="button" class="checkpoint-btn me-2" title="Sign a checkpoint of this dialog's history"
+          :disabled="checkpointSigning" @click="emit('createCheckpoint')"><i class="_icon_checkpoint"></i>Checkpoint</button>
+        <!-- Only a contact confirmed in person can be asked (pq_recovery_shares § Inviting). -->
+        <button v-if="peerHash && capabilities.contact && canInvite" type="button" class="btn btn-light btn-sm rounded-pill me-2" title="Ask to be your guardian"
+          :disabled="inviting" @click="emit('inviteGuardian')">🛡</button>
+        <!-- Who writes here: the identity the app acts as, and the way to the switcher. -->
+        <button v-if="actingAs" type="button" class="acting-as-btn" :class="{ _other: !actingAs.master }"
+          :aria-label="`You: ${actingAs.name}. Switch identity`" :title="`You: ${actingAs.name}`" data-test="chat-acting-as"
+          @click="emit('switchIdentity')">
+          <span class="acting-as-avatar"><Avatar :name="actingAs.userHash" variant="bauhaus" :size="28" /></span>
+          <span class="acting-as-label">You</span>
+        </button>
       </div>
     </div>
 
     <!-- Messages Area -->
-    <div class="chat-body flex-grow-1 p-3 overflow-y-auto" ref="messagesContainer">
-        <div v-for="msg in messages" :key="msg.id" class="message-wrapper d-flex mb-3"
+    <div class="chat-body flex-grow-1 p-3 overflow-y-auto" :class="peerDialog ? `_peer _${peerStatus}` : ''" ref="messagesContainer">
+      <!-- The other side's key was never checked in person. -->
+      <div v-if="peerDialog && peerStatus !== 'confirmed'" class="handshake-notice" role="note" data-test="handshake-notice">
+        The counterparty is not confirmed by a handshake
+      </div>
+      <!-- A short dialog sits above the composer, under the notice. -->
+      <div v-if="peerDialog" class="chat-spacer" aria-hidden="true"></div>
+      <template v-for="msg in visibleMessages" :key="msg.id">
+        <div class="message-wrapper d-flex mb-3"
         :class="msg.isMine ? 'justify-content-end' : 'justify-content-start'">
         <div class="message-bubble p-2 rounded-3 shadow-sm"
           :data-msg-id="msg.id"
@@ -34,16 +106,17 @@
             'message-pending': msg._syncStatus && msg._syncStatus !== 'synced' && msg._syncStatus !== 'error',
             'message-error': msg._syncStatus === 'error',
             'message-unplaced': msg._verify === 'waiting' || msg._verify === 'blocked',
+            'message-editing': editingMessageId === msg.id,
           }]"
-          style="max-width: 75%; min-width: 150px;" @contextmenu.prevent="openContextMenu($event, msg)"
+          @contextmenu="openContextMenu($event, msg)"
           @touchstart="startLongPress($event, msg)" @touchend="cancelLongPress"
           @touchmove="cancelLongPress" @touchcancel="cancelLongPress">
           <div v-if="!msg.isMine && showAuthorName" class="fw-bold text-muted mb-1" style="font-size: 0.8rem;">
             {{ msg.authorName }}
           </div>
           <div v-if="editingMessageId === msg.id" class="message-edit">
-            <textarea ref="editTextarea" v-model="editingText" class="form-control form-control-sm mb-1" rows="2"
-              @keydown.enter.exact.prevent="saveEdit" @keydown.esc.prevent="cancelEdit"></textarea>
+            <textarea v-model="editingText" v-edit-box class="form-control form-control-sm mb-1" rows="2"
+              @input="fitEditTextarea($event.target)" @keydown.enter.exact.prevent="saveEdit" @keydown.esc.prevent="cancelEdit"></textarea>
             <div class="d-flex gap-1 justify-content-end">
               <button type="button" class="btn btn-sm btn-light" @click="cancelEdit">Cancel</button>
               <button type="button" class="btn btn-sm btn-primary" @click="saveEdit">Save</button>
@@ -90,36 +163,38 @@
                  played over the buffer the browser has actually decrypted. -->
             <div v-for="v in videosOf(msg)" :key="v.fileId" class="msg-video">
               <div class="msg-video-frame" :style="{ aspectRatio: v.widthAspect + ' / ' + v.heightAspect }"
-                :role="videos[v.fileId]?.url ? undefined : 'button'"
-                @click="!videos[v.fileId]?.url && videos[v.fileId]?.status !== 'opening' && emit('playVideo', v)">
-                <img v-if="thumbUrl(v)" class="msg-image-blur" :src="thumbUrl(v)" alt="" />
-                <video v-if="videos[v.fileId]?.url" class="msg-video-el"
-                  :src="videos[v.fileId].url" controls playsinline
+                :role="videos[fileKey(v)]?.url ? undefined : 'button'"
+                @click="!refusedFile(v) && !videos[fileKey(v)]?.url && videos[fileKey(v)]?.status !== 'opening' && emit('playVideo', v)">
+                <img v-if="thumbDataUrl(v)" class="msg-image-blur" :src="thumbDataUrl(v)" alt="" />
+                <video v-if="videos[fileKey(v)]?.url" class="msg-video-el"
+                  :src="videos[fileKey(v)].url" controls playsinline
                   @loadedmetadata="restoreVideoPosition(v.fileId, $event)"
                   @timeupdate="onVideoTime(v.fileId, $event)"
                   @progress="onVideoTime(v.fileId, $event)"></video>
-                <div v-else-if="videos[v.fileId]?.status === 'opening'" class="msg-video-play" aria-hidden="true">
+                <div v-else-if="videos[fileKey(v)]?.status === 'opening'" class="msg-video-play" aria-hidden="true">
                   <span class="msg-video-spinner"></span>
                 </div>
                 <div v-else class="msg-video-play" aria-hidden="true">
                   <span class="msg-video-triangle"></span>
                 </div>
-                <div v-if="videos[v.fileId]?.status === 'error'" class="msg-image-progress _err">
+                <div v-if="refusedFile(v)" class="msg-image-progress _err">This video could not be verified</div>
+                <div v-else-if="videos[fileKey(v)]?.status === 'error'" class="msg-image-progress _err">
                   video failed — tap to retry
                 </div>
                 <!-- Duration travels in the envelope (07 §"video" pos 7), so the
                      badge shows before any chunk arrives; while playing the
                      native controls own the timeline. -->
-                <span v-if="!videos[v.fileId]?.url && v.durationSeconds" class="msg-video-duration">
+                <span v-if="!videos[fileKey(v)]?.url && v.durationSeconds" class="msg-video-duration">
                   {{ fmtDuration(v.durationSeconds) }}
                 </span>
+                <button type="button" class="msg-media-state" title="File state" @click.stop="emit('showFileState', v, msg)"><i class="_icon_info"></i></button>
               </div>
               <!-- ONE bar, one meaning: download progress. It appears on tap,
                    grows with the chunks regardless of playback (the player's
                    own controls already show the timeline), and leaves at
                    100%. -->
-              <div v-if="downloadingVideo(videos[v.fileId])" class="msg-video-load">
-                <div class="msg-video-load-fill" :style="{ width: loadPercent(videos[v.fileId]) + '%' }"></div>
+              <div v-if="downloadingVideo(videos[fileKey(v)])" class="msg-video-load">
+                <div class="msg-video-load-fill" :style="{ width: loadPercent(videos[fileKey(v)]) + '%' }"></div>
               </div>
             </div>
 
@@ -129,15 +204,17 @@
             <div v-if="imagesOf(msg).length === 1" class="msg-image"
               :style="{ aspectRatio: imagesOf(msg)[0].widthAspect + ' / ' + imagesOf(msg)[0].heightAspect }"
               @click="openLightbox(msg, 0)">
-              <img v-if="thumbUrl(imagesOf(msg)[0])" class="msg-image-blur" :src="thumbUrl(imagesOf(msg)[0])" alt="" />
-              <img v-if="images[imagesOf(msg)[0].fileId]?.url" class="msg-image-full"
-                :src="images[imagesOf(msg)[0].fileId].url" :alt="imagesOf(msg)[0].name" />
-              <div v-if="images[imagesOf(msg)[0].fileId]?.status === 'downloading'" class="msg-image-progress">
-                {{ images[imagesOf(msg)[0].fileId].done }} / {{ images[imagesOf(msg)[0].fileId].total }} chunks
+              <img v-if="thumbDataUrl(imagesOf(msg)[0])" class="msg-image-blur" :src="thumbDataUrl(imagesOf(msg)[0])" alt="" />
+              <img v-if="images[fileKey(imagesOf(msg)[0])]?.url" class="msg-image-full"
+                :src="images[fileKey(imagesOf(msg)[0])].url" :alt="imagesOf(msg)[0].name" />
+              <div v-if="refusedFile(imagesOf(msg)[0])" class="msg-image-progress _err">This image could not be verified</div>
+              <div v-else-if="images[fileKey(imagesOf(msg)[0])]?.status === 'downloading'" class="msg-image-progress">
+                {{ images[fileKey(imagesOf(msg)[0])].done }} / {{ images[fileKey(imagesOf(msg)[0])].total }} chunks
               </div>
-              <div v-else-if="images[imagesOf(msg)[0].fileId]?.status === 'error'" class="msg-image-progress _err">
+              <div v-else-if="images[fileKey(imagesOf(msg)[0])]?.status === 'error'" class="msg-image-progress _err">
                 image failed — tap to retry
               </div>
+              <button type="button" class="msg-media-state" title="File state" @click.stop="emit('showFileState', imagesOf(msg)[0], msg)"><i class="_icon_info"></i></button>
             </div>
 
             <!-- §1.6 grid: one bubble, 3px gutters, outer corners inherit the
@@ -147,8 +224,10 @@
               :class="'_n' + Math.min(imagesOf(msg).length, 4)">
               <div v-for="(im, i) in visibleImages(msg)" :key="im.fileId" class="msg-gallery-cell"
                 @click="openLightbox(msg, i)">
-                <img v-if="thumbUrl(im)" class="msg-image-blur" :src="thumbUrl(im)" alt="" />
-                <img v-if="images[im.fileId]?.url" class="msg-image-full" :src="images[im.fileId].url" :alt="im.name" />
+                <img v-if="thumbDataUrl(im)" class="msg-image-blur" :src="thumbDataUrl(im)" alt="" />
+                <img v-if="images[fileKey(im)]?.url" class="msg-image-full" :src="images[fileKey(im)].url" :alt="im.name" />
+                <div v-if="refusedFile(im)" class="msg-image-progress _err">could not be verified</div>
+                <button type="button" class="msg-media-state" title="File state" @click.stop="emit('showFileState', im, msg)"><i class="_icon_info"></i></button>
                 <div v-if="overflowCount(msg) && i === visibleImages(msg).length - 1" class="msg-gallery-more">
                   +{{ overflowCount(msg) }}
                 </div>
@@ -162,26 +241,94 @@
               <span class="msg-file-icon">📄</span>
               <!-- Screen 05 opens from the row body; the download button keeps
                    its own tap. -->
-              <div class="msg-file-body" role="button" @click="emit('showFileState', f, msg)">
+              <div class="msg-file-body" role="button" tabindex="0" title="File state"
+                :aria-label="`File state for ${f.name}`"
+                @click="emit('showFileState', f, msg)"
+                @keydown.enter.prevent="emit('showFileState', f, msg)"
+                @keydown.space.prevent="emit('showFileState', f, msg)">
                 <div class="msg-file-name">{{ f.name }}</div>
                 <div class="msg-file-meta">
-                  <template v-if="downloads[f.fileId]?.status === 'downloading'">
-                    {{ fmtSize(f.size) }} · chunk {{ downloads[f.fileId].done }} of {{ downloads[f.fileId].total }}
+                  <template v-if="refusedFile(f)">
+                    {{ fileSize(f.size) }} · <span class="msg-file-err">This file could not be verified</span>
                   </template>
-                  <template v-else-if="downloads[f.fileId]?.status === 'error'">
-                    {{ fmtSize(f.size) }} · <span class="msg-file-err">download failed — tap to retry</span>
+                  <template v-else-if="downloads[fileKey(f)]?.status === 'downloading'">
+                    {{ fileSize(f.size) }} · chunk {{ downloads[fileKey(f)].done }} of {{ downloads[fileKey(f)].total }}
                   </template>
-                  <template v-else-if="downloads[f.fileId]?.status === 'done'">
-                    {{ fmtSize(f.size) }} · saved
+                  <template v-else-if="keeping[fileKey(f)]">
+                    {{ fileSize(f.size) }} · keeping<template v-if="keeping[fileKey(f)].total">, chunk {{ keeping[fileKey(f)].done }} of {{ keeping[fileKey(f)].total }}</template>
                   </template>
-                  <template v-else>{{ fmtSize(f.size) }}</template>
+                  <!-- Keep on this device: the copy and where else the file still is. -->
+                  <template v-else-if="kept[fileKey(f)] && msg._deleted">
+                    {{ fileSize(f.size) }} · message deleted, copy kept on this device
+                  </template>
+                  <template v-else-if="kept[fileKey(f)] && deletedOnServer(f)">
+                    {{ fileSize(f.size) }} · kept · deleted on the server, only this device has it
+                  </template>
+                  <template v-else-if="deletedOnServer(f)">
+                    {{ fileSize(f.size) }} · deleted by the sender
+                  </template>
+                  <template v-else-if="downloads[fileKey(f)]?.status === 'error'">
+                    {{ fileSize(f.size) }} · <span class="msg-file-err">download failed — tap to retry</span>
+                  </template>
+                  <template v-else-if="downloads[fileKey(f)]?.status === 'done'">
+                    {{ fileSize(f.size) }} · saved<template v-if="kept[fileKey(f)]"> · kept on this device</template>
+                  </template>
+                  <template v-else-if="kept[fileKey(f)]">{{ fileSize(f.size) }} · kept on this device</template>
+                  <template v-else>{{ fileSize(f.size) }}</template>
+                  <span class="msg-file-state-marker" aria-hidden="true"><i class="_icon_info"></i></span>
                 </div>
               </div>
-              <button v-if="downloads[f.fileId]?.status !== 'downloading'" type="button"
-                class="msg-file-action" @click="emit('downloadFile', f)"
-                :title="downloads[f.fileId]?.status === 'done' ? 'Save again' : 'Download and decrypt'">⭳</button>
-              <span v-else class="msg-file-spinner"></span>
+              <template v-if="!refusedFile(f) && (kept[fileKey(f)] || !deletedOnServer(f))">
+                <template v-if="playableAudioType(f)">
+                  <span v-if="audios[fileKey(f)]?.status === 'loading'" class="msg-file-spinner" title="Loading audio"></span>
+                  <button v-else-if="audios[fileKey(f)]?.status !== 'ready'" type="button"
+                    class="msg-file-action msg-audio-toggle" title="Play" @click="playAudio(f)">
+                    <svg class="msg-audio-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 3.5v9l7-4.5z" /></svg>
+                  </button>
+                </template>
+                <button v-if="downloads[fileKey(f)]?.status !== 'downloading'" type="button"
+                  class="msg-file-action" @click="emit('downloadFile', f)"
+                  :title="downloads[fileKey(f)]?.status === 'done' ? 'Download again' : 'Download and decrypt'">⭳</button>
+                <span v-else class="msg-file-spinner"></span>
+              </template>
             </div>
+
+            <!-- Audio plays from its decrypted bytes, fetched on Play only. -->
+            <template v-if="playableAudioType(f) && !refusedFile(f)">
+              <div v-if="audios[fileKey(f)]?.status === 'loading'" class="msg-audio-note">
+                Loading audio<template v-if="audios[fileKey(f)].total"> · chunk {{ audios[fileKey(f)].done }} of {{ audios[fileKey(f)].total }}</template>
+              </div>
+              <div v-else-if="audios[fileKey(f)]?.status === 'error'" class="msg-audio-note msg-file-err">
+                {{ audios[fileKey(f)].message }}
+              </div>
+              <template v-else-if="audios[fileKey(f)]?.status === 'ready'">
+                <audio :ref="(el) => setAudioElement(fileKey(f), el)" preload="auto" :src="audios[fileKey(f)].url"
+                  @loadedmetadata="trackAudio(fileKey(f), $event)" @durationchange="trackAudio(fileKey(f), $event)"
+                  @timeupdate="trackAudio(fileKey(f), $event)" @play="trackAudio(fileKey(f), $event)"
+                  @pause="trackAudio(fileKey(f), $event)" @ended="trackAudio(fileKey(f), $event)"
+                  @error="audioErrors = { ...audioErrors, [fileKey(f)]: true }"></audio>
+                <div class="msg-audio-player">
+                  <button type="button" class="msg-file-action msg-audio-toggle"
+                    :title="audioPlayback[fileKey(f)]?.playing ? 'Pause' : 'Play'"
+                    @click="toggleAudio(fileKey(f))">
+                    <svg v-if="audioPlayback[fileKey(f)]?.playing" class="msg-audio-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 3.5h2.5v9H4.5zM9 3.5h2.5v9H9z" /></svg>
+                    <svg v-else class="msg-audio-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 3.5v9l7-4.5z" /></svg>
+                  </button>
+                  <input type="range" class="msg-audio-seek" min="0" step="1"
+                    :max="audioPlayback[fileKey(f)]?.duration || 0" :value="audioPlayback[fileKey(f)]?.current || 0"
+                    :disabled="!audioPlayback[fileKey(f)]?.duration"
+                    :aria-label="'Seek in ' + f.name"
+                    :aria-valuetext="fmtTime(audioPlayback[fileKey(f)]?.current) + ' of ' + fmtTime(audioPlayback[fileKey(f)]?.duration)"
+                    @input="seekAudio(fileKey(f), $event.target.value)" />
+                  <span class="msg-audio-time">
+                    {{ fmtTime(audioPlayback[fileKey(f)]?.current) }} / {{ fmtTime(audioPlayback[fileKey(f)]?.duration) }}
+                  </span>
+                </div>
+                <div v-if="audioErrors[fileKey(f)]" class="msg-audio-note msg-file-err">
+                  This browser cannot play this file. Download it instead.
+                </div>
+              </template>
+            </template>
 
             <!-- §2.4 availability. Partial is a normal state in a network with
                  no internet, so: no red, no warning icon, and the wording says
@@ -203,9 +350,14 @@
                  Tap asks the page to verify + compare against current state. -->
             <button v-for="(cp, ci) in checkpointsOf(msg)" :key="'cp' + ci" type="button"
               class="msg-checkpoint" @click="emit('checkpointInfo', { part: cp, messageId: msg.id })">
-              🔏 History checkpoint · tap to compare
+              <i class="_icon_checkpoint"></i>History checkpoint · tap to compare
             </button>
-            <div v-if="msg._deleted" class="message-text fst-italic text-muted">Message deleted</div>
+            <RecoveryShareCard v-if="shares[msg.id] && shares[msg.id].kind !== 'holding'" :view="shares[msg.id]" :peer-name="title"
+              :busy="givingBack" @give-back="(key) => emit('giveBackShare', key)" />
+            <RecoveryHoldingLine v-else-if="shares[msg.id]" :view="shares[msg.id]" :peer-name="title" />
+            <RecoveryInviteCard v-else-if="invites[msg.id]" :view="invites[msg.id]" :peer-name="title" :busy="inviting"
+              @answer="(answer) => emit('answerInvite', answer)" />
+            <div v-else-if="msg._deleted" class="message-text fst-italic text-muted">Message deleted</div>
             <div v-else class="message-text text-break">
               {{ msg.text }}
             </div>
@@ -213,7 +365,7 @@
             <div v-if="msg._verify === 'waiting'" class="msg-unplaced-note">waiting for earlier messages…</div>
             <div v-else-if="msg._verify === 'blocked'" class="msg-unplaced-note msg-blocked-note">can't be placed: it follows a message that failed verification</div>
           </div>
-          <div v-if="reactions[msg.id] && Object.keys(reactions[msg.id]).length > 0"
+          <div v-if="capabilities.reactions && reactions[msg.id] && Object.keys(reactions[msg.id]).length > 0"
             class="reactions-container d-flex flex-wrap gap-1 mt-1">
             <button v-for="(data, emoji) in reactions[msg.id]" :key="emoji" type="button"
               class="reaction-badge btn btn-sm p-0 px-2 rounded-pill d-inline-flex align-items-center"
@@ -236,13 +388,15 @@
                  retraction, so saying "delivered" about the message would name
                  the wrong thing. ↻ = durably queued in the outbox, or an
                  intent kept for recovery before it got there; 🔒 = waiting
-                 for the vault; ! only for a permanent rejection. -->
+                 for the vault; ⏳ = waiting for the device owner's approval;
+                 ! only for a permanent rejection. -->
             <!-- a terminal verification failure outranks any transport ✓ -->
             <span v-if="msg._verify === 'blocked' || (msg._verify === 'invalid' && msg._verifyTerminal)" class="sync-status error" title="Delivered, but it failed verification in this conversation">!</span>
             <span v-else-if="msg._syncStatus === 'sending'" class="sync-status local" title="Saved locally">◌</span>
             <span v-else-if="msg._syncStatus === 'syncing'" class="sync-status pending" title="Sending…">✓</span>
             <span v-else-if="msg._syncStatus === 'queued'" class="sync-status local" title="Queued — will retry automatically">↻</span>
             <span v-else-if="msg._syncStatus === 'awaiting_unlock'" class="sync-status local" title="Waiting for unlock">🔒</span>
+            <span v-else-if="msg._syncStatus === 'awaiting_approval'" class="sync-status local" title="Saved on this device — sent once the device owner approves your account">⏳</span>
             <span v-else-if="msg._syncStatus === 'awaiting_recovery'" class="sync-status local" title="Not sent yet — kept on this device, retried on reconnect or next login">↻</span>
             <span v-else-if="msg._syncStatus === 'synced' && msg._deliveredToPeers"
               :class="['sync-status', msg._deleted ? 'tombstone' : 'delivered']"
@@ -256,6 +410,8 @@
                  see the previous revision, so say so instead of showing the
                  attempted text as if it had landed. -->
             <span v-if="msg._editStatus === 'syncing' || msg._editStatus === 'awaiting_echo'" class="sync-status pending" title="Saving edit…">✎</span>
+            <span v-else-if="msg._editStatus === 'awaiting_unlock'" class="sync-status local" title="Waiting for unlock">🔒</span>
+            <span v-else-if="msg._editStatus === 'awaiting_approval'" class="sync-status local" title="Edit saved on this device — sent once the device owner approves your account">✎⏳</span>
             <span v-else-if="msg._editStatus === 'error'" class="sync-status error" title="Edit not saved — others still see the previous version">✎!</span>
             <!-- Read receipts are irreversible and tied to this exact revision,
                  so they are only ever produced by the explicit action below. -->
@@ -268,10 +424,11 @@
           </div>
         </div>
       </div>
+      </template>
     </div>
 
-    <!-- Footer / Input -->
-    <div class="chat-footer p-2 border-top">
+    <!-- Footer / Input: a recovered note is read, never written to. -->
+    <div v-if="capabilities.write" class="chat-footer border-top">
       <!-- The transfer panel (screen 10) mounts here from the page, so the
            queue sits where the board puts it: above the input, inside the
            dialog. -->
@@ -284,80 +441,69 @@
         </div>
         <button type="button" class="btn btn-sm btn-light rounded-circle" @click="cancelReply" title="Cancel reply">✕</button>
       </div>
-      <form @submit.prevent="submitMessage" class="d-flex align-items-center m-0">
-        <input ref="fileInput" type="file" multiple class="d-none" @change="onFilePicked" />
-        <button type="button" class="btn btn-light rounded-circle me-2 d-flex align-items-center justify-content-center border-0 attach-btn"
-          style="width: 40px; height: 40px; padding: 0; flex-shrink: 0;" title="Attach a file" @click="fileInput?.click()">📎</button>
-        <input type="text" class="form-control me-2 rounded-pill px-3" v-model="newMessage"
-          placeholder="Type a message..." />
-        <button type="submit"
-          class="btn btn-primary rounded-circle d-flex align-items-center justify-content-center border-0"
-          style="width: 40px; height: 40px; padding: 0; flex-shrink: 0;">
-          &#10148;
+      <div v-if="dropNotice" class="drop-notice">{{ dropNotice }}</div>
+      <form @submit.prevent="submitMessage" class="composer-row m-0">
+        <template v-if="canSendFiles">
+          <input ref="fileInput" type="file" multiple class="d-none" @change="onFilePicked" />
+          <button type="button" class="composer-icon-btn attach-btn" title="Attach a file" aria-label="Attach" @click="fileInput?.click()">
+            <i class="_icon_attach" aria-hidden="true"></i>
+          </button>
+        </template>
+        <!-- The pill names who writes: the active identity's picture, ringed when it is not the main account. -->
+        <label class="composer-field" :class="{ _identity: actingAs }">
+          <span v-if="actingAs" class="composer-avatar" :class="{ _other: !actingAs.master }" aria-hidden="true">
+            <Avatar :name="actingAs.userHash" variant="bauhaus" :size="28" />
+          </span>
+          <input type="text" v-model="newMessage"
+            :placeholder="actingAs ? `Message as ${actingAs.name}…` : 'Type a message...'"
+            :aria-label="actingAs ? `Message as ${actingAs.name}` : 'Message'" data-test="chat-composer" @paste="onPaste" />
+        </label>
+        <button type="submit" class="composer-send" aria-label="Send" title="Send" data-test="chat-send">
+          <UiIcon name="send" :size="20" />
         </button>
       </form>
     </div>
 
-    <!-- Carousel (board screen 03): counter in the header, caption under the
-         frame, a strip of every picture in the dialog in feed order — frames
-         still on their way read as dimmed. Arrows walk past message
-         boundaries; the strip doubles as "which of these are here". -->
-    <div v-if="lightbox && currentFrame" class="lightbox" @click.self="closeLightbox">
-      <div class="lightbox-bar">
-        <span class="lightbox-count">{{ lightbox.index + 1 }} / {{ allDialogImages.length }}</span>
-        <button type="button" class="lightbox-close" @click="closeLightbox" title="Close">✕</button>
-      </div>
-      <button v-if="allDialogImages.length > 1" type="button" class="lightbox-nav _prev" @click.stop="stepLightbox(-1)">‹</button>
-      <div class="lightbox-frame">
-        <img v-if="images[currentFrame.part.fileId]?.url"
-          :src="images[currentFrame.part.fileId].url" :alt="currentFrame.part.name" />
-        <img v-else-if="thumbUrl(currentFrame.part)" class="_blur" :src="thumbUrl(currentFrame.part)" alt="" />
-        <div v-if="images[currentFrame.part.fileId]?.status === 'downloading'" class="msg-image-progress">
-          {{ images[currentFrame.part.fileId].done }} / {{ images[currentFrame.part.fileId].total }} chunks
-        </div>
-      </div>
-      <button v-if="allDialogImages.length > 1" type="button" class="lightbox-nav _next" @click.stop="stepLightbox(1)">›</button>
-      <div v-if="currentFrame.caption" class="lightbox-caption">{{ currentFrame.caption }}</div>
-      <div v-if="allDialogImages.length > 1" class="lightbox-strip">
-        <button v-for="(it, i) in allDialogImages" :key="it.part.fileId" type="button"
-          class="lightbox-thumb" :class="{ _active: i === lightbox.index, _pending: !images[it.part.fileId]?.url }"
-          @click.stop="jumpLightbox(i)">
-          <img v-if="images[it.part.fileId]?.url || thumbUrl(it.part)" :src="images[it.part.fileId]?.url || thumbUrl(it.part)" alt="" />
-        </button>
-      </div>
-    </div>
+    <!-- Carousel (board screen 03): every picture in the dialog in feed
+         order; arrows walk past message boundaries, the strip doubles as
+         "which of these are here". -->
+    <GalleryViewer v-if="lightbox && currentFrame" :frames="lightboxFrames" :index="lightbox.index"
+      @update:index="jumpLightbox" @close="closeLightbox" />
 
     <!-- Context Menu -->
     <div v-if="contextMenu" ref="contextMenuRef" class="context-menu"
       :style="{ top: contextMenu.y + 'px', left: contextMenu.x + 'px' }" @click.stop>
-      <div class="context-menu-reactions">
-        <button v-for="emoji in EMOJI_CHOICES" :key="emoji" type="button" class="context-menu-emoji"
-          @click="selectEmojiFromContext(emoji)">{{ emoji }}</button>
-      </div>
-      <div class="context-menu-divider"></div>
-      <button v-if="contextMenuMsg && contextMenuMsg._raw && contextMenuMsg._raw.sign_hash && !contextMenuMsg._deleted"
+      <!-- What the dialog does not take is not offered (dialogCapabilities.ts). -->
+      <template v-if="capabilities.reactions">
+        <div class="context-menu-reactions">
+          <button v-for="emoji in EMOJI_CHOICES" :key="emoji" type="button" class="context-menu-emoji"
+            @click="selectEmojiFromContext(emoji)">{{ emoji }}</button>
+        </div>
+        <div class="context-menu-divider"></div>
+      </template>
+      <button v-if="capabilities.replies && contextMenuMsg && contextMenuMsg._raw && contextMenuMsg._raw.sign_hash && !contextMenuMsg._deleted"
         type="button" class="context-menu-action" @click="startReply(contextMenuMsg)">
-        <i class="bi bi-reply me-2"></i>Reply
+        <i class="_icon_reply icon-inline"></i>Reply
       </button>
-      <button v-if="contextMenuMsg && contextMenuMsg.isMine && contextMenuMsg._syncStatus === 'synced'" type="button" class="context-menu-action"
+      <button v-if="capabilities.write && contextMenuMsg && contextMenuMsg.isMine && contextMenuMsg._syncStatus === 'synced' && !isHiddenInFeed(contextMenuMsg) && canEditText(contextMenuMsg.parts || [])" type="button" class="context-menu-action"
         @click="startEdit(contextMenuMsg)">
-        <i class="bi bi-pencil me-2"></i>Edit
+        <i class="_icon_edit_pen icon-inline"></i>Edit
       </button>
       <button v-if="canAcknowledge" type="button" class="context-menu-action"
         @click="acknowledgeFromContext">
-        <i class="bi bi-eye me-2"></i>Confirm read
+        <i class="_icon_eye icon-inline"></i>Confirm read
       </button>
       <button v-if="contextMenuMsg && contextMenuMsg.isMine && contextMenuMsg._syncStatus === 'synced' && !contextMenuMsg._deleted"
         type="button" class="context-menu-action context-menu-danger" @click="deleteFromContext">
-        <i class="bi bi-trash me-2"></i>Delete
+        <i class="_icon_delete icon-inline"></i>Delete
       </button>
       <!-- §4.3 "!": rejected outright — the action is to discard the local copy -->
       <button v-if="contextMenuMsg && contextMenuMsg._optimistic && contextMenuMsg._syncStatus === 'error'"
         type="button" class="context-menu-action context-menu-danger" @click="discardFromContext">
-        <i class="bi bi-trash me-2"></i>Discard failed message
+        <i class="_icon_delete icon-inline"></i>Discard failed message
       </button>
       <button type="button" class="context-menu-action" @click="copyMessageText">
-        <i class="bi bi-clipboard me-2"></i>Copy text
+        <i class="_icon_copy icon-inline"></i>Copy text
       </button>
     </div>
   </div>
@@ -365,24 +511,55 @@
 
 <script setup>
 import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue';
-import { contentToText } from '@/lib/pq/content';
-import { thumbHashToDataURL } from 'thumbhash';
-import { fromBase64 } from '@/lib/pq/signature';
-import { useBreakpoint } from '@/composables/useBreakpoint';
-import { useMenu } from '@/composables/useMenu';
+import { CONTACT_DIALOG } from '@/lib/data/dialogCapabilities';
+import { fileKey } from '@/lib/data/fileKey';
+import { fileSize } from '@/utils/formatBytes';
+import { contentToText, quoteSnapshot, canEditText } from '@buckitup/pq-client/content';
+import UiBackToList from '@/components/ui/UiBackToList.vue';
+import UiIcon from '@/components/ui/UiIcon.vue';
+import RecoveryInviteCard from './RecoveryInviteCard.vue';
+import RecoveryShareCard from './RecoveryShareCard.vue';
+import RecoveryHoldingLine from './RecoveryHoldingLine.vue';
 import { loadDraft, saveDraft, clearDraft } from '@/lib/data/drafts';
+import { playableAudioType } from '@/composables/useAudioPlayback';
 import Avatar from 'vue-boring-avatars';
+import GalleryViewer from '@/components/GalleryViewer.vue';
+import { thumbDataUrl } from '@/lib/data/imageMeta';
+import { isHiddenInFeed } from '@/lib/data/hiddenMessages';
 
-const { isOpen: $menuOpened, toggle: toggleMenu } = useMenu();
-const $breakpoint = useBreakpoint();
 const defaultAvatar = '/img/profile.webp';
 
 const EMOJI_CHOICES = ['👍', '❤️', '😂', '😮', '😢', '🙏', '🔥', '💯', '👀', '🎉', '👏', '🤔', '😎', '🚀', '✨', '💪'];
 
 const props = defineProps({
+  /** The identity the app acts as ({ userHash, name, master }): shown in the header and the composer. */
+  actingAs: {
+    type: Object,
+    default: null,
+  },
   title: {
     type: String,
     required: true,
+  },
+  /**
+   * Who the peer of a person's dialog is to this account: 'confirmed' (a contact met in person),
+   * 'contact' (saved, handshake not done) or 'stranger' (not a contact). Null in rooms and notes,
+   * which keep their own header.
+   */
+  peerStatus: {
+    type: String,
+    default: null,
+    validator: (value) => value === null || ['confirmed', 'contact', 'stranger'].includes(value),
+  },
+  /** The peer's short ID as the lists show it, "d2436". */
+  peerShortId: {
+    type: String,
+    default: ''
+  },
+  /** The peer is being added to contacts: the header's Add waits. */
+  addingContact: {
+    type: Boolean,
+    default: false
   },
   avatarUrl: {
     type: String,
@@ -400,6 +577,28 @@ const props = defineProps({
   peerHash: {
     type: String,
     default: ''
+  },
+  /** Guardian invitation and reply views by message id (inviteThread.inviteViews). */
+  invites: {
+    type: Object,
+    default: () => ({})
+  },
+  canInvite: {
+    type: Boolean,
+    default: false
+  },
+  /** Backup pieces and their reports by message id (useRecoveryShares.views). */
+  shares: {
+    type: Object,
+    default: () => ({})
+  },
+  givingBack: {
+    type: Boolean,
+    default: false
+  },
+  inviting: {
+    type: Boolean,
+    default: false
   },
   checkpointSigning: {
     type: Boolean,
@@ -421,7 +620,31 @@ const props = defineProps({
     type: Object,
     default: () => ({})
   },
+  /** fileKey → the entry of a file this account keeps on this device (keptFiles.ts). */
+  kept: {
+    type: Object,
+    default: () => ({})
+  },
+  /** fileKey → { done, total } while a file is being kept. */
+  keeping: {
+    type: Object,
+    default: () => ({})
+  },
+  /** message id → kept entries of the files it carried: a deleted message still shows them. */
+  keptByMessage: {
+    type: Object,
+    default: () => ({})
+  },
+  /** fileKey → true for a file whose manifest or chunks contradict the uploader's signatures (docs/invariants.md §6a). */
+  refused: {
+    type: Object,
+    default: () => ({})
+  },
   videos: {
+    type: Object,
+    default: () => ({})
+  },
+  audios: {
     type: Object,
     default: () => ({})
   },
@@ -436,10 +659,33 @@ const props = defineProps({
   reactions: {
     type: Object,
     default: () => ({})
+  },
+  /** (photo, senderHash) → the decrypted profile photo's URL, empty while it is on its way. */
+  avatarSrc: {
+    type: Function,
+    default: () => ''
+  },
+  /** What this dialog offers (dialogCapabilities.ts): a contact's dialog everything, a note what it takes. */
+  capabilities: {
+    type: Object,
+    default: () => CONTACT_DIALOG
+  },
+  /** An icon (icons.scss) shown in the header instead of the peer's picture: a dialog with no person on the other side. */
+  avatarIcon: {
+    type: String,
+    default: ''
+  },
+  /** Which conversation the input draft belongs to, with myHash; the peer hash when absent (a note has none). */
+  draftKey: {
+    type: String,
+    default: ''
   }
 });
 
-const emit = defineEmits(['sendMessage', 'toggleReaction', 'editMessage', 'acknowledgeMessage', 'showHistory', 'deleteMessage', 'sendFile', 'downloadFile', 'showImage', 'playVideo', 'showFileState', 'discardMessage', 'createCheckpoint', 'checkpointInfo']);
+const emit = defineEmits(['sendMessage', 'toggleReaction', 'editMessage', 'acknowledgeMessage', 'showHistory', 'deleteMessage', 'sendFile', 'downloadFile', 'showImage', 'playVideo', 'playAudio', 'showFileState', 'discardMessage', 'createCheckpoint', 'checkpointInfo', 'showAvatar', 'inviteGuardian', 'answerInvite', 'giveBackShare', 'switchIdentity', 'openProfile', 'addContact', 'confirmHandshake']);
+
+// A person's dialog with its own header: only where the page says who the peer is.
+const peerDialog = computed(() => !!(props.peerHash && props.capabilities.contact && props.peerStatus));
 
 const newMessage = ref('');
 const messagesContainer = ref(null);
@@ -447,7 +693,6 @@ const contextMenu = ref(null);
 const contextMenuRef = ref(null);
 const editingMessageId = ref(null);
 const editingText = ref('');
-const editTextarea = ref(null);
 
 const contextMenuMsg = computed(() => {
   if (!contextMenu.value) return null;
@@ -465,7 +710,9 @@ const startReply = (msg) => {
     messageId: msg._raw.message_id,
     signHash: msg._raw.sign_hash,
     authorHash: msg._raw.sender_hash,
-    snapshot: msg.parts && msg.parts.length ? msg.parts : [{ kind: 'text', text: msg.text }],
+    // Safe to keep from the start: a reply's snapshot is persisted with the
+    // outbox intent, and must not be a second copy of a recovery share.
+    snapshot: msg.parts && msg.parts.length ? quoteSnapshot(msg.parts) : [{ kind: 'text', text: msg.text }],
     previewText: msg.text || '…',
   };
   closeContextMenu();
@@ -508,26 +755,28 @@ let draftTimer = null;
 // cannot be overwritten by a save of the still-empty input.
 let draftRestored = false;
 
+const draftOf = () => props.draftKey || props.peerHash;
+
 const persistDraft = (userHash, peerHash) => {
   saveDraft(userHash, peerHash, { text: newMessage.value, replyTo: replyTo.value, savedAt: Date.now() });
 };
 
-const flushDraft = (userHash = props.myHash, peerHash = props.peerHash) => {
+const flushDraft = (userHash = props.myHash, peerHash = draftOf()) => {
   clearTimeout(draftTimer);
   if (draftRestored) persistDraft(userHash, peerHash);
 };
 
 const dropDraft = () => {
   clearTimeout(draftTimer);
-  clearDraft(props.myHash, props.peerHash);
+  clearDraft(props.myHash, draftOf());
 };
 
 const restoreDraft = async () => {
   draftRestored = false;
-  const forPeer = props.peerHash;
+  const forPeer = draftOf();
   const typedBefore = newMessage.value;
   const draft = await loadDraft(props.myHash, forPeer);
-  if (forPeer !== props.peerHash) return; // dialog changed under the await
+  if (forPeer !== draftOf()) return; // dialog changed under the await
   draftRestored = true;
   // Keystrokes that landed while the load was in flight beat the stored copy
   // — a restore must never eat live typing.
@@ -539,11 +788,11 @@ const restoreDraft = async () => {
 watch([newMessage, replyTo], () => {
   if (!draftRestored) return;
   clearTimeout(draftTimer);
-  const [userHash, peerHash] = [props.myHash, props.peerHash];
+  const [userHash, peerHash] = [props.myHash, draftOf()];
   draftTimer = setTimeout(() => persistDraft(userHash, peerHash), DRAFT_DEBOUNCE_MS);
 });
 
-watch(() => [props.myHash, props.peerHash], (_now, [oldUser, oldPeer]) => {
+watch(() => [props.myHash, draftOf()], (_now, [oldUser, oldPeer]) => {
   flushDraft(oldUser, oldPeer);
   restoreDraft();
 });
@@ -586,18 +835,85 @@ const toggleQuoteChain = (msg, qi) => {
   else next.add(key);
   expandedQuotes.value = next;
 };
-const filesOf = (msg) => (msg.parts || []).filter((p) => p.kind === 'file');
+// A deleted message carries no parts; the copies this account kept of its
+// files stand in for them, as file rows that open from this device (a kept
+// entry is a file part with more fields).
+const filesOf = (msg) => (!props.capabilities.attachments ? [] : msg._deleted
+  ? props.keptByMessage[msg.id] || []
+  : (msg.parts || []).filter((p) => p.kind === 'file'));
+
+const audioElements = new Map();
+const playWhenReady = new Set();
+const audioErrors = ref({});
+const setAudioElement = (fileId, el) => {
+  if (el) audioElements.set(fileId, el);
+  else audioElements.delete(fileId);
+};
+const playAudio = (part) => {
+  playWhenReady.add(fileKey(part));
+  audioErrors.value = { ...audioErrors.value, [fileKey(part)]: false };
+  emit('playAudio', part);
+};
+watch(() => props.audios, async (audios) => {
+  for (const id of [...playWhenReady]) {
+    const status = audios[id]?.status;
+    if (status === 'loading') continue;
+    playWhenReady.delete(id);
+    if (status !== 'ready') continue;
+    await nextTick();
+    audioElements.get(id)?.play()?.catch?.(() => {});
+  }
+  if (!Object.keys(audios).length) {
+    if (Object.keys(audioErrors.value).length) audioErrors.value = {};
+    if (Object.keys(audioPlayback.value).length) audioPlayback.value = {};
+  }
+});
+
+const audioPlayback = ref({});
+const trackAudio = (fileId, event) => {
+  const el = event.target;
+  audioPlayback.value = {
+    ...audioPlayback.value,
+    [fileId]: {
+      current: el.currentTime || 0,
+      duration: Number.isFinite(el.duration) ? el.duration : 0,
+      playing: !el.paused && !el.ended,
+    },
+  };
+};
+const toggleAudio = (fileId) => {
+  const el = audioElements.get(fileId);
+  if (!el) return;
+  if (el.paused) el.play()?.catch?.(() => {});
+  else el.pause();
+};
+const seekAudio = (fileId, value) => {
+  const el = audioElements.get(fileId);
+  if (!el) return;
+  el.currentTime = Number(value);
+  audioPlayback.value = { ...audioPlayback.value, [fileId]: { ...audioPlayback.value[fileId], current: el.currentTime } };
+};
+const fmtTime = (seconds) => {
+  const s = Math.max(0, Math.floor(seconds || 0));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+};
 const checkpointsOf = (msg) => (msg.parts || []).filter((p) => p.kind === 'checkpoint');
 
 /** Availability only shows while it is genuinely partial — a complete file
  *  needs no explanation, and an unknown manifest is not a claim to make. */
 const partial = (part) => {
-  const a = props.availability[part.fileId];
-  if (!a || a.unknown || a.deleted || !a.total) return null;
+  const a = props.availability[fileKey(part)];
+  // A kept file is whole on this device, whatever the node holds.
+  if (!a || a.unknown || a.deleted || !a.total || props.kept[fileKey(part)]) return null;
   return a.present < a.total ? a : null;
 };
-const imagesOf = (msg) => (msg.parts || []).filter((p) => p.kind === 'image');
-const videosOf = (msg) => (msg.parts || []).filter((p) => p.kind === 'video');
+/** A file whose manifest or chunks contradict the uploader's signatures:
+ *  refused, so no download button — another attempt gets the same answer. */
+const refusedFile = (part) => !!props.refused[fileKey(part)];
+/** The uploader deleted the file: its manifest says so (a download answered so is recorded there too). */
+const deletedOnServer = (part) => !!props.availability[fileKey(part)]?.deleted;
+const imagesOf = (msg) => (!props.capabilities.attachments ? [] : (msg.parts || []).filter((p) => p.kind === 'image'));
+const videosOf = (msg) => (!props.capabilities.attachments ? [] : (msg.parts || []).filter((p) => p.kind === 'video'));
 
 // Two layers, both read off the element itself: how far playback got, and
 // how much the browser actually holds decrypted.
@@ -638,8 +954,6 @@ const onVideoTime = (fileId, event) => {
 
 
 
-// ThumbHash decodes to a tiny data URL; cached because it is pure and the
-// list re-renders on every sync tick.
 // Past four previews the rest live behind the +N counter (§1.6).
 const MAX_TILES = 4;
 const visibleImages = (msg) => imagesOf(msg).slice(0, MAX_TILES);
@@ -662,7 +976,7 @@ const openLightbox = (msg, localIndex) => {
   const parts = imagesOf(msg);
   if (!parts.length) return;
   const target = parts[Math.min(localIndex, parts.length - 1)];
-  const globalIndex = allDialogImages.value.findIndex((it) => it.part.fileId === target.fileId);
+  const globalIndex = allDialogImages.value.findIndex((it) => it.part === target);
   if (globalIndex < 0) return;
   lightbox.value = { index: globalIndex };
   // The carousel asks for whatever frame it shows: one that never arrived
@@ -670,48 +984,128 @@ const openLightbox = (msg, localIndex) => {
   emit('showImage', target);
 };
 const closeLightbox = () => { lightbox.value = null; };
-const stepLightbox = (delta) => {
-  if (!lightbox.value) return;
-  const total = allDialogImages.value.length;
-  if (!total) return closeLightbox();
-  lightbox.value.index = (lightbox.value.index + delta + total) % total;
-  emit('showImage', allDialogImages.value[lightbox.value.index].part);
-};
 const jumpLightbox = (index) => {
   if (!lightbox.value) return;
   lightbox.value.index = index;
   emit('showImage', allDialogImages.value[index].part);
 };
 
-const thumbCache = new Map();
-const thumbUrl = (im) => {
-  if (!im.thumbHashB64) return '';
-  if (thumbCache.has(im.fileId)) return thumbCache.get(im.fileId);
-  let url = '';
-  try {
-    url = thumbHashToDataURL(fromBase64(im.thumbHashB64));
-  } catch { /* a malformed hash just means no blur */ }
-  thumbCache.set(im.fileId, url);
-  return url;
-};
+const lightboxFrames = computed(() =>
+  allDialogImages.value.map(({ part, caption }) => {
+    const state = props.images[fileKey(part)];
+    return {
+      key: fileKey(part),
+      src: state?.url || '',
+      placeholder: thumbDataUrl(part),
+      alt: part.name,
+      caption,
+      error: refusedFile(part) ? 'This image could not be verified' : '',
+      progress: state?.status === 'downloading' ? `${state.done} / ${state.total} chunks` : '',
+    };
+  }));
 
-const fmtSize = (n) => {
-  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
-  if (n >= 1024) return `${(n / 1024).toFixed(0)} KB`;
-  return `${n} B`;
+// ---------- profile-photo messages (pq_avatars) ----------
+
+// A verified photo-only message updates the header but has no visible chat
+// row, nor does a gallery grant (hiddenMessages.ts).
+const visibleMessages = computed(() => props.messages.filter((msg) => !isHiddenInFeed(msg)));
+
+// Only a dialog takes files: a contact's, which has a peer, or a named note,
+// which has none and no contact. A room mounts this window with no peer and
+// no handler, and a file sent there would vanish.
+const canSendFiles = computed(() => props.capabilities.addAttachments && props.capabilities.write
+  && (!!props.peerHash || !props.capabilities.contact));
+
+// Everything picked, dropped or pasted at once travels as ONE composed
+// message, captioned by whatever sits in the input (board screen 02: the
+// caption is typed in the same field).
+const sendFiles = (files) => {
+  if (!files.length) return;
+  emit('sendFile', files, newMessage.value.trim());
+  newMessage.value = '';
+  dropDraft();
 };
 
 const fileInput = ref(null);
 const onFilePicked = (e) => {
   const files = Array.from(e.target.files || []);
   e.target.value = '';
-  if (!files.length) return;
-  // Everything picked travels as ONE composed message, captioned by whatever
-  // sits in the input (board screen 02: the caption is typed in the same field).
-  emit('sendFile', files, newMessage.value.trim());
-  newMessage.value = '';
-  dropDraft();
+  sendFiles(files);
 };
+
+// ---------- drag and drop, paste (desktop) ----------
+
+// dragenter/dragleave fire for every child crossed: the overlay shows while
+// the count is above zero.
+const dragDepth = ref(0);
+const dropActive = computed(() => dragDepth.value > 0);
+const dropNotice = ref('');
+let noticeTimer = null;
+
+// A drag that started in the page — a picture in a message, which Chrome
+// drags as a file — is not a file from outside, and dropping it back must
+// not send it.
+let dragFromPage = false;
+const onPageDragStart = () => { dragFromPage = true; };
+const onPageDragEnd = () => { dragFromPage = false; };
+
+/** A drag of files from outside. Text, links and the upload queue carry no 'Files'. */
+const carriesFiles = (e) => !dragFromPage && Array.from(e.dataTransfer?.types || []).includes('Files');
+
+const showDropNotice = (text) => {
+  dropNotice.value = text;
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => (dropNotice.value = ''), 5000);
+};
+
+const onDragEnter = (e) => {
+  if (!carriesFiles(e) || !canSendFiles.value) return;
+  e.preventDefault();
+  dragDepth.value++;
+};
+
+// Cancelling dragover is what makes this a drop target; anywhere else the
+// app-wide guard (fileDropGuard.ts) keeps the browser from opening the file.
+const onDragOver = (e) => {
+  if (!carriesFiles(e) || !canSendFiles.value) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'copy';
+};
+
+const onDragLeave = () => {
+  if (dragDepth.value) dragDepth.value--;
+};
+
+const onDrop = (e) => {
+  if (!carriesFiles(e) || !canSendFiles.value) return;
+  e.preventDefault();
+  dragDepth.value = 0;
+  // A folder arrives as a File with no content; it is named and left out
+  // rather than sent empty or lost without a word.
+  const folders = [];
+  const files = [];
+  // The items list also holds the drag's text entries; only file items line up with files.
+  const items = Array.from(e.dataTransfer.items || []).filter((it) => it.kind === 'file');
+  Array.from(e.dataTransfer.files || []).forEach((file, i) => {
+    if (items[i]?.webkitGetAsEntry?.()?.isDirectory) folders.push(file.name);
+    else files.push(file);
+  });
+  if (folders.length) showDropNotice(`Folders can't be sent — drop the files inside: ${folders.join(', ')}`);
+  sendFiles(files);
+};
+
+// A screenshot pasted into the input sends like a dropped file; pasted text
+// stays text — including a copy from Word or Excel, which carries a picture
+// of the selection beside the text.
+const onPaste = (e) => {
+  const files = Array.from(e.clipboardData?.files || []);
+  const isText = Array.from(e.clipboardData?.types || []).includes('text/plain');
+  if (!files.length || isText || !canSendFiles.value) return;
+  e.preventDefault();
+  sendFiles(files);
+};
+
+onBeforeUnmount(() => clearTimeout(noticeTimer));
 
 // 1:1 dialog: the only two authors are me and the peer the window shows.
 const quoteAuthorName = (hash) => (hash === props.myHash ? 'Me' : props.title);
@@ -752,6 +1146,8 @@ const clampContextMenuPosition = () => {
 };
 
 const openContextMenu = async (event, msg) => {
+  // The message being edited keeps the browser's own menu: spelling, paste, select all.
+  if (editingMessageId.value === msg.id) return;
   event.preventDefault();
   contextMenu.value = { msgId: msg.id, x: event.clientX, y: event.clientY };
   await nextTick();
@@ -769,6 +1165,8 @@ const closeContextMenu = () => {
 let longPressTimer = null;
 const startLongPress = (event, msg) => {
   cancelLongPress();
+  // In the edit box a steady finger places the caret or selects.
+  if (editingMessageId.value === msg.id) return;
   const touch = event.touches?.[0];
   if (!touch) return;
   const at = { clientX: touch.clientX, clientY: touch.clientY };
@@ -797,7 +1195,7 @@ const handleDocumentClick = (event) => {
 // emitted when the message scrolls into view.
 const canAcknowledge = computed(() => {
   const m = contextMenuMsg.value;
-  return !!m && !m.isMine && !m._optimistic && !m._acknowledgedByMe && !m._acknowledgePending;
+  return props.capabilities.receipts && !!m && !m.isMine && !m._optimistic && !m._acknowledgedByMe && !m._acknowledgePending;
 });
 
 const acknowledgeFromContext = () => {
@@ -825,15 +1223,34 @@ const copyMessageText = async () => {
   closeContextMenu();
 };
 
-const startEdit = async (msg) => {
+const startEdit = (msg) => {
   editingMessageId.value = msg.id;
   editingText.value = msg.text;
   closeContextMenu();
-  await nextTick();
-  if (editTextarea.value) {
-    editTextarea.value.focus();
-    editTextarea.value.setSelectionRange(editTextarea.value.value.length, editTextarea.value.value.length);
-  }
+};
+
+/** Grows the edit box with its text; the CSS caps it at half the screen, and it scrolls beyond that. */
+const fitEditTextarea = (el) => {
+  // Collapsing the box to measure it shortens the chat, and the browser clamps the chat's scroll: it is put back.
+  const chat = messagesContainer.value;
+  const top = chat?.scrollTop;
+  // A scrollbar while measuring would narrow the text and overstate its height.
+  el.style.overflowY = 'hidden';
+  el.style.height = 'auto';
+  el.style.height = `${el.scrollHeight + el.offsetHeight - el.clientHeight}px`;
+  el.style.overflowY = '';
+  if (chat) chat.scrollTop = top;
+};
+
+// The edit box as it mounts: sized to its text and focused, with the caret after the text and in view.
+// A hook on the element itself, so switching the edit between messages focuses the box that appeared.
+const vEditBox = {
+  mounted(el) {
+    fitEditTextarea(el);
+    el.focus();
+    el.setSelectionRange(el.value.length, el.value.length);
+    el.scrollTop = el.scrollHeight;
+  },
 };
 
 const saveEdit = () => {
@@ -884,23 +1301,314 @@ const scrollToBottom = async () => {
 };
 
 watch(() => props.messages, () => {
+  // A message arriving while one is edited does not carry the edit box out of view.
+  if (editingMessageId.value) return;
   scrollToBottom();
 }, { deep: true });
 </script>
 
 <style lang="scss" scoped>
 @import '@/scss/variables.scss';
+@import '@/scss/breakpoints.scss';
 
 .chat-window {
   background: transparent;
+  position: relative;
+}
+
+/* ---------- drag and drop ---------- */
+.drop-overlay {
+  position: absolute; inset: 8px; z-index: 20;
+  display: flex; align-items: center; justify-content: center;
+  border: 2px dashed #0d6efd; border-radius: 16px;
+  background: rgba(255, 255, 255, .88);
+  font-size: 15px; font-weight: 600; color: #0d6efd;
+  /* the overlay must not swallow the drag events it is shown for */
+  pointer-events: none;
+}
+.drop-notice { margin: 0 4px 6px; font-size: 12px; color: #a15c00; }
+.note-tile i { width: 22px; height: 22px; }
+.attach-btn ._icon_attach { width: 22px; height: 22px; background-color: currentColor; }
+
+/* the header's "You" button: the identity the app acts as */
+.acting-as-btn {
+  display: inline-flex;
+  flex: none;
+  flex-direction: column;
+  align-items: center;
+  width: 44px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+  line-height: var(--leading-xs);
+  cursor: pointer;
+
+  &._other { color: var(--color-accent-dark); }
+  &:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; border-radius: var(--radius-xs); }
+}
+
+.acting-as-avatar,
+.composer-avatar {
+  display: inline-flex;
+  flex: none;
+  border-radius: 50%;
+}
+
+.acting-as-avatar { margin-bottom: 4px; }
+
+/* A ring marks an identity that is not the main account. */
+.acting-as-btn._other .acting-as-avatar,
+.composer-avatar._other {
+  box-shadow: 0 0 0 2px var(--color-bg), 0 0 0 4px var(--color-accent);
+}
+
+.composer-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.composer-icon-btn {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+
+  &:hover { background: var(--color-surface); }
+  &:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -2px; }
+}
+
+.composer-field {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  height: 44px;
+  margin: 0;
+  padding: 0 var(--space-4);
+  border-radius: var(--radius-pill);
+  background: var(--color-surface);
+  cursor: text;
+
+  &._identity { padding-left: 6px; }
+  &:focus-within { box-shadow: inset 0 0 0 1px var(--color-accent) !important; }
+
+  input {
+    flex: 1;
+    min-width: 0;
+    border: 0;
+    outline: 0;
+    background: transparent;
+    color: var(--color-text);
+    font-family: inherit;
+    font-size: var(--text-base);
+  }
+}
+
+.composer-send {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--color-accent);
+  color: var(--color-text-on-dark);
+  cursor: pointer;
+
+  &:hover { background: var(--color-accent-dark); }
+  &:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
 }
 
 .chat-header {
   background-color: #ffffff;
 }
 
+/* ---------- a person's dialog (identities design: dialogs) ---------- */
+.peer-header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--color-border);
+
+  // Outside the contacts: the header sits on the surface, like the lists.
+  &._stranger { background-color: var(--color-surface); }
+
+  @include media-breakpoint-up(md) { padding: var(--space-3) var(--space-6); }
+
+  :deep(.ui-back) { width: 44px; height: 44px; margin-left: 0; }
+}
+
+.peer-main {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+}
+
+.peer-profile {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-text);
+  text-align: left;
+  font-family: inherit;
+  cursor: pointer;
+
+  &:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; border-radius: var(--radius-xs); }
+}
+
+.peer-avatar {
+  display: inline-flex;
+  flex: none;
+  width: 40px;
+  height: 40px;
+  overflow: hidden;
+  border-radius: 50%;
+
+  img, :deep(svg) { width: 100%; height: 100%; object-fit: cover; }
+}
+
+.peer-names {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.peer-name-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--text-base);
+  line-height: var(--leading-base);
+  font-weight: var(--weight-semibold);
+}
+
+.peer-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.peer-id {
+  flex: none;
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
+  font-weight: var(--weight-regular);
+  color: var(--color-text-muted);
+}
+
+.peer-met-icon { display: inline-flex; flex: none; color: var(--color-accent); }
+
+.peer-status {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: var(--text-xs);
+  line-height: var(--leading-xs);
+  color: var(--color-text-secondary);
+
+  &._met { color: var(--color-accent); }
+  &._chip-slot { height: 22px; }
+}
+
+// Over the profile button's status line: avatar 40px + gap 10px in.
+.handshake-chip {
+  position: absolute;
+  left: 50px;
+  bottom: 0;
+  display: inline-flex;
+  max-width: calc(100% - 50px);
+  align-items: center;
+  gap: var(--space-1);
+  padding: 3px 6px 3px var(--space-2);
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: var(--color-danger-bg);
+  color: var(--color-danger);
+  font-family: inherit;
+  font-size: var(--text-xs);
+  line-height: var(--leading-xs);
+  font-weight: var(--weight-medium);
+  white-space: nowrap;
+  cursor: pointer;
+
+  &:focus-visible { outline: 2px solid var(--color-danger); outline-offset: 2px; }
+}
+
+.peer-add {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 var(--space-3);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-button);
+  background: var(--color-bg);
+  color: var(--color-text);
+  font-family: inherit;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+
+  &:disabled { opacity: 0.6; cursor: default; }
+  &:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+}
+
+.peer-header .checkpoint-btn { flex: none; padding: 0 var(--space-2); }
+
+.chat-body._peer {
+  display: flex;
+  flex-direction: column;
+  background: linear-gradient(120deg, #2b1f4f 0%, #55295c 55%, #793a4e 100%);
+
+  .chat-spacer { flex: 1 0 0; }
+
+  // Not confirmed in person: a muted, striped backdrop under the notice.
+  &._contact,
+  &._stranger {
+    background:
+      repeating-linear-gradient(135deg, rgba(255, 255, 255, 0.05) 0px, rgba(255, 255, 255, 0.05) 14px, rgba(255, 255, 255, 0) 14px, rgba(255, 255, 255, 0) 28px),
+      linear-gradient(120deg, #352f48 0%, #4f3f58 55%, #634a54 100%);
+  }
+}
+
+.handshake-notice {
+  width: fit-content;
+  max-width: 100%;
+  margin: 0 auto var(--space-2);
+  padding: 6px var(--space-3);
+  border-radius: var(--radius-pill);
+  background: rgba(255, 255, 255, 0.85);
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+  line-height: var(--leading-xs);
+  text-align: center;
+}
+
 .message-bubble {
   position: relative;
+  max-width: 75%;
+  min-width: 150px;
 }
 
 .message-mine {
@@ -922,10 +1630,23 @@ watch(() => props.messages, () => {
   white-space: pre-wrap;
 }
 
+/* Editing keeps the bubble at its widest, so a long text is not squeezed into a column. */
+.message-editing {
+  width: 100%;
+
+  /* The phone layout (below md, as $breakpoint.lt('md')) edits across the whole width. */
+  @include media-breakpoint-down(md) {
+    max-width: none;
+  }
+}
+
 .message-edit textarea {
   resize: none;
   font-size: 0.95rem;
   line-height: 1.4;
+  max-height: 50vh;
+  /* the visible height, where the on-screen keyboard takes part of the screen */
+  max-height: 50dvh;
 }
 
 .message-time {
@@ -1063,14 +1784,13 @@ watch(() => props.messages, () => {
   &:hover {
     background: rgba(0, 0, 0, 0.06);
   }
-
-  i {
-    font-size: 1rem;
-  }
 }
 
 .chat-footer {
+  padding: var(--space-2) var(--space-3) calc(var(--space-3) + env(safe-area-inset-bottom));
   background-color: #ffffff;
+
+  @include media-breakpoint-up(md) { padding: var(--space-3) var(--space-6); }
 }
 
 /* Custom scrollbar for better appearance */
@@ -1087,70 +1807,6 @@ watch(() => props.messages, () => {
   border-radius: 3px;
 }
 
-._toggler {
-  border: none;
-  padding: 0.75rem 1rem;
-  cursor: pointer;
-
-  div {
-    width: 22px;
-    height: 20px;
-    position: relative;
-    transform: rotate(0deg);
-    transition: 0.5s ease-in-out;
-    cursor: pointer;
-
-    span {
-      display: block;
-      position: absolute;
-      height: 3px;
-      width: 100%;
-      background: $dark;
-      border-radius: 2px;
-      opacity: 1;
-      left: 0;
-      transform: rotate(0deg);
-      transition: 0.25s ease-in-out;
-
-      &:nth-child(1) {
-        top: 0px;
-      }
-
-      &:nth-child(2),
-      &:nth-child(3) {
-        top: 8px;
-      }
-
-      &:nth-child(4) {
-        top: 16px;
-      }
-    }
-
-    &._open {
-      span {
-        &:nth-child(1) {
-          top: 8px;
-          width: 0%;
-          left: 50%;
-        }
-
-        &:nth-child(2) {
-          transform: rotate(45deg);
-        }
-
-        &:nth-child(3) {
-          transform: rotate(-45deg);
-        }
-
-        &:nth-child(4) {
-          top: 16px;
-          width: 0%;
-          left: 50%;
-        }
-      }
-    }
-  }
-}
 
 /* ---------- design board: quotes (§1.2) ---------- */
 .msg-quote {
@@ -1212,27 +1868,60 @@ watch(() => props.messages, () => {
 .message-unplaced { opacity: .72; }
 .msg-unplaced-note { margin-top: 2px; font-size: 10px; line-height: 1.3; color: #9a9c9d; }
 .msg-checkpoint {
-  display: block;
-  border: 1px dashed #8e2b77;
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  border: 1px dashed var(--color-accent);
   background: rgba(142, 43, 119, .06);
-  color: #8e2b77;
+  color: var(--color-accent);
   border-radius: 10px;
   font-size: 12px;
   padding: 4px 10px;
   margin: 2px 0;
+
+  i { flex-shrink: 0; width: 14px; height: 14px; background-color: currentColor; }
+}
+/* the header's "sign a checkpoint" pill */
+.checkpoint-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: 32px;
+  padding: 0 var(--space-3);
+  border: none;
+  border-radius: var(--radius-pill);
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+
+  i { width: 16px; height: 16px; background-color: currentColor; }
+  &:hover { background: var(--color-border); }
+  &:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+  &:disabled { opacity: .4; pointer-events: none; }
 }
 
 .context-menu-danger { color: #dc3545; }
 
-
 /* ---------- §1.5 / §2.1 files ---------- */
 .msg-file { display: flex; align-items: center; gap: 8px; background: rgba(36, 24, 36, .06); border-radius: 9px; padding: 6px 8px; margin-bottom: 6px; }
 .msg-file-icon { font-size: 18px; flex-shrink: 0; }
-.msg-file-body { min-width: 0; flex-grow: 1; }
+.msg-file-body { min-width: 0; flex-grow: 1; cursor: pointer; }
+.msg-file-body:focus-visible { outline: 2px solid #8e2b77; outline-offset: 2px; border-radius: 3px; }
 .msg-file-name { font-size: 12px; font-weight: 600; color: #241824; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .msg-file-meta { font-size: 10px; color: #6b6875; }
+.msg-file-state-marker { display: inline-flex; align-items: center; justify-content: center; vertical-align: middle; width: 14px; height: 14px; margin-left: 4px; border-radius: 50%; background: rgba(23, 22, 26, .72); }
+.msg-file-state-marker i { width: 10px; height: 10px; background-color: #fff; }
 .msg-file-err { color: #dc3545; }
 .msg-file-action { border: none; background: #241824; color: #fff; border-radius: 999px; width: 26px; height: 26px; font-size: 13px; line-height: 1; flex-shrink: 0; }
+.msg-audio-toggle { display: inline-flex; align-items: center; justify-content: center; padding: 0; }
+.msg-audio-icon { width: 14px; height: 14px; fill: currentColor; display: block; }
+.msg-audio-player { display: flex; align-items: center; gap: 8px; width: 260px; max-width: 100%; margin-top: 6px; }
+.msg-audio-seek { flex: 1; min-width: 0; height: 24px; accent-color: #8e2b77; cursor: pointer; }
+.msg-audio-time { font-size: 12px; color: #6c5a6c; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.msg-audio-note { font-size: 12px; color: #6c5a6c; margin-top: 4px; }
 .msg-file-spinner { width: 16px; height: 16px; border: 2px solid rgba(36,24,36,.2); border-top-color: #8e2b77; border-radius: 50%; flex-shrink: 0; animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
@@ -1318,78 +2007,6 @@ watch(() => props.messages, () => {
   color: #fff;
 }
 
-/* ---------- carousel ---------- */
-.lightbox {
-  position: fixed;
-  inset: 0;
-  z-index: 1080;
-  background: rgba(23, 22, 26, .92);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 10px;
-  padding: 16px;
-}
-.lightbox-bar {
-  position: absolute;
-  top: 0; left: 0; right: 0;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 12px 16px;
-  color: #fff;
-}
-.lightbox-count { font-size: 13px; font-weight: 500; }
-.lightbox-close { background: none; border: none; color: #fff; font-size: 20px; line-height: 1; }
-.lightbox-frame {
-  position: relative;
-  max-width: min(92vw, 1100px);
-  max-height: 74vh;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-.lightbox-frame img { max-width: 100%; max-height: 74vh; object-fit: contain; display: block; }
-.lightbox-frame img._blur { filter: blur(8px); }
-.lightbox-nav {
-  position: absolute;
-  top: 50%;
-  transform: translateY(-50%);
-  background: rgba(255, 255, 255, .12);
-  border: none;
-  color: #fff;
-  font-size: 28px;
-  line-height: 1;
-  width: 44px;
-  height: 44px;
-  border-radius: 50%;
-}
-.lightbox-nav._prev { left: 12px; }
-.lightbox-nav._next { right: 12px; }
-.lightbox-caption { color: #fff; font-size: 13px; max-width: min(92vw, 1100px); text-align: center; }
-.lightbox-strip {
-  display: flex;
-  gap: 6px;
-  max-width: min(92vw, 1100px);
-  overflow-x: auto;
-  padding: 2px;
-}
-.lightbox-thumb { flex-shrink: 0; }
-.lightbox-thumb {
-  width: 46px; height: 46px;
-  padding: 0;
-  border: 1.5px solid transparent;
-  border-radius: 8px;
-  overflow: hidden;
-  background: rgba(255, 255, 255, .12);
-}
-.lightbox-thumb._active { border-color: #8e2b77; }
-/* a frame still on its way reads as dimmed, so the strip doubles as a
-   "which of these are here" indicator */
-.lightbox-thumb._pending { opacity: .5; }
-.lightbox-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
-
 /* ---------- §2.4 availability ---------- */
 .msg-availability { margin: -2px 0 6px; display: flex; flex-direction: column; gap: 6px; }
 .msg-chunks { display: flex; gap: 3px; }
@@ -1455,6 +2072,26 @@ watch(() => props.messages, () => {
   margin-top: 5px;
 }
 .msg-video-load-fill { height: 100%; background: #8e2b77; transition: width .3s ease; }
+.msg-media-state {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(23, 22, 26, .72);
+  flex-shrink: 0;
+
+  i { width: 16px; height: 16px; background-color: #fff; }
+}
+.msg-media-state {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 1;
+}
 .msg-video-duration {
   position: absolute;
   right: 6px;

@@ -5,6 +5,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { _setStorageForTests as setOutboxStorage, _setLeaderForTests, pendingEntries, stopDrainLoop } from '@/lib/data/outbox';
 import { _setAcceptedSnapshotStorageForTests } from '@/lib/data/acceptedSnapshot';
+import { _setIntentStorageForTests } from '@/lib/data/intents';
 
 const makeMemoryStore = () => {
 	const map = new Map<string, string>();
@@ -32,6 +33,7 @@ vi.mock('@lo-fi/local-vault', () => ({
 		if (addNewVault) {
 			const id = `vault-${vaults.size + 1}`;
 			vaults.set(id, makeVault(id));
+			await rawStore.set(`local-vault-${id}`, { accountID: `account-${id}`, data: 'sealed' });
 			return vaults.get(id);
 		}
 		return vaults.get(vaultID as string);
@@ -92,10 +94,10 @@ vi.mock('@/api/client', async () => {
 });
 
 const { EncryptionManagerPQ } = await import('@/libs/EncryptionManagerPQ');
-const { drainPendingWrites } = await import('@/lib/data/ingest');
+const { drainPendingWrites, resumePendingWrites } = await import('@/lib/data/ingest');
 
 interface TestManager {
-	createUserVault(opts: { name: string }): Promise<unknown>;
+	createUserVault(opts: { name: string; lock?: 'prf' | 'legacy' }): Promise<unknown>;
 	getLocalUserCards(): Promise<Array<{ name: string; user_hash: string }>>;
 	updateUserStorage(p: { name?: string; notes?: string; avatarUuid?: string | null }): Promise<{ pending: boolean }>;
 	pushCurrentUserCard(): Promise<string>;
@@ -118,6 +120,7 @@ beforeEach(() => {
 	};
 	setOutboxStorage(makeMemoryStore());
 	_setAcceptedSnapshotStorageForTests(makeMemoryStore());
+	_setIntentStorageForTests(makeMemoryStore());
 	_setLeaderForTests(true);
 });
 
@@ -129,7 +132,7 @@ afterEach(() => {
 const createAccount = async () => {
 	EncryptionManagerPQ.instance = null;
 	const em = EncryptionManagerPQ.getInstance() as unknown as TestManager;
-	await em.createUserVault({ name: 'Tester' });
+	await em.createUserVault({ name: 'Tester', lock: 'legacy' });
 	await settle();
 	const userHash = (await em.getLocalUserCards())[0].user_hash;
 	sent = [];
@@ -163,7 +166,7 @@ describe('saving the profile with no connection', () => {
 		serverCards = new Set([userHash]);
 		// The signing key is the vault's; the manager hands it to the drain on login.
 		const signSkey = (vaults.values().next().value as ReturnType<typeof makeVault>);
-		drainPendingWrites(userHash, (await signSkey.get('sign_skey')) as Uint8Array);
+		resumePendingWrites(userHash, (await signSkey.get('sign_skey')) as Uint8Array);
 		await vi.waitFor(() => expect(sent.filter((m) => m.syncMetadata.relation === 'user_cards')).toHaveLength(1));
 		await vi.waitFor(async () => expect(await pendingEntries(userHash)).toHaveLength(0));
 	});
