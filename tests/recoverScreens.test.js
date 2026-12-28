@@ -198,8 +198,8 @@ describe('the progress screen', () => {
 				nodeSet: { threshold: 2, nodes: [] },
 			},
 			nodes: [
-				{ node: { id: 'n_a', url: 'https://a.example/recovery/node' }, state: 'released' },
-				{ node: { id: 'n_b', url: 'https://b.example/recovery/node' }, state: 'failed', detail: 'it does not answer' },
+				{ node: { id: 'n_a', urls: ['https://a.example/recovery/node'] }, state: 'released' },
+				{ node: { id: 'n_b', urls: ['https://b.example/recovery/node'] }, state: 'failed', detail: 'it does not answer' },
 			],
 			nodeShares: 1,
 		});

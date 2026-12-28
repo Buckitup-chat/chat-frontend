@@ -32,7 +32,7 @@ import { shamirSplit } from '@/lib/shamir';
 import type { BackupContents } from '@/lib/backupContents';
 import { deliveryRecord, deliveryTag, splitFriendsHalf } from './shareSplit';
 import type { BackupSettings } from './backupPlan';
-import type { NodeRef } from './nodeClient';
+import { nodeEntry, type NodeRef } from './nodeSet';
 import type { Fee, ShareInput } from './gateway';
 
 export type RunStep = 'prepared' | 'published' | 'submitted' | 'registered' | 'done' | 'discarded';
@@ -195,10 +195,10 @@ export interface RunInput {
 	reshareOf?: ReshareOf;
 }
 
-/** The node set as a share names it: the threshold and each node as `<id>@<url>`. */
+/** The node set as a share names it: the threshold and each node as `<id>@<url_1> <url_2> …`. */
 export const nodeSetOf = (threshold: number, nodes: readonly NodeRef[]): { threshold: number; nodes: string[] } => ({
 	threshold,
-	nodes: nodes.map((n) => `${n.id}@${n.url}`),
+	nodes: nodes.map(nodeEntry),
 });
 
 /** Step 1: S, its halves, both splits — everything later steps send, decided once. */

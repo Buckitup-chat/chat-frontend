@@ -3,6 +3,7 @@
 // in the nodes it knows, already checked by nodeClient.verifyDescriptor, and
 // gets back what can be offered, why the rest cannot, and the default set.
 import type { NodeDescriptor } from './nodeClient';
+import { gatewayOf } from './nodeSet';
 import { MAX_DEFAULT_NODES, MIN_NODE_OPERATORS, majority } from './backupPlan';
 
 /**
@@ -54,9 +55,33 @@ export const dominantOperator = (nodes: readonly KnownNode[], threshold: number,
 	return null;
 };
 
+/** The gateways `node` is reached through, or none when it has an address of its own. */
+const gatewaysOf = (node: KnownNode): string[] => {
+	const gateways = node.descriptor.urls.map(gatewayOf);
+	return gateways.includes(null) ? [] : [...new Set(gateways as string[])];
+};
+
+/**
+ * The gateways that alone cut the node threshold (pq_recovery_node_gateway
+ * § Choosing gateways): without one, fewer than `threshold` nodes are
+ * reachable. `only` are the nodes it alone carries. Each gateway host counts
+ * as an operator of its own until the client knows whose it is.
+ */
+export const gatewayCuts = (nodes: readonly KnownNode[], threshold: number): { gateway: string; only: string[]; reachable: number }[] => {
+	const carriedAlone = new Map<string, string[]>();
+	for (const n of nodes) {
+		const [gateway, ...others] = gatewaysOf(n);
+		if (gateway && !others.length) carriedAlone.set(gateway, [...(carriedAlone.get(gateway) ?? []), n.descriptor.id]);
+	}
+	return [...carriedAlone]
+		.map(([gateway, only]) => ({ gateway, only, reachable: nodes.length - only.length }))
+		.filter(({ reachable }) => reachable < threshold);
+};
+
 export type SetProblem =
 	| { kind: 'too_few_operators'; have: number; need: number }
 	| { kind: 'dominant_operator'; operator: string }
+	| { kind: 'gateway_cut'; gateway: string; only: string[]; reachable: number; need: number }
 	| { kind: 'refused_node'; nodeId: string; reason: NodeRefusal; guardian: string | null }
 	| { kind: 'threshold'; threshold: number; nodes: number };
 
@@ -73,14 +98,17 @@ export const setProblems = (nodes: readonly KnownNode[], threshold: number, guar
 	if (!Number.isInteger(threshold) || threshold < 2 || threshold >= nodes.length) out.push({ kind: 'threshold', threshold, nodes: nodes.length });
 	const dominant = dominantOperator(nodes, threshold, buckitup);
 	if (dominant) out.push({ kind: 'dominant_operator', operator: dominant });
+	for (const cut of gatewayCuts(nodes, threshold)) out.push({ kind: 'gateway_cut', ...cut, need: threshold });
 	return out;
 };
 
 /**
  * The suggested set: the nodes that can be offered for these guardians, one
  * per operator — so no operator dominates by construction and BuckitUp gives
- * at most one — up to five, the threshold a majority. The newest descriptor
- * wins among one operator's nodes. Short of three operators, it says how many
+ * at most one — up to five, the threshold a majority. Nodes whose gateways
+ * the set does not lean on yet come first, then the newest descriptor among
+ * one operator's nodes; a smaller set is suggested when the larger would let
+ * one gateway cut the threshold. Short of three operators, it says how many
  * more the owner has to add.
  */
 export const defaultNodeSet = (
@@ -88,17 +116,28 @@ export const defaultNodeSet = (
 	guardians: readonly string[],
 	buckitup: readonly string[] = BUCKITUP_OPERATOR_ACCOUNTS,
 ): { nodes: KnownNode[]; threshold: number; missingOperators: number } => {
-	const perOperator = new Map<string, KnownNode>();
-	for (const n of known) {
-		if (refusalOf(n, guardians, buckitup)) continue;
-		const op = operatorOf(n.descriptor.operator, buckitup);
-		const prev = perOperator.get(op);
-		if (!prev || n.descriptor.issued_at > prev.descriptor.issued_at) perOperator.set(op, n);
-	}
+	const offered = known.filter((n) => !refusalOf(n, guardians, buckitup));
+	const operator = (n: KnownNode) => operatorOf(n.descriptor.operator, buckitup);
 	// BuckitUp's node first when there is one: it is the one most likely to stay up.
-	const nodes = [...perOperator.entries()]
-		.sort(([a], [b]) => (a === BUCKITUP ? -1 : b === BUCKITUP ? 1 : 0))
-		.map(([, n]) => n)
-		.slice(0, MAX_DEFAULT_NODES);
+	const operators = [...new Set(offered.map(operator))].sort((a, b) => Number(b === BUCKITUP) - Number(a === BUCKITUP));
+	const picked: KnownNode[] = [];
+	const used = new Set<string>();
+	/** How much of what reaches `n` the picked nodes already lean on: 0 for an address of its own. */
+	const shared = (n: KnownNode) => {
+		const gateways = gatewaysOf(n);
+		return gateways.length ? gateways.filter((g) => used.has(g)).length / gateways.length : 0;
+	};
+	const better = (a: KnownNode, b: KnownNode) => shared(a) - shared(b) || b.descriptor.issued_at - a.descriptor.issued_at;
+	while (picked.length < MAX_DEFAULT_NODES && operators.length) {
+		const best = operators.map((op) => offered.filter((n) => operator(n) === op).sort(better)[0]);
+		// The first of the least shared; BuckitUp's stays first, nothing being shared yet.
+		const next = best.reduce((a, b) => (shared(b) < shared(a) ? b : a));
+		operators.splice(best.indexOf(next), 1);
+		picked.push(next);
+		gatewaysOf(next).forEach((g) => used.add(g));
+	}
+	const sizes = Array.from({ length: Math.max(0, picked.length - MIN_NODE_OPERATORS + 1) }, (_, i) => picked.length - i);
+	const size = sizes.find((n) => !gatewayCuts(picked.slice(0, n), majority(n)).length) ?? picked.length;
+	const nodes = picked.slice(0, size);
 	return { nodes, threshold: majority(nodes.length), missingOperators: Math.max(0, MIN_NODE_OPERATORS - nodes.length) };
 };

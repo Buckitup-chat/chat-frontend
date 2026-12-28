@@ -194,6 +194,20 @@ describe('Nodes', () => {
 		expect(draft.settings.value.nodeThreshold).toBe(2);
 	});
 
+	it('refuses a set one gateway cuts below the threshold, and says which gateway to add to or replace', async () => {
+		const behind = (operator, gateway) => {
+			const n = node({ operator });
+			return { ...n, descriptor: { ...n.descriptor, urls: [`https://${gateway}/recovery/via/${n.descriptor.id}`] } };
+		};
+		const [a, b, c] = [behind(hash('x'), 'gw1.example.org'), behind(hash('y'), 'gw1.example.org'), node({ operator: hash('z') })];
+		setup({ nodes: [a, b, c] });
+		const w = render(Screen_Nodes);
+		expect(w.findAll('[data-test="node-row"]')[0].text()).toContain('via gw1.example.org');
+		expect(at(w, 'node-problem').text()).toContain('2 of these nodes can be reached only through the gateway gw1.example.org. If it stops, 1 can be reached and 2 are needed.');
+		expect(at(w, 'node-problem').text()).toContain('replace it with a node that does not depend on this gateway');
+		expect(at(render(Screen_Guardians), 'next').attributes('disabled')).toBeDefined();
+	});
+
 	it('an offline node cannot be clicked into the set', async () => {
 		const offline = node({ operator: hash('y'), online: false });
 		setup({ nodes: [...threeOperators(), offline] });

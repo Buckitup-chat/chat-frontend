@@ -60,7 +60,7 @@ const eciesTo = async (recipientPublicKey: Uint8Array, plaintext: string): Promi
 export const makeWorld = ({ firstMessage = 0 } = {}) => {
 	const clock = { now: 1_800_000_000 };
 	const owner = new Wallet('0x' + '77'.repeat(32));
-	const nodes = ['a', 'b', 'c'].map((c) => ({ id: 'n_' + c.repeat(32), url: `https://${c}.nodes.example/recovery/node` }));
+	const nodes = ['a', 'b', 'c'].map((c) => ({ id: 'n_' + c.repeat(32), urls: [`https://${c}.nodes.example/recovery/node`] }));
 	const guardianHashes = ['1', '2', '3'].map(hashOf);
 	const guardianKeys = [1, 2, 3].map((n) => metaKeysOf(new Uint8Array(32).fill(n)));
 	const run: BackupRun = {
@@ -200,8 +200,8 @@ export const makeWorld = ({ firstMessage = 0 } = {}) => {
 	const nodeCalls: { node: string; recipient: string }[] = [];
 	const nodeVersion = new Map<string, number>(nodes.map((n) => [n.id, 1]));
 	const nodeFetch = (async (url: string, init?: Parameters<typeof fetch>[1]) => {
-		const node = nodes.find((n) => url.startsWith(n.url))!;
-		const path = url.slice(node.url.length);
+		const node = nodes.find((n) => url.startsWith(n.urls[0]))!;
+		const path = url.slice(node.urls[0].length);
 		const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 		if (path === '/health') return json(200, { nodeId: node.id });
 		const m = /^\/shares\/(0x[0-9a-f]{64})\/release$/.exec(path);

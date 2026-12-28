@@ -14,7 +14,7 @@ import {
 	spendingKeyOf,
 	type CheckedReply,
 } from '@/lib/recovery/guardianInvite';
-import { NodeSetError, checkNodeSet, nodeSetHash, parseNodeEntry } from '@/lib/recovery/nodeSet';
+import { NodeSetError, checkNodeSet, nodeSetHash, nodeEntry, parseNodeEntry } from '@/lib/recovery/nodeSet';
 import { bytesToHex } from '@noble/hashes/utils';
 import { generateStealthAddress } from 'backitup-secret-recovery-sdk/lib/keys/stealth';
 
@@ -125,6 +125,17 @@ describe('a node set', () => {
 		expect(bytesToHex(nodeSetHash({ threshold: 3, nodes }))).not.toBe(h);
 	});
 
+	it('names every URL of a node, in its order, and hashes them all', () => {
+		const id = 'n_' + '0'.repeat(32);
+		const urls = [`https://gw1.example/recovery/via/${id}`, 'https://gw2.example/x'];
+		const entry = `${id}@${urls[0]} ${urls[1]}`;
+		expect(nodeEntry({ id, urls })).toBe(entry);
+		expect(parseNodeEntry(entry)).toEqual({ id, urls });
+		const hashOf = (first: string) => bytesToHex(nodeSetHash({ threshold: 2, nodes: [first, nodes[1], nodes[2]] }));
+		expect(hashOf(entry)).not.toBe(hashOf(nodeEntry({ id, urls: [urls[0]] })));
+		expect(hashOf(entry)).not.toBe(hashOf(nodeEntry({ id, urls: [...urls].reverse() })));
+	});
+
 	it('refuses a threshold below 2 or above its size, a repeated node, and more than 16 nodes', () => {
 		expect(() => checkNodeSet({ threshold: 1, nodes })).toThrow(NodeSetError);
 		expect(() => checkNodeSet({ threshold: 4, nodes })).toThrow(NodeSetError);
@@ -143,6 +154,10 @@ describe('a node set', () => {
 			// Not the canonical serialization of the URL: case, whitespace, a missing slash, a backslash.
 			`n_${'0'.repeat(32)}@HTTPS://A.EXAMPLE/x`,
 			`n_${'0'.repeat(32)}@ https://a.example/x`,
+			// Several URLs: one space between two, none after the last, each a URL of its own.
+			`n_${'0'.repeat(32)}@https://a.example/x  https://b.example/x`,
+			`n_${'0'.repeat(32)}@https://a.example/x `,
+			`n_${'0'.repeat(32)}@https://a.example/x http://b.example/x`,
 			`n_${'0'.repeat(32)}@https://a.example`,
 			`n_${'0'.repeat(32)}@https:a.example/x`,
 			`n_${'0'.repeat(32)}@https://a.example\\x`,
@@ -152,8 +167,8 @@ describe('a node set', () => {
 		]) {
 			expect(() => parseNodeEntry(bad)).toThrow(NodeSetError);
 		}
-		expect(parseNodeEntry(nodes[0])).toEqual({ id: 'n_' + '0'.repeat(32), url: 'https://a.example/recovery/node' });
-		expect(parseNodeEntry(`n_${'0'.repeat(32)}@https://a.example/@x`).url).toBe('https://a.example/@x');
+		expect(parseNodeEntry(nodes[0])).toEqual({ id: 'n_' + '0'.repeat(32), urls: ['https://a.example/recovery/node'] });
+		expect(parseNodeEntry(`n_${'0'.repeat(32)}@https://a.example/@x`).urls).toEqual(['https://a.example/@x']);
 		// The hash writes each entry's length in two bytes; a longer one would hash as another.
 		expect(() => parseNodeEntry(`n_${'0'.repeat(32)}@https://a.example/${'x'.repeat(0x10000)}`)).toThrow(/length field/);
 	});

@@ -276,9 +276,18 @@ paying their own gas with the address's balance shown.
     same rules as anyone's; until sets are published, the client build
     carries BuckitUp's set and every other account counts alone;
   - it refuses a node whose operator includes any guardian of the same secret;
-  - it suggests a spare.
+  - it refuses a set in which one gateway carries so many nodes alone that
+    those left would not reach the threshold (`pq_recovery_node_gateway`
+    § Choosing gateways), and names the gateway; each gateway host is an
+    operator of its own until sets are published;
+  - it suggests a spare, and nodes whose gateways differ.
 - The node set, default or chosen, travels with every share as `node_set`,
-  since a recovering device has no other way to learn it.
+  since a recovering device has no other way to learn it: `<id>@<url_1>
+  <url_2> …`. The URLs are hints. A recovering device asks any that answers for
+  the node's descriptor and goes on with its current URLs.
+- A deposit is encrypted to the node's key. Deposits, releases and holding
+  checks go through the node's next URL when one does not reach it, each time
+  as a new request with a new nonce.
 
 The run follows `pq_recovery_shares` § Issuing: split S into halves and the
 friends' half into shares with the spares, seal the vault with the split inside

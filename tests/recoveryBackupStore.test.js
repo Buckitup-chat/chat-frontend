@@ -35,7 +35,7 @@ const { defaultSettings } = await import('@/lib/recovery/backupPlan');
 const node = (tag, operator) => {
 	const id = 'n_' + tag.repeat(32);
 	return {
-		descriptor: { id, url: `https://node${tag}.example.org/recovery/node`, chain: 'eip155:11155111', contract: '0x', operator, issued_at: 1, node_pubkey: '', node_sig: '', operator_sig: 's' },
+		descriptor: { id, urls: [`https://node${tag}.example.org/recovery/node`], chain: 'eip155:11155111', contract: '0x', operator, issued_at: 1, node_pubkey: '', node_sig: '', operator_sig: 's' },
 		online: true,
 	};
 };
@@ -69,7 +69,7 @@ const savedRun = (over = {}) => ({
 	owner: '0x' + '2'.repeat(40),
 	guardians,
 	settings: defaultSettings(3, 3),
-	nodes: nodes.map((n) => ({ id: n.descriptor.id, url: n.descriptor.url })),
+	nodes: nodes.map((n) => ({ id: n.descriptor.id, urls: n.descriptor.urls })),
 	step: 'prepared',
 	wrapKey: '00'.repeat(32),
 	shares: [],
@@ -108,7 +108,7 @@ describe('starting a backup', () => {
 		const store = useRecoveryBackupStore();
 		await store.start(input());
 		expect(slots.recovery_backup.run).toMatchObject({ step: 'prepared', fee: { kind: 'relayer' }, alerts: { channels: ['app', 'telegram'], skipped: false } });
-		expect(slots.recovery_backup.run.nodes).toEqual(nodes.map((n) => ({ id: n.descriptor.id, url: n.descriptor.url })));
+		expect(slots.recovery_backup.run.nodes).toEqual(nodes.map((n) => ({ id: n.descriptor.id, urls: n.descriptor.urls })));
 		expect(store.run.runId).toBe(slots.recovery_backup.run.runId);
 		expect(store.running).toBe(true);
 		await expect(store.start(input())).rejects.toThrow('A backup is already being created.');

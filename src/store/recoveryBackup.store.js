@@ -636,7 +636,7 @@ export const useRecoveryBackupStore = defineStore('recoveryBackup', () => {
 		const policy = (p) => !resharing || (p.field !== 'delaySec' && p.field !== 'windowSec');
 		const problems = [
 			...settingsProblems(settings, guardians.length, chosen.length).filter(policy).map((p) => `${p.field}: ${p.reason}`),
-			...setProblems(chosen, settings.nodeThreshold, guardians.map((g) => g.userHash)).map((p) => p.kind),
+			...setProblems(chosen, settings.nodeThreshold, guardians.map((g) => g.userHash)).map((p) => (p.kind === 'gateway_cut' ? `${p.kind}: ${p.gateway}` : p.kind)),
 		];
 		if (problems.length) throw new Error(`This backup cannot be created as set up (${problems.join(', ')}).`);
 		const owner = await ownerAddress();
@@ -658,7 +658,7 @@ export const useRecoveryBackupStore = defineStore('recoveryBackup', () => {
 					owner,
 					guardians,
 					settings: { ...settings, ...policy },
-					nodes: chosen.map((n) => ({ id: n.descriptor.id, url: n.descriptor.url })),
+					nodes: chosen.map((n) => ({ id: n.descriptor.id, urls: n.descriptor.urls })),
 					device: deviceLabel(),
 					now: nowSec(),
 				}),

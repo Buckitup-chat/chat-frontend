@@ -67,7 +67,7 @@ describe('the health line', () => {
 const node = (id: string, operator: string, over: Partial<NodeDescriptor> = {}, online = true): KnownNode => ({
 	descriptor: {
 		id,
-		url: `https://${id}.example/recovery/node`,
+		urls: [`https://${id}.example/recovery/node`],
 		chain: 'eip155:11155111',
 		contract: '0xd9ffd20f2db9c774b9f0237c4837f52dcbd937a7',
 		operator,
@@ -144,6 +144,39 @@ describe('choosing nodes', () => {
 		expect(threshold).toBe(3);
 		expect(missingOperators).toBe(0);
 		expect(setProblems(nodes, threshold, [U('9')], BU)).toEqual([]);
+	});
+
+	const via = (id: string, ...gateways: string[]) => ({ urls: gateways.map((g) => `https://${g}.example/recovery/via/${id}`) });
+
+	it('refuses a set one gateway operator cuts below the threshold, and names the gateway', () => {
+		const set = [node('n1', U('1'), via('n1', 'gw1')), node('n2', U('2'), via('n2', 'gw1')), node('n3', U('3'))];
+		expect(setProblems(set, 2, [], BU)).toEqual([{ kind: 'gateway_cut', gateway: 'gw1.example', only: ['n1', 'n2'], reachable: 1, need: 2 }]);
+		// A second gateway for one of them, another gateway, or an address of its own: any one of these is enough.
+		for (const n2 of [via('n2', 'gw1', 'gw2'), via('n2', 'gw2'), { urls: [...via('n2', 'gw1').urls, 'https://n2.example/recovery/node'] }]) {
+			expect(setProblems([set[0], node('n2', U('2'), n2), set[2]], 2, [], BU)).toEqual([]);
+		}
+	});
+
+	it('counts one gateway host once, whatever its port or its URLs', () => {
+		const twoPorts = (id: string) => ({ urls: [`https://gw1.example/recovery/via/${id}`, `https://gw1.example:8443/recovery/via/${id}`] });
+		const set = [node('n1', U('1'), twoPorts('n1')), node('n2', U('2'), twoPorts('n2')), node('n3', U('3'))];
+		expect(setProblems(set, 2, [], BU)).toMatchObject([{ kind: 'gateway_cut', gateway: 'gw1.example' }]);
+	});
+
+	it('suggests nodes whose gateways differ, and a smaller set rather than one a gateway cuts', () => {
+		const apart = defaultNodeSet(
+			[node('a', U('1'), via('a', 'gw1')), node('b1', U('2'), { ...via('b1', 'gw1'), issued_at: 9 }), node('b2', U('2'), via('b2', 'gw2')), node('c', U('3'))],
+			[],
+			BU,
+		);
+		expect(apart.nodes.map((n) => n.descriptor.id)).toEqual(['a', 'b2', 'c']);
+		expect(setProblems(apart.nodes, apart.threshold, [], BU)).toEqual([]);
+
+		// Five would need three without gw1, and only two are.
+		const five = ['a', 'b', 'c'].map((id, i) => node(id, U(String(i + 1)), via(id, 'gw1'))).concat(node('d', U('4')), node('e', U('5')));
+		const smaller = defaultNodeSet(five, [], BU);
+		expect(smaller.nodes.map((n) => n.descriptor.id)).toEqual(['a', 'd', 'e']);
+		expect(setProblems(smaller.nodes, smaller.threshold, [], BU)).toEqual([]);
 	});
 
 	it('says how many operators are missing', () => {

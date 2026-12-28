@@ -17,7 +17,7 @@ const ID = '0x' + 'ab'.repeat(32);
 const ME = 'u_' + 'g'.repeat(128);
 const OWNER = 'u_' + 'o'.repeat(128);
 const guardians = [1, 2, 3].map((n) => ({ userHash: 'u_' + String(n).repeat(128), metaAddress: metaKeysOf(new Uint8Array(32).fill(n)).metaAddress }));
-const nodes = ['a', 'b', 'c'].map((c) => ({ id: 'n_' + c.repeat(32), url: `https://${c}.example/recovery/node` }));
+const nodes = ['a', 'b', 'c'].map((c) => ({ id: 'n_' + c.repeat(32), urls: [`https://${c}.example/recovery/node`] }));
 const run = { ...prepareRun({ deployment: NS, owner: '0x' + '77'.repeat(20), guardians, settings: defaultSettings(3, 3), nodes, device: 'd', now: 1 }), version: 1 };
 const { kind: _kind, ...share } = sharePartOf(run, 0, `${NS}/${ID}`, 1);
 const KEY = holdingKey(OWNER, share);

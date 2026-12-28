@@ -6,7 +6,10 @@ import { describe, it, expect } from 'vitest';
 import { SigningKey, computeAddress, verifyMessage } from 'ethers';
 import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
 import * as secp from '@noble/secp256k1';
-import { bytesToHex, hexToBytes } from '@noble/hashes/utils';
+import { hmac } from '@noble/hashes/hmac';
+import { sha256 } from '@noble/hashes/sha256';
+import { sha3_256 } from '@noble/hashes/sha3';
+import { bytesToHex, concatBytes, hexToBytes } from '@noble/hashes/utils';
 import { toBase64 } from '@buckitup/pq-client/signature';
 import type { VerifiedCard } from '@buckitup/pq-client/verifyCard';
 import {
@@ -21,12 +24,16 @@ import {
 	newerDescriptor,
 	nodeIdOf,
 	nodeIsUp,
+	currentNode,
 	openRelease,
+	sealShare,
 	releaseMessage,
 	requestRelease,
 	verifyDescriptor,
 	type NodeDescriptor,
 } from '@/lib/recovery/nodeClient';
+
+secp.etc.hmacSha256Sync = (k, ...m) => hmac(sha256, k, concatBytes(...m));
 
 const NODE_PRIV = '0x' + '07'.repeat(32);
 const RECIPIENT_PRIV = '0x' + '09'.repeat(32);
@@ -46,7 +53,7 @@ const operator: VerifiedCard = { userHash: 'u_' + 'a'.repeat(128), signPkeyB64: 
 
 const unsigned = {
 	id: NODE_ID,
-	url: URL_,
+	urls: [URL_],
 	chain: 'eip155:11155111',
 	contract: '0xd9ffd20f2db9c774b9f0237c4837f52dcbd937a7',
 	operator: operator.userHash,
@@ -59,8 +66,7 @@ const ENDORSED: NodeDescriptor = {
 	node_sig: NODE_SIG,
 	operator_sig: toBase64(ml_dsa87.sign(descriptorBytes(unsigned), operatorKeys.secretKey)),
 };
-const verify = (d: unknown, { card = operator as VerifiedCard | null, url = URL_, dep = deployment, id = undefined as string | undefined } = {}) =>
-	verifyDescriptor(d, { url, deployment: dep, id }, card);
+const verify = (d: unknown, { card = operator as VerifiedCard | null, url = URL_, dep = deployment } = {}) => verifyDescriptor(d, { url, deployment: dep }, card);
 
 describe('the node id and descriptor', () => {
 	it('derive as the SDK derives them', () => {
@@ -93,8 +99,6 @@ describe('the node id and descriptor', () => {
 	});
 
 	it('is refused when another node serves it, or it names another deployment', () => {
-		expect(verify(ENDORSED, { id: NODE_ID })).toMatchObject({ ok: true });
-		expect(verify(ENDORSED, { id: OTHER_ID })).toMatchObject({ reason: 'wrong_node' });
 		expect(verify(ENDORSED, { url: 'https://other.example/recovery/node' })).toMatchObject({ reason: 'wrong_node' });
 		expect(verify(ENDORSED, { dep: { ...deployment, chainId: 10 } })).toMatchObject({
 			reason: 'wrong_deployment',
@@ -163,6 +167,13 @@ describe('a release', () => {
 		expect(await openRelease(SHARE_ECIES, RECIPIENT_PRIV)).toBe(SHARE);
 	});
 
+	it('is what this client encrypts a deposit into, byte for byte', async () => {
+		const fixed = { ephemeralKey: new Uint8Array(32).fill(3), iv: new Uint8Array(16).fill(5) };
+		const recipient = new SigningKey(RECIPIENT_PRIV).compressedPublicKey;
+		expect(await sealShare(SHARE, recipient, fixed)).toBe(SHARE_ECIES);
+		expect(await sealShare(SHARE, recipient)).not.toBe(await sealShare(SHARE, recipient));
+	});
+
 	it('does not open under another key, or edited', async () => {
 		await expect(openRelease(SHARE_ECIES, '0x' + '04'.repeat(32))).rejects.toThrow(/MAC/);
 		const edited = SHARE_ECIES.slice(0, -2) + (SHARE_ECIES.endsWith('00') ? '01' : '00');
@@ -175,7 +186,8 @@ type Answer = { status: number; body?: unknown; text?: string };
 
 /**
  * A fake node: records each request and answers what `answer` returns. Its
- * health check reports `healthId` unless `answer` handles `/health` itself.
+ * health check reports `healthId`, and its `/info` that node's descriptor,
+ * unless `answer` handles them itself.
  */
 const fakeNode = (answer: (path: string, body: any) => Answer | undefined, healthId: string | null = NODE_ID) => {
 	const requests: { path: string; body: any }[] = [];
@@ -183,16 +195,18 @@ const fakeNode = (answer: (path: string, body: any) => Answer | undefined, healt
 		const path = String(input).slice(URL_.length);
 		const body = init?.body ? JSON.parse(String(init.body)) : null;
 		requests.push({ path, body });
-		const a = answer(path, body) ?? (path === '/health' && healthId ? { status: 200, body: { nodeId: healthId } } : { status: 200, text: '<html></html>' });
+		const own = { '/health': { nodeId: healthId }, '/info': healthId === NODE_ID ? ENDORSED : { ...ENDORSED, node_pubkey: OTHER_PUB } }[path];
+		const a = answer(path, body) ?? (own && healthId ? { status: 200, body: own } : { status: 200, text: '<html></html>' });
 		return new Response(a.text ?? JSON.stringify(a.body ?? {}), { status: a.status });
 	}) as typeof fetch;
 	return { requests, fetch: fetchImpl };
 };
-/** Answers `answer` everywhere but the health check. */
-const at = (answer: Answer) => (path: string) => (path === '/health' ? undefined : answer);
+/** Answers `answer` everywhere but the health check and `/info`. */
+const at = (answer: Answer) => (path: string) => (path === '/health' || path === '/info' ? undefined : answer);
 
-const node = { id: NODE_ID, url: URL_ };
-const OTHER_ID = 'n_' + '0'.repeat(32);
+const node = { id: NODE_ID, urls: [URL_] };
+const OTHER_PUB = new SigningKey('0x' + '08'.repeat(32)).compressedPublicKey;
+const OTHER_ID = nodeIdOf(OTHER_PUB);
 const OWNER_PRIV = '0x' + '0b'.repeat(32);
 const down = (async () => {
 	throw new TypeError('fetch failed');
@@ -205,15 +219,19 @@ describe('the node client', () => {
 		expect(out).toEqual({ staged: true });
 		const { path, body } = n.requests[1];
 		expect(path).toBe('/shares');
-		expect(body).toMatchObject({ id: SECRET_ID, version: 2, share: SHARE, ts: 1791200000 });
-		const text = depositMessage({ nodeId: NODE_ID, id: body.id, version: body.version, share: body.share, nonce: body.nonce, ts: body.ts });
+		expect(body).toMatchObject({ id: SECRET_ID, version: 2, ts: 1791200000 });
+		// Encrypted to the node: a gateway forwards it without reading it.
+		expect(JSON.stringify(body)).not.toContain(SHARE);
+		const share = await openRelease(body.share_ecies, NODE_PRIV);
+		expect(share).toBe(SHARE);
+		const text = depositMessage({ nodeId: NODE_ID, id: body.id, version: body.version, share, nonce: body.nonce, ts: body.ts });
 		expect(verifyMessage(text, body.sig)).toBe(computeAddress(new SigningKey(OWNER_PRIV).publicKey));
 	});
 
 	it('sends no share to a URL another node, or no node, now answers', async () => {
 		for (const n of [fakeNode(at({ status: 200, body: { nodeId: OTHER_ID } }), OTHER_ID), fakeNode(at({ status: 200 }), null)]) {
 			await expect(depositShare(node, { id: SECRET_ID, version: 1, share: SHARE }, OWNER_PRIV, { fetch: n.fetch })).rejects.toBeInstanceOf(NodeError);
-			expect(n.requests.map((r) => r.path)).toEqual(['/health']);
+			expect(n.requests.map((r) => r.path)).toEqual(['/info']);
 		}
 	});
 
@@ -273,6 +291,112 @@ describe('the node client', () => {
 		await expect(holdingOf(node, SECRET_ID, { fetch: proxy.fetch })).rejects.toBeInstanceOf(NodeError);
 		await expect(holdingOf(node, SECRET_ID, { fetch: fakeNode(() => undefined, null).fetch })).rejects.toBeInstanceOf(NodeError);
 		await expect(holdingOf(node, SECRET_ID, { fetch: down })).rejects.toMatchObject({ status: 0 });
+	});
+});
+
+const VIA = ['gw1', 'gw2'].map((gw) => `https://${gw}.example/recovery/via/${NODE_ID}`);
+const behindGateways = { id: NODE_ID, urls: VIA };
+/** What each gateway answers instead of its node; the others reach it. */
+type Gateways = Record<string, () => Response | Promise<Response>>;
+const jsonOf = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
+
+/** The node behind several gateways: `node` answers each request that gets through. */
+const through = (gateways: Gateways, node: (path: string, body: any) => Response) => {
+	const requests: { gateway: string; path: string; body: any }[] = [];
+	const fetchImpl = (async (...[input, init]: Parameters<typeof fetch>) => {
+		const { hostname, pathname } = new URL(String(input));
+		const gateway = hostname.split('.')[0];
+		const path = pathname.replace(`/recovery/via/${NODE_ID}`, '');
+		const body = init?.body ? JSON.parse(String(init.body)) : null;
+		requests.push({ gateway, path, body });
+		return gateways[gateway]?.() ?? node(path, body);
+	}) as typeof fetch;
+	return { requests, fetch: fetchImpl };
+};
+const stopped: [string, () => Response | Promise<Response>][] = [
+	['no answer', () => Promise.reject(new TypeError('fetch failed'))],
+	['503', () => jsonOf(503, { error: 'node offline' })],
+	['504', () => jsonOf(504, { error: 'timeout' })],
+	['a proxy whose server is down', () => new Response('<html>Bad Gateway</html>', { status: 502 })],
+];
+const holder = (path: string) => {
+	if (path === '/health') return jsonOf(200, { nodeId: NODE_ID });
+	if (path === '/info') return jsonOf(200, ENDORSED);
+	if (path === '/shares') return jsonOf(200, { ok: true, nodeId: NODE_ID, staged: false });
+	if (path.endsWith('/release')) return jsonOf(200, { nodeId: NODE_ID, version: 4, share_ecies: SHARE_ECIES });
+	return jsonOf(200, { version: 3 });
+};
+
+describe('a node behind two gateways', () => {
+	it.each(stopped)('is reached through the second when the first is stopped: %s', async (_name, down) => {
+		const g = through({ gw1: down }, holder);
+		const opts = { fetch: g.fetch };
+		expect(await nodeIsUp(behindGateways, opts)).toBe(true);
+		expect(await depositShare(behindGateways, { id: SECRET_ID, version: 1, share: SHARE }, OWNER_PRIV, opts)).toEqual({ staged: false });
+		expect(await requestRelease(behindGateways, SECRET_ID, RECIPIENT_PRIV, opts)).toEqual({ version: 4, share: SHARE });
+		expect(await holdingOf(behindGateways, SECRET_ID, opts)).toBe(3);
+	});
+
+	it('sends each retry as a new request, with a new nonce and its own signature', async () => {
+		for (const [path, ask] of [
+			['/shares', (o: { fetch: typeof fetch }) => depositShare(behindGateways, { id: SECRET_ID, version: 1, share: SHARE }, OWNER_PRIV, o)],
+			[`/shares/${SECRET_ID}/release`, (o: { fetch: typeof fetch }) => requestRelease(behindGateways, SECRET_ID, RECIPIENT_PRIV, o)],
+		] as const) {
+			// The first gateway passes on the request but not the answer.
+			let slow = true;
+			const g = through({}, (p) => {
+				if (p !== path || !slow) return holder(p);
+				slow = false;
+				return jsonOf(504, { error: 'timeout' });
+			});
+			await ask({ fetch: g.fetch });
+			const sent = g.requests.filter((r) => r.path === path);
+			expect(sent.map((r) => r.gateway)).toEqual(['gw1', 'gw2']);
+			expect(sent[0].body.nonce).not.toBe(sent[1].body.nonce);
+			expect(sent[0].body.sig).not.toBe(sent[1].body.sig);
+		}
+	});
+
+	it('takes the node\u2019s own refusal from the first, and fails when no gateway reaches it', async () => {
+		const refusing = through({}, () => jsonOf(403, { error: 'canDecrypt=false' }));
+		await expect(requestRelease(behindGateways, SECRET_ID, RECIPIENT_PRIV, { fetch: refusing.fetch })).rejects.toMatchObject({ status: 403 });
+		expect(refusing.requests).toHaveLength(1);
+		const none = through({ gw1: stopped[0][1], gw2: stopped[1][1] }, holder);
+		await expect(requestRelease(behindGateways, SECRET_ID, RECIPIENT_PRIV, { fetch: none.fetch })).rejects.toMatchObject({ status: 503 });
+	});
+
+	it('holds when any gateway shows it, is lost when one says so, and is unknown when none answers', async () => {
+		const lost = () => jsonOf(404, { error: 'no share for this id on this node' });
+		const wiped = through({ gw1: stopped[0][1] }, (p) => (p === '/health' ? holder(p) : lost()));
+		expect(await holdingOf(behindGateways, SECRET_ID, { fetch: wiped.fetch })).toBeNull();
+		// The first URL is answered by another node; the second still reaches this one.
+		const replaced = through({ gw1: () => jsonOf(200, { nodeId: OTHER_ID }) }, holder);
+		expect(await holdingOf(behindGateways, SECRET_ID, { fetch: replaced.fetch })).toBe(3);
+		const none = through({ gw1: stopped[0][1], gw2: stopped[1][1] }, holder);
+		await expect(holdingOf(behindGateways, SECRET_ID, { fetch: none.fetch })).rejects.toBeInstanceOf(NodeError);
+	});
+});
+
+describe('a node a recovering device finds', () => {
+	const moved = { ...unsigned, urls: [`https://gw3.example/recovery/via/${NODE_ID}`], issued_at: unsigned.issued_at + 1 };
+	const signedMove = { ...ENDORSED, ...moved, node_sig: '0x' + bytesToHex(secp.sign(sha3_256(descriptorBytes(moved)), hexToBytes(NODE_PRIV.slice(2))).toCompactRawBytes()) };
+
+	it('is reached through the one committed URL still live, then at its newest URLs', async () => {
+		const g = through({ gw1: stopped[0][1] }, (path) => (path === '/info' ? jsonOf(200, signedMove) : holder(path)));
+		const now = await currentNode(behindGateways, deployment, { fetch: g.fetch });
+		expect(now).toEqual({ id: NODE_ID, urls: [...moved.urls, ...VIA] });
+		expect(await requestRelease(now, SECRET_ID, RECIPIENT_PRIV, { fetch: g.fetch })).toEqual({ version: 4, share: SHARE });
+		expect(g.requests.at(-1)!.gateway).toBe('gw3');
+	});
+
+	it('keeps to the committed URLs when no descriptor of that node verifies', async () => {
+		const forged = { ...signedMove, urls: ['https://evil.example/recovery/node'] };
+		for (const d of [forged, { ...signedMove, id: OTHER_ID }, { ...signedMove, contract: '0x' + '00'.repeat(20) }, null]) {
+			const g = through({}, () => jsonOf(200, d));
+			expect(await currentNode(behindGateways, deployment, { fetch: g.fetch })).toEqual(behindGateways);
+		}
+		const dead = through({ gw1: stopped[0][1], gw2: stopped[1][1] }, holder);
+		expect(await currentNode(behindGateways, deployment, { fetch: dead.fetch })).toEqual(behindGateways);
 	});
 });
 

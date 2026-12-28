@@ -43,7 +43,7 @@
 				</div>
 				<div v-for="n in view?.nodes ?? []" :key="n.node.id" class="cb-row" data-test="node">
 					<span class="cb-row-main">
-						<span class="cb-row-name">Node {{ hostOf(n.node.url) }}</span>
+						<span class="cb-row-name">Node {{ nodeAddress(n.node) }}</span>
 						<span :class="n.state === 'released' ? 'cb-status-ok' : 'cb-status-off'">{{ nodeStateText(n) }}</span>
 					</span>
 				</div>
@@ -79,7 +79,7 @@ import { useRecoveryRestoreStore } from '@/store/recoveryRestore.store';
 import { canRestart } from '@/lib/recovery/restoring';
 import errorMessage from '@/utils/errorMessage';
 import CopyField from '../backup/CopyField.vue';
-import { hostOf } from '../backup/backupFlow';
+import { nodeAddress } from '../backup/backupFlow';
 import ContactAvatar from '../backup/ContactAvatar.vue';
 import ManualReturnPanel from './ManualReturnPanel.vue';
 import { nodeStateText, phaseText } from './restoreWords';

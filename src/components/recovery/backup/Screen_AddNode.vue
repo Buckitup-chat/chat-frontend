@@ -60,7 +60,7 @@
 		</div>
 		<div v-else-if="check?.state === 'refused'" class="cb-error" data-test="refused">{{ refusedText }}</div>
 		<div v-else-if="check?.state === 'ready'" class="cb-block" data-test="ready">
-			<span class="fw-semibold">{{ hostOf(check.node.descriptor.url) }}</span>
+			<span class="fw-semibold">{{ nodeAddress(check.node.descriptor) }}</span>
 			<span class="cb-muted">
 				Run by {{ readyName }} · signed ·
 				<span :class="check.node.online ? 'cb-status-ok' : 'cb-status-warn'">{{ check.node.online ? 'online' : 'offline' }}</span>
@@ -82,7 +82,7 @@ import { guardianRunning, operatorOf, BUCKITUP } from '@/lib/recovery/nodeChoice
 import errorMessage from '@/utils/errorMessage';
 import ScreenHeader from './ScreenHeader.vue';
 import ContactAvatar from './ContactAvatar.vue';
-import { DRAFT, NAV, hostOf, nodeCheckText, nodeOwnerName } from './backupFlow';
+import { DRAFT, NAV, nodeAddress, nodeCheckText, nodeOwnerName } from './backupFlow';
 
 const draft = inject(DRAFT);
 const nav = inject(NAV);
@@ -102,7 +102,7 @@ const contactNodes = computed(() =>
 				id: n.descriptor.id,
 				operator: n.descriptor.operator,
 				name: nodeOwnerName(n.descriptor, $userPQ),
-				host: hostOf(n.descriptor.url),
+				host: nodeAddress(n.descriptor),
 				online: n.online,
 				guardian,
 				// A guardian's node would put both halves with one person; an offline one is not offered.
