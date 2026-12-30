@@ -677,6 +677,9 @@ export const userPQStore = defineStore('userPQ', () => {
     return em.value.setContactAccess(issuerHash, userHash, granted, deviceId);
   };
 
+  /** Session of the account `userHash` for its custodian node's screen, or null once it is not the open one. */
+  const custodianSession = (userHash) => em.value?.custodianSession(userHash) ?? null;
+
   const setDeviceAccess = async (account, userHash, granted) => {
     try {
       await em.value.setContactAccess(account, userHash, granted);
@@ -826,6 +829,7 @@ export const userPQStore = defineStore('userPQ', () => {
     saveContact,
     confirmContact,
     setContactStorageAccess,
+    custodianSession,
     cacheContactAvatar,
     setOwnAvatarImage,
     deleteContact,

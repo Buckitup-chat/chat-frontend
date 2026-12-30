@@ -122,6 +122,12 @@ const routes = [
 				meta: { auth: true, name: 'Account Notifications', sub: true },
 			},
 			{
+				path: 'custodian',
+				name: 'account_custodian',
+				component: () => import('../views/account/Page_Account_Custodian.vue'),
+				meta: { auth: true, name: 'Custodian node', sub: true },
+			},
+			{
 				path: 'storage',
 				name: 'account_storage',
 				component: () => import('../views/account/Page_Account_Storage.vue'),

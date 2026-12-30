@@ -38,7 +38,7 @@ const mutationOf = (write: ContactAccessWrite) => write.type === 'insert'
 
 type VouchMutation = { modified?: Record<string, unknown>; original?: Record<string, unknown>; changes?: Record<string, unknown> };
 
-const queuedVouchOf = (entry: OutboxEntry): QueuedVouch | null => {
+export const queuedVouchOf = (entry: OutboxEntry): QueuedVouch | null => {
 	if (entry.relation !== 'vouch_tokens') return null;
 	const m = entry.mutations[0] as VouchMutation | undefined;
 	const key = m?.modified ?? m?.original;
@@ -53,10 +53,11 @@ const queuedVouchOf = (entry: OutboxEntry): QueuedVouch | null => {
 	};
 };
 
-const send = async (write: ContactAccessWrite, session: ContactAccessSession): Promise<ContactAccessDelivery> => {
+/** Sends one signed vouch through the outbox. */
+export const sendVouch = async (write: ContactAccessWrite, signingKey: SigningKeySource): Promise<ContactAccessDelivery> => {
 	let outboxId: string | null = null;
 	try {
-		const handle = await sendMutationsAndAwaitShape([mutationOf(write)], (session as AppSession).source, {
+		const handle = await sendMutationsAndAwaitShape([mutationOf(write)], signingKey, {
 			onDurable: (id) => { outboxId = id; },
 		});
 		return { kind: handle.phase === 'accepted' ? 'accepted' : 'queued', outboxId: handle.outboxId ?? outboxId };
@@ -91,7 +92,7 @@ export const contactAccess = createContactAccess({
 		resolve: (id, outcome) => resolveIntent(id, { outcome }),
 	},
 	outbox: {
-		send,
+		send: (write, session) => sendVouch(write, (session as AppSession).source),
 		queued: async (issuerHash) => (await pendingEntries(issuerHash)).map(queuedVouchOf).filter((q): q is QueuedVouch => !!q),
 		refused: async (issuerHash): Promise<RefusedVouch[]> => (await quarantinedEntries(issuerHash))
 			.filter((e) => e.relation === 'vouch_tokens')

@@ -279,7 +279,8 @@ const withTimeout = (signal: AbortSignal | undefined, ms: number): { signal: Abo
 	return { signal: controller.signal, done: () => clearTimeout(timer) };
 };
 
-const call = async (url: string, path: string, init: Parameters<typeof fetch>[1], opts: NodeClientOptions): Promise<{ status: number; body: any }> => {
+/** One request to a node's route; throws NodeError when nothing answers. */
+export const call = async (url: string, path: string, init: Parameters<typeof fetch>[1], opts: NodeClientOptions): Promise<{ status: number; body: any }> => {
 	const limit = withTimeout(opts.signal, opts.timeoutMs ?? 15_000);
 	let res: Response;
 	try {
