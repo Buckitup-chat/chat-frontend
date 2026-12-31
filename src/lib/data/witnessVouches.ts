@@ -63,10 +63,14 @@ const readVouches = async (issuerHash: string, witnessHash: string): Promise<Vou
 	return own.map((row) => ({ kind: String(row.kind), owner_timestamp: Number(row.owner_timestamp), deleted_flag: wireBool(row.deleted_flag) }));
 };
 
-/** Whether the owner's own vouches let the bot write its alerts on `deviceId`. */
-export const readWitnessVouched = async (issuerHash: string, witnessHash: string, deviceId: string): Promise<boolean> => {
+/**
+ * What the owner's own vouches let the bot write on `deviceId`: the `whole` of
+ * its alerts, or `any` part of them, which is still to be withdrawn.
+ */
+export const readWitnessVouch = async (issuerHash: string, witnessHash: string, deviceId: string): Promise<{ whole: boolean; any: boolean }> => {
 	const vouches = await readVouches(issuerHash, witnessHash);
-	return witnessScopes(deviceId).every((scope) => inForce(vouches, scope));
+	const scopes = witnessScopes(deviceId).map((scope) => inForce(vouches, scope));
+	return { whole: scopes.every(Boolean), any: scopes.some(Boolean) };
 };
 
 /** How long a vouch may take to be accepted before the screen says it waits. */
@@ -76,20 +80,21 @@ const ACCEPT_MS = 15_000;
 const queuedVouches = async (issuerHash: string, witnessHash: string): Promise<QueuedVouch[]> =>
 	(await pendingEntries(issuerHash)).map(queuedVouchOf).filter((queued): queued is QueuedVouch => queued?.subjectHash === witnessHash);
 
-/** Signs and sends the owner's row of `scope`, in place of any still `queued`. */
-const setScope = async (
+/**
+ * Signs and sends the owner's row of `scope`, in place of any still `queued`:
+ * those go only once their replacement is signed and the account still open.
+ * Resolves to the outbox entry to wait for, or null when the server took it.
+ */
+const sendScope = async (
 	session: ContactVouchSession,
+	signSkey: Uint8Array,
 	witnessHash: string,
 	scope: string,
 	granted: boolean,
 	stored: Vouch | undefined,
 	queued: readonly QueuedVouch[],
-): Promise<void> => {
+): Promise<string | null> => {
 	const { issuerHash } = session;
-	for (const { outboxId, settled } of queued) {
-		if (!settled) await discardEntry(outboxId);
-	}
-	const signSkey = await resolveSigningKey(session.signingKey);
 	const key = { kind: scope, issuer_hash: issuerHash, subject_hash: witnessHash };
 	const writeAfter = (after: number, exists: boolean): ContactAccessWrite => {
 		const fields = vouchRow({ kind: scope, issuerHash, subjectHash: witnessHash }, { granted, ownerTimestamp: nextOwnerTimestamp(after) });
@@ -103,31 +108,56 @@ const setScope = async (
 	};
 
 	const after = Math.max(stored?.owner_timestamp ?? 0, ...queued.map((q) => q.ownerTimestamp));
-	let sent = await send(writeAfter(after, !!stored));
+	const write = writeAfter(after, !!stored);
+	if (!session.stillCurrent()) throw new WitnessVouchError('session');
+	for (const { outboxId, settled } of queued) {
+		if (!settled) await discardEntry(outboxId);
+	}
+	let sent = await send(write);
 	if (sent.kind === 'conflict') {
 		// The server holds a row this read did not show yet: one taken off the queue above, or another device's
 		if (sent.outboxId) await discardEntry(sent.outboxId);
 		const held = (await readVouches(issuerHash, witnessHash)).find((v) => v.kind === scope);
 		sent = await send(writeAfter(Math.max(after, held?.owner_timestamp ?? 0), true));
 	}
-	if (sent.kind === 'accepted') return;
+	if (sent.kind === 'accepted') return null;
 	const cause = 'error' in sent ? sent.error : undefined;
 	if (sent.kind === 'conflict' || sent.kind === 'rejected') throw new WitnessVouchError('rejected', { cause });
 	if (!sent.outboxId) throw new WitnessVouchError('unsent', { cause });
-	const outcome = await withBudget(awaitEntryOutcome(sent.outboxId, issuerHash), ACCEPT_MS, 'vouch').catch(() => null);
+	return sent.outboxId;
+};
+
+/** Waits until the server has taken the stored row `outboxId`. */
+const awaitAccepted = async (outboxId: string, issuerHash: string): Promise<void> => {
+	const outcome = await withBudget(awaitEntryOutcome(outboxId, issuerHash), ACCEPT_MS, 'vouch').catch(() => null);
 	if (outcome?.kind === 'accepted') return;
 	throw new WitnessVouchError(outcome ? 'rejected' : 'waiting');
 };
 
+/**
+ * Every row is stored for sending before any is waited for, and one that fails
+ * keeps no other from being sent: a revocation must reach all scopes. Throws
+ * the first failure once all were tried.
+ */
 const setWitnessVouches = (session: ContactVouchSession, witnessHash: string, deviceId: string, granted: boolean): Promise<void> =>
 	withAccountLock(`witness-vouches:${session.issuerHash}`, async () => {
 		const vouches = await readVouches(session.issuerHash, witnessHash);
 		const queued = await queuedVouches(session.issuerHash, witnessHash);
 		const scopes = witnessScopes(deviceId).filter((scope) => inForce(vouches, scope) !== granted || queued.some((q) => q.kind === scope));
 		if (granted && scopes.some((scope) => outlasted(vouches, scope))) throw new WitnessVouchError('wider_revocation');
+		if (!scopes.length) return;
+		const signSkey = await resolveSigningKey(session.signingKey);
+		const sent: PromiseSettledResult<string | null>[] = [];
 		for (const scope of scopes) {
-			await setScope(session, witnessHash, scope, granted, vouches.find((v) => v.kind === scope), queued.filter((q) => q.kind === scope));
+			const row = sendScope(session, signSkey, witnessHash, scope, granted, vouches.find((v) => v.kind === scope), queued.filter((q) => q.kind === scope));
+			sent.push(...await Promise.allSettled([row]));
 		}
+		const taken = await Promise.allSettled(sent.map(async (row) => {
+			if (row.status === 'rejected') throw row.reason;
+			if (row.value) await awaitAccepted(row.value, session.issuerHash);
+		}));
+		const failed = taken.find((row) => row.status === 'rejected');
+		if (failed) throw failed.reason;
 	});
 
 /** Vouches for the bot where the owner does not already. Resolves once the server has accepted every row. */

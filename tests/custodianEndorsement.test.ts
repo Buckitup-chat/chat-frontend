@@ -4,7 +4,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
 import { toBytes } from '@buckitup/pq-client/signature';
 import {
-	CustodianError, fetchDraft, fetchGatewayState, fetchNodeState, gatewayUrlOf, parseDraft, postEndorsement, signEndorsement, urlProblem,
+	CustodianError, fetchDraft, fetchGatewayState, fetchNodeState, nodeUrlOf, parseDraft, postEndorsement, signEndorsement, urlProblem,
 	type EndorsementDraft,
 } from '@/lib/recovery/custodian';
 import { makeTestIdentity } from './helpers/signedFixtures';
@@ -37,16 +37,18 @@ describe('urlProblem', () => {
 	it('refuses the path of another node', () => expect(urlProblem(via('gw.example', OTHER), NODE_ID)).toBe('foreign_gateway'));
 });
 
-describe('gatewayUrlOf', () => {
+describe('nodeUrlOf', () => {
 	it.each([
 		['gw.example', via('gw.example')], [' https://GW.example/ ', via('gw.example')], ['https://gw.example:443', via('gw.example')],
 		['gw.example:4444', via('gw.example:4444')], ['https://gw.example/chat/', `https://gw.example/chat/recovery/via/${NODE_ID}`], [via('gw.example'), via('gw.example')],
-	])('reads %s', (typed, url) => expect(gatewayUrlOf(typed, NODE_ID)).toEqual({ url }));
+		[DIRECT, DIRECT], [' https://HOME.example/recovery/node/ ', DIRECT], ['home.example/a/recovery/node', 'https://home.example/a/recovery/node'],
+	])('reads %s', (typed, url) => expect(nodeUrlOf(typed, NODE_ID)).toEqual({ url }));
 
-	it.each(['', '192.168.0.5', 'buckitup.local', 'http://gw.example', 'https://me:pw@gw.example', 'https://gw.example/?x=1', 'two words'])('refuses %j', (typed) =>
-		expect(gatewayUrlOf(typed, NODE_ID)).toEqual({ problem: 'invalid_url' }));
+	it.each(['', '192.168.0.5', 'buckitup.local', 'http://gw.example', 'https://me:pw@gw.example', 'https://gw.example/?x=1', 'two words',
+		'https://home.example/recovery', 'https://home.example/recovery/node/info', 'https://gw.example/recovery/via', `https://gw.example/recovery/via/${NODE_ID}/health`])('refuses %j', (typed) =>
+		expect(nodeUrlOf(typed, NODE_ID)).toEqual({ problem: 'invalid_url' }));
 
-	it('refuses the address of another node', () => expect(gatewayUrlOf(via('gw.example', OTHER), NODE_ID)).toEqual({ problem: 'foreign_gateway' }));
+	it('refuses the address of another node', () => expect(nodeUrlOf(via('gw.example', OTHER), NODE_ID)).toEqual({ problem: 'foreign_gateway' }));
 });
 
 describe('parseDraft', () => {

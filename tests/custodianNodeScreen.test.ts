@@ -3,6 +3,7 @@
 // a server that checks vouches and endorsements for itself.
 import 'fake-indexeddb/auto';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { effectScope, nextTick, ref } from 'vue';
 import { mount, flushPromises, type VueWrapper } from '@vue/test-utils';
 import * as harness from './helpers/twoClients';
 import { makeTestIdentity } from './helpers/signedFixtures';
@@ -24,9 +25,20 @@ const text = (name: string) => at(name).text();
 const until = (check: () => void) => vi.waitFor(check, { timeout: 10_000, interval: 20 });
 const urls = () => page!.findAll('[data-test="custodian-url"]');
 const pick = (url: string) => urls().find((row) => row.text().includes(url))!.find('input').trigger('change');
-const addGateway = async (typed: string) => {
-	await page!.find('#custodian_gateway').setValue(typed);
+const addAddress = async (typed: string) => {
+	await page!.find('#custodian_address').setValue(typed);
 	await page!.find('form').trigger('submit');
+};
+
+const boxes = () => urls().map((row) => row.find('input').element as HTMLInputElement);
+/** Runs `work` with timers that `pass` moves on. */
+const onFakeTime = async (work: (pass: (ms: number) => Promise<unknown>) => Promise<void>) => {
+	vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'], shouldAdvanceTime: true });
+	try {
+		await work((ms) => vi.advanceTimersByTimeAsync(ms));
+	} finally {
+		vi.useRealTimers();
+	}
 };
 
 const openPage = async () => {
@@ -81,7 +93,7 @@ describe('endorsing', () => {
 	it('puts the addresses in the order the owner gives them', async () => {
 		await openPage();
 		await pick(DIRECT);
-		await addGateway('two.example');
+		await addAddress('two.example');
 		await page!.find(`[aria-label="Move ${via('two.example')} up"]`).trigger('click');
 		await at('endorse').trigger('click');
 		await until(() => expect(node.current?.urls).toEqual([via('two.example'), DIRECT]));
@@ -92,7 +104,7 @@ describe('endorsing', () => {
 		const first = node.current!;
 		expect(at('endorse').attributes('disabled')).toBeDefined();
 		await pick(DIRECT);
-		await addGateway('two.example');
+		await addAddress('two.example');
 		await at('endorse').trigger('click');
 		await until(() => expect(node.current!.urls).toEqual([via('two.example')]));
 		expect(node.current!.issued_at).toBeGreaterThan(first.issued_at);
@@ -116,9 +128,69 @@ describe('endorsing', () => {
 
 	it('refuses an address no other device could reach', async () => {
 		await openPage();
-		await addGateway('192.168.0.5');
+		await addAddress('192.168.0.5');
 		expect(text('url-problem')).toContain('bare IP');
 		expect(urls()).toHaveLength(2);
+	});
+
+	it("takes the node's own address typed in full, and endorses it unchanged", async () => {
+		await openPage();
+		await addAddress('https://other.example/recovery/node');
+		expect(urls()[0].text()).toContain('Direct');
+		await at('endorse').trigger('click');
+		await until(() => expect(node.current?.urls).toEqual(['https://other.example/recovery/node']));
+	});
+
+	it('takes no more than 16 addresses, and says so', async () => {
+		await openPage();
+		for (let i = 0; i < 16; i++) await addAddress(`g${i}.example`);
+		expect(boxes().map((box) => box.disabled)).toEqual([...Array(16).fill(false), true, true]);
+
+		await addAddress('late.example');
+		expect(text('url-problem')).toContain('at most 16');
+		expect((page!.find('#custodian_address').element as HTMLInputElement).value).toBe('late.example');
+		expect(urls()).toHaveLength(18);
+
+		await pick(via('g0.example'));
+		expect(boxes().some((box) => box.disabled)).toBe(false);
+		await page!.find('form').trigger('submit');
+		expect(urls().filter((row) => row.text().includes('late.example'))).toHaveLength(1);
+		expect(at('url-problem').exists()).toBe(false);
+	});
+
+	it('keeps the addresses and their order through a read that fails', async () => {
+		await openPage();
+		await pick(DIRECT);
+		await addAddress('two.example');
+		await page!.find(`[aria-label="Move ${via('two.example')} up"]`).trigger('click');
+		const before = urls().map((row) => row.text());
+		node.draftDown = true;
+		await at('refresh').trigger('click');
+		await until(() => expect(at('problem').exists()).toBe(true));
+		node.draftDown = false;
+		await at('problem').find('button').trigger('click');
+		await until(() => expect(at('endorse').exists()).toBe(true));
+		expect(urls().map((row) => row.text())).toEqual(before);
+	});
+
+	it('starts another account without the addresses of the one before', async () => {
+		const { useCustodianNode } = await import('@/composables/useCustodianNode');
+		const account = ref<string | null>(owner.hash);
+		const scope = effectScope();
+		const screen = scope.run(() => useCustodianNode('http://localhost/recovery/node', account, () => null))!;
+		await until(() => expect(screen.draft.value).not.toBeNull());
+		screen.addUrl('two.example');
+		expect(screen.picked.value).toEqual([via('two.example')]);
+
+		const other = makeTestIdentity(8);
+		node.owner = { hash: other.userHash, signPkey: other.signPkeyB64 };
+		account.value = other.userHash;
+		await nextTick();
+		expect(screen.draft.value).toBeNull();
+		await until(() => expect(screen.draft.value).not.toBeNull());
+		expect(screen.picked.value).toEqual([]);
+		expect(screen.offered.value).not.toContain(via('two.example'));
+		scope.stop();
 	});
 });
 
@@ -162,6 +234,55 @@ describe('the vouch', () => {
 		await until(() => expect(text('state')).toBe('Running'));
 		expect(node.log).toEqual(['vouch dialog_keys']);
 	});
+
+	it('is withdrawn in both scopes once a server that was down answers', async () => {
+		await endorsed();
+		node.ingestDown = true;
+		await onFakeTime(async (pass) => {
+			await at('revoke').trigger('click');
+			await pass(20_000);
+			await until(() => expect(text('error')).toContain('goes out once the server answers'));
+			expect(text('error')).toContain('may keep running');
+			node.ingestDown = false;
+			harness.goOnline();
+			await pass(60_000);
+			await until(() => expect([...node.vouches.values()].map((v) => v.deleted_flag)).toEqual([true, true]));
+		});
+	});
+
+	it('can be withdrawn and completed while only one scope is in force', async () => {
+		await endorsed();
+		node.vouches.delete(`${KEYS_SCOPE}|${owner.hash}|${bot.userHash}`);
+		node.log = [];
+		await at('refresh').trigger('click');
+		await until(() => expect(text('vouch-state')).toBe('Not vouched'));
+		expect(at('vouch').exists()).toBe(true);
+		await at('revoke').trigger('click');
+		await until(() => expect(at('revoke').exists()).toBe(false));
+		expect(node.log).toEqual(['revoke dialog_messages']);
+	});
+
+	it('leaves a queued revocation alone when nothing can be signed in its place', async () => {
+		await endorsed();
+		const { userPQStore } = await import('@/store/userPQ.store');
+		const { revokeWitness, vouchForWitness } = await import('@/lib/data/witnessVouches');
+		const { pendingEntries } = await import('@/lib/data/outbox');
+		const session = userPQStore().custodianSession(owner.hash);
+		const waiting = async () => (await pendingEntries(owner.hash)).map((entry) => entry.id);
+		node.ingestDown = true;
+		await onFakeTime(async (pass) => {
+			const revoking = expect(revokeWitness(session, bot.userHash, DEVICE_ID)).rejects.toMatchObject({ reason: 'waiting' });
+			await pass(20_000);
+			await revoking;
+			const queued = await waiting();
+			expect(queued).toHaveLength(2);
+
+			const noKey = { ...session, signingKey: async () => { throw new Error('the passkey was not given'); } };
+			await expect(vouchForWitness(noKey, bot.userHash, DEVICE_ID)).rejects.toThrow('passkey');
+			await expect(vouchForWitness({ ...session, stillCurrent: () => false }, bot.userHash, DEVICE_ID)).rejects.toMatchObject({ reason: 'session' });
+			expect(await waiting()).toEqual(queued);
+		});
+	});
 });
 
 describe('gateways', () => {
@@ -172,10 +293,33 @@ describe('gateways', () => {
 		};
 		await openPage();
 		await pick(via('one.example'));
-		await addGateway('two.example');
+		await addAddress('two.example');
 		await at('endorse').trigger('click');
 		await until(() => expect(page!.findAll('[data-test="custodian-gateway"]').map((row) => row.text())).toEqual(['one.exampleConnected', 'two.exampleNot connected']));
 		expect(at('gateway-hint').exists()).toBe(true);
+	});
+
+	it('shows a tunnel that opens a moment after the endorsement, without being asked', async () => {
+		let asked = 0;
+		node.gateways = {
+			'one.example': () => asked++ ? Response.json({ nodeId: NODE_ID }) : Response.json({ error: 'no_tunnel' }, { status: 503 }),
+		};
+		await openPage();
+		await pick(via('one.example'));
+		await at('endorse').trigger('click');
+		await until(() => expect(text('gateway')).toContain('Not connected'));
+		await until(() => expect(text('gateway')).toBe('one.exampleConnected'));
+	});
+
+	it('shows the state and the vouch while a gateway has not answered', async () => {
+		await endorsed([via('one.example')]);
+		page!.unmount();
+		const route = harness.server.route!;
+		harness.server.route = (url, init) => url.includes('/recovery/via/') ? new Promise<Response>(() => {}) : route(url, init);
+		await openPage();
+		await until(() => expect(text('state')).toBe('Running'));
+		expect(text('vouch-state')).toBe('Vouched');
+		expect(text('gateway')).toContain('Checking');
 	});
 });
 

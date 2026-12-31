@@ -37,6 +37,8 @@ export const custodianServer = () => ({
 	draftChanges: {} as Record<string, unknown>,
 	noNode: null as string | null,
 	ingestDown: false,
+	/** The draft gives no answer. */
+	draftDown: false,
 	/** Endorsements refused with `witness_not_vouched` while the vouches are on their way to the check. */
 	vouchLag: 0,
 	/** State reads the node still answers as running after its vouch is gone. */
@@ -111,6 +113,7 @@ export const custodianServer = () => ({
 		if (!u.pathname.startsWith('/recovery/node/')) return undefined;
 		if (this.noNode) return Response.json({ error: 'not_running', reason: this.noNode }, { status: 503 });
 		if (u.pathname.endsWith('/endorsement/draft')) {
+			if (this.draftDown) return new Response('unavailable', { status: 502 });
 			return Response.json({
 				id: NODE_ID, chain: 'eip155:10', contract: CONTRACT, node_pubkey: Buffer.from(nodeKey).toString('hex'), device_id: DEVICE_ID,
 				current: this.current && { operator: this.current.operator, urls: this.current.urls, issued_at: this.current.issued_at },

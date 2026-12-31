@@ -2,14 +2,16 @@ import { computed, onScopeDispose, ref, shallowRef, watch, type Ref } from 'vue'
 import type { ContactVouchSession } from '@/lib/data/contactVouches';
 import { readDeviceIdentity } from '@/lib/data/deviceOwner';
 import { resolveSigningKey } from '@/lib/data/keyCustody';
-import { WitnessVouchError, readWitnessVouched, revokeWitness, vouchForWitness } from '@/lib/data/witnessVouches';
+import { WitnessVouchError, readWitnessVouch, revokeWitness, vouchForWitness } from '@/lib/data/witnessVouches';
 import {
-	CustodianError, MAX_URLS, fetchDraft, fetchGatewayState, fetchNodeState, gatewayUrlOf, isGatewayUrl, postEndorsement, signEndorsement,
+	CustodianError, MAX_URLS, fetchDraft, fetchGatewayState, fetchNodeState, isGatewayUrl, nodeUrlOf, postEndorsement, signEndorsement,
 	type EndorsementDraft, type GatewayState, type NodeState, type UrlProblem,
 } from '@/lib/recovery/custodian';
 import { NodeError } from '@/lib/recovery/nodeClient';
 
 export type CustodianAction = 'endorse' | 'vouch' | 'revoke';
+/** Why an address the owner typed was not added. */
+export type AddProblem = UrlProblem | 'too_many';
 
 /** Down reasons that end by themselves shortly after an endorsement and a vouch. */
 const SETTLING = ['starting', 'not_endorsed', 'witness_not_vouched'];
@@ -17,9 +19,12 @@ const SETTLING = ['starting', 'not_endorsed', 'witness_not_vouched'];
 const SETTLE_POLL_MS = 2_000;
 const SETTLE_POLLS = 15;
 
-const reasonOf = (error: unknown): string => {
+/** What went wrong with the row itself reads differently for a revocation. */
+const ROW_FAILURES = ['waiting', 'rejected', 'unsent'];
+
+const reasonOf = (error: unknown, action?: CustodianAction): string => {
 	if (error instanceof CustodianError) return error.reason;
-	if (error instanceof WitnessVouchError) return `vouch_${error.reason}`;
+	if (error instanceof WitnessVouchError) return `${action === 'revoke' && ROW_FAILURES.includes(error.reason) ? 'revoke' : 'vouch'}_${error.reason}`;
 	return error instanceof NodeError ? 'no_answer' : 'failed';
 };
 
@@ -36,6 +41,8 @@ export function useCustodianNode(base: string | null, userHash: Ref<string | nul
 	const node = shallowRef<NodeState | null>(null);
 	/** Whether the owner vouches for the server's witness; null when it cannot be read. */
 	const vouched = ref<boolean | null>(null);
+	/** Whether any part of that vouch is in force, so there is something to revoke. */
+	const revocable = ref(false);
 	const gateways = ref<Record<string, GatewayState>>({});
 	/** The URLs to endorse, in the owner's order. */
 	const picked = ref<string[]>([]);
@@ -43,6 +50,8 @@ export function useCustodianNode(base: string | null, userHash: Ref<string | nul
 	const busy = ref<CustodianAction | null>(null);
 	const error = ref<string | null>(null);
 
+	/** The node and the account `picked` and `typed` belong to: they outlive a read that fails. */
+	let picksOf: string | null = null;
 	let generation = 0;
 	let settle: ReturnType<typeof setTimeout> | null = null;
 	const stopSettling = () => {
@@ -67,16 +76,18 @@ export function useCustodianNode(base: string | null, userHash: Ref<string | nul
 	const readState = async (d: EndorsementDraft, owner: string, stale: () => boolean): Promise<NodeState | null> => {
 		const [state, vouch] = await Promise.all([
 			fetchNodeState(base!).catch((e): NodeState => ({ state: 'down', reason: reasonOf(e) })),
-			readWitnessVouched(owner, d.witness.userHash, d.deviceId).catch((e) => {
+			readWitnessVouch(owner, d.witness.userHash, d.deviceId).catch((e) => {
 				console.warn('[custodian] the witness vouch could not be read:', e);
 				return null;
 			}),
 		]);
 		if (stale()) return null;
 		node.value = state;
-		vouched.value = vouch;
-		void readGateways(d, state, stale);
-		return state;
+		vouched.value = vouch?.whole ?? null;
+		revocable.value = vouch?.any ?? false;
+		// Waited for, so that `settled` sees the gateways of this read, and no older read ends after a newer one
+		await readGateways(d, state, stale);
+		return stale() ? null : state;
 	};
 
 	const refresh = async (): Promise<void> => {
@@ -97,10 +108,11 @@ export function useCustodianNode(base: string | null, userHash: Ref<string | nul
 			const next = await fetchDraft(base);
 			if (stale()) return;
 			if (next.deviceId !== device.identity.deviceId) throw new CustodianError('unexpected_answer', 0);
-			const first = draft.value?.nodeId !== next.nodeId;
 			draft.value = next;
 			problem.value = null;
-			if (first) {
+			const subject = `${next.nodeId} ${owner}`;
+			if (picksOf !== subject) {
+				picksOf = subject;
 				typed.value = [];
 				picked.value = [...(endorsed.value?.urls ?? [])];
 			}
@@ -113,12 +125,15 @@ export function useCustodianNode(base: string | null, userHash: Ref<string | nul
 		}
 	};
 
-	/** Whether the node does what the vouch and the endorsement say. */
+	/** Whether the node does what the vouch and the endorsement say, and its gateways reach it. */
 	const settled = (): boolean => {
 		const state = node.value;
 		if (!state || vouched.value === null) return true;
 		if (state.state === 'down') return !vouched.value || !SETTLING.includes(state.reason);
-		return vouched.value && (!endorsed.value || state.urls.join(' ') === endorsed.value.urls.join(' '));
+		if (!vouched.value) return false;
+		if (!endorsed.value) return true;
+		return state.urls.join(' ') === endorsed.value.urls.join(' ')
+			&& state.urls.filter(isGatewayUrl).every((url) => gateways.value[url] === 'connected');
 	};
 
 	/** Reads the state until what was just done shows in it. */
@@ -149,7 +164,7 @@ export function useCustodianNode(base: string | null, userHash: Ref<string | nul
 			done = true;
 		} catch (e) {
 			console.warn(`[custodian] ${action} failed:`, e);
-			if (userHash.value === owner) error.value = reasonOf(e);
+			if (userHash.value === owner) error.value = reasonOf(e, action);
 		} finally {
 			busy.value = null;
 		}
@@ -185,12 +200,13 @@ export function useCustodianNode(base: string | null, userHash: Ref<string | nul
 		urls.splice(at - 1, 2, url, urls[at - 1]);
 		picked.value = urls;
 	};
-	/** Adds the gateway the owner typed and picks it; returns what is wrong with it. */
-	const addGateway = (text: string): UrlProblem | null => {
+	/** Adds the address the owner typed and picks it; returns what is wrong with it. */
+	const addUrl = (text: string): AddProblem | null => {
 		const d = draft.value;
 		if (!d) return 'invalid_url';
-		const read = gatewayUrlOf(text, d.nodeId);
+		const read = nodeUrlOf(text, d.nodeId);
 		if ('problem' in read) return read.problem;
+		if (picked.value.length >= MAX_URLS && !picked.value.includes(read.url)) return 'too_many';
 		if (!offered.value.includes(read.url)) typed.value = [...typed.value, read.url];
 		if (!picked.value.includes(read.url)) toggle(read.url);
 		return null;
@@ -203,6 +219,7 @@ export function useCustodianNode(base: string | null, userHash: Ref<string | nul
 		problem.value = null;
 		node.value = null;
 		vouched.value = null;
+		revocable.value = false;
 		gateways.value = {};
 		error.value = null;
 		void refresh();
@@ -213,5 +230,5 @@ export function useCustodianNode(base: string | null, userHash: Ref<string | nul
 		stopSettling();
 	});
 
-	return { draft, problem, node, vouched, gateways, endorsed, offered, picked, changed, busy, error, refresh, endorse, vouch, revoke, toggle, raise, addGateway };
+	return { draft, problem, node, vouched, revocable, gateways, endorsed, offered, picked, changed, busy, error, refresh, endorse, vouch, revoke, toggle, raise, addUrl };
 }

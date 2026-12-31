@@ -61,8 +61,12 @@ export const urlProblem = (url: string, nodeId: string): UrlProblem | null => {
 
 export const isGatewayUrl = (url: string): boolean => /\/recovery\/via\/[^/]+$/.test(url);
 
-/** The node's URL at the gateway the owner typed: its address alone, or the full URL. */
-export const gatewayUrlOf = (typed: string, nodeId: string): { url: string } | { problem: UrlProblem } => {
+/**
+ * The node's URL the owner typed: its own, as it is, or one at a gateway, as
+ * the gateway's address alone or the full URL. Another path under `recovery`
+ * is a route of that server and leads to no node.
+ */
+export const nodeUrlOf = (typed: string, nodeId: string): { url: string } | { problem: UrlProblem } => {
 	const text = typed.trim();
 	let parsed: URL;
 	try {
@@ -72,7 +76,9 @@ export const gatewayUrlOf = (typed: string, nodeId: string): { url: string } | {
 	}
 	if (parsed.username || parsed.password || parsed.search || parsed.hash) return { problem: 'invalid_url' };
 	const base = parsed.origin + parsed.pathname.replace(/\/+$/, '');
-	const url = isGatewayUrl(base) ? base : `${base}/recovery/via/${nodeId}`;
+	const whole = isGatewayUrl(base) || base.endsWith('/recovery/node');
+	if (!whole && parsed.pathname.split('/').includes('recovery')) return { problem: 'invalid_url' };
+	const url = whole ? base : `${base}/recovery/via/${nodeId}`;
 	const problem = urlProblem(url, nodeId);
 	return problem ? { problem } : { url };
 };

@@ -53,7 +53,7 @@
 						<button v-if="needsVouch" type="button" class="ui-btn _block" :disabled="!!busy" data-test="custodian-vouch" @click="vouch()">
 							{{ busy === 'vouch' ? 'Vouching…' : 'Vouch for the bot' }}
 						</button>
-						<button v-if="vouched" type="button" class="ui-btn _outline _block" :disabled="!!busy" data-test="custodian-revoke" @click="confirmRevoke()">
+						<button v-if="revocable" type="button" class="ui-btn _outline _block" :disabled="!!busy" data-test="custodian-revoke" @click="confirmRevoke()">
 							{{ busy === 'revoke' ? 'Revoking…' : 'Revoke the vouch' }}
 						</button>
 					</section>
@@ -64,10 +64,10 @@
 							Where people's apps reach the node, tried from the first to the last. A gateway carries the calls to a server
 							that has no public address. Pick two of different people, so that one alone cannot cut the node off.
 						</p>
-						<p v-if="!rows.length" class="ui-small ui-muted" data-test="custodian-no-urls">No address is known. Add a gateway below.</p>
+						<p v-if="!rows.length" class="ui-small ui-muted" data-test="custodian-no-urls">No address is known. Add one below.</p>
 						<div v-for="row in rows" :key="row.url" class="_line" data-test="custodian-url">
 							<label class="_pick">
-								<input type="checkbox" :checked="row.place > 0" :disabled="!!busy" @change="toggle(row.url)" />
+								<input type="checkbox" :checked="row.place > 0" :disabled="!!busy || (full && !row.place)" @change="toggle(row.url)" />
 								<span class="_pick_text">
 									<span class="ui-small _url">{{ row.url }}</span>
 									<span class="ui-caption ui-muted">{{ row.place ? `${row.place}. ` : '' }}{{ row.gateway ? 'Gateway' : 'Direct' }}</span>
@@ -76,11 +76,12 @@
 							<button v-if="row.place > 1" type="button" class="ui-btn _outline _sm" :disabled="!!busy" :aria-label="`Move ${row.url} up`" @click="raise(row.url)">Up</button>
 						</div>
 						<form class="ui-field" :class="{ _invalid: typedProblem }" @submit.prevent="add()">
-							<label for="custodian_gateway">Add a gateway</label>
+							<label for="custodian_address">Add an address</label>
 							<div class="_add">
-								<input id="custodian_gateway" v-model="typedUrl" placeholder="https://gateway.example" autocomplete="off" autocapitalize="none" spellcheck="false" @input="typedProblem = null" />
+								<input id="custodian_address" aria-describedby="custodian_address_hint" v-model="typedUrl" placeholder="https://gateway.example" autocomplete="off" autocapitalize="none" spellcheck="false" @input="typedProblem = null" />
 								<button type="submit" class="ui-btn _outline" :disabled="!typedUrl.trim() || !!busy">Add</button>
 							</div>
+							<span id="custodian_address_hint" class="ui-caption ui-muted">A gateway's address, or the node's own, which ends in /recovery/node.</span>
 							<span v-if="typedProblem" class="_error" data-test="custodian-url-problem">{{ URL_PROBLEMS[typedProblem] }}</span>
 						</form>
 					</section>
@@ -118,7 +119,7 @@ import {
 	GATEWAY_STATES, URL_PROBLEMS, downText, failureText, problemText,
 } from '@/components/recovery/custodian/custodianWords';
 import { useCustodianNode } from '@/composables/useCustodianNode';
-import { isGatewayUrl } from '@/lib/recovery/custodian';
+import { MAX_URLS, isGatewayUrl } from '@/lib/recovery/custodian';
 import { maybeRecoveryDeployment } from '@/lib/recovery/deployments';
 import { syncedServerNode } from '@/lib/recovery/nodeDirectory';
 import { shortUserId } from '@/lib/shortUserId';
@@ -128,8 +129,8 @@ const $userPQ = userPQStore();
 const $swal = inject('$swal');
 
 const {
-	draft, problem, node, vouched, gateways, endorsed, offered, picked, changed, busy, error,
-	refresh, endorse, vouch, revoke, toggle, raise, addGateway,
+	draft, problem, node, vouched, revocable, gateways, endorsed, offered, picked, changed, busy, error,
+	refresh, endorse, vouch, revoke, toggle, raise, addUrl,
 } = useCustodianNode(
 	syncedServerNode(ELECTRIC_API_URL, location.origin),
 	computed(() => $userPQ.currentUserHash ?? null),
@@ -142,8 +143,10 @@ const hostOf = (url) => new URL(url).host;
 const tunnels = computed(() => (running.value ? node.value.urls.filter(isGatewayUrl) : []));
 const someDown = computed(() => tunnels.value.some((url) => gateways.value[url] && gateways.value[url] !== 'connected'));
 
-// Before the first endorsement the vouch goes with it
-const needsVouch = computed(() => vouched.value === false && !!endorsed.value);
+// Before the first endorsement the vouch goes with it, unless a part of it stands already
+const needsVouch = computed(() => vouched.value === false && (!!endorsed.value || revocable.value));
+
+const full = computed(() => picked.value.length >= MAX_URLS);
 
 /** The picked addresses in their order, then the rest. */
 const rows = computed(() => [...picked.value, ...offered.value.filter((url) => !picked.value.includes(url))].map((url) => ({
@@ -173,7 +176,7 @@ const endorseLabel = computed(() => {
 const typedUrl = ref('');
 const typedProblem = ref(null);
 const add = () => {
-	typedProblem.value = addGateway(typedUrl.value);
+	typedProblem.value = addUrl(typedUrl.value);
 	if (!typedProblem.value) typedUrl.value = '';
 };
 

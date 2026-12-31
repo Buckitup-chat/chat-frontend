@@ -1,6 +1,7 @@
 // What the custodian screen says for the reasons a server, its node and a
 // gateway give (chat repo: Custodian.Answer, Chat.Recovery.Node.Witness).
-import type { GatewayState } from '@/lib/recovery/custodian';
+import type { AddProblem } from '@/composables/useCustodianNode';
+import { MAX_URLS, type GatewayState } from '@/lib/recovery/custodian';
 
 const PROBLEMS: Record<string, string> = {
 	not_owner: 'Only the owner of this server can run its custodian node. This account does not own it.',
@@ -39,6 +40,9 @@ const FAILURES: Record<string, string> = {
 	vouch_waiting: 'Your vouch is saved on this device and waits for the server. Try again once it is sent.',
 	vouch_rejected: 'The server refused the vouch for the KeyWitnessBot.',
 	vouch_unsent: 'The vouch could not be stored on this device, so nothing was sent. Try again.',
+	revoke_waiting: 'Your revocation is saved on this device and goes out once the server answers. Until then the node may keep running.',
+	revoke_rejected: 'The server refused to withdraw your vouch for the KeyWitnessBot, so it may still stand.',
+	revoke_unsent: 'The revocation could not be stored on this device, so nothing was sent. Try again.',
 	vouch_session: 'Another account is open now. Nothing more was sent.',
 	failed: 'It did not work. Try again.',
 };
@@ -46,9 +50,10 @@ const FAILURES: Record<string, string> = {
 /** Why what the owner just did failed. */
 export const failureText = (reason: string): string => FAILURES[reason] ?? PROBLEMS[reason] ?? `The server refused (${reason}).`;
 
-export const URL_PROBLEMS = {
-	invalid_url: 'Type a gateway address such as https://gateway.example. A bare IP or a .local name does not work.',
+export const URL_PROBLEMS: Record<AddProblem, string> = {
+	invalid_url: "Type a gateway's address, such as https://gateway.example, or the node's own, which ends in /recovery/node. A bare IP or a .local name does not work.",
 	foreign_gateway: 'This address leads to another node.',
+	too_many: `A node has at most ${MAX_URLS} addresses. Take one off the list first.`,
 };
 
 /** A gateway's state, with the badge's tone. */
