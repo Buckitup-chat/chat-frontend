@@ -35,6 +35,10 @@ export const useRecoveryRoundsStore = defineStore('recoveryRounds', () => {
 
 	/** The live round on the account's backup, or null. */
 	const alert = ref(null);
+	/** The account's registered secret, as last read from its slot, or null. */
+	const watched = ref(null);
+	/** The secret the last check got the chain's answer about; null when it got none. */
+	const answered = ref(null);
 	const ack = ref({});
 	const stopping = ref(null);
 	const lastError = ref(null);
@@ -69,8 +73,10 @@ export const useRecoveryRoundsStore = defineStore('recoveryRounds', () => {
 		lastCheckAt = Date.now();
 		const b = await readBackup(owner);
 		if ($userPQ.currentUserHash !== owner) return;
+		watched.value = b?.secretId ?? null;
 		if (!b?.secretId) {
 			alert.value = null;
+			answered.value = null;
 			return;
 		}
 		const c = chainOf();
@@ -82,11 +88,13 @@ export const useRecoveryRoundsStore = defineStore('recoveryRounds', () => {
 			// The chain refused the question: no such secret now. Read the slot again next time.
 			backup = null;
 			alert.value = null;
+			answered.value = null;
 			return;
 		}
 		if ($userPQ.currentUserHash !== owner) return;
 		if (!roundIsLive(state)) {
 			alert.value = null;
+			answered.value = b.secretId;
 			return;
 		}
 		const secret = await c.readSecret(b.secretId);
@@ -95,9 +103,11 @@ export const useRecoveryRoundsStore = defineStore('recoveryRounds', () => {
 			if (secret?.revoked) revoked.add(b.secretId);
 			backup = null;
 			alert.value = null;
+			answered.value = secret ? b.secretId : null;
 			return;
 		}
 		alert.value = alertOf(b.secretId, secret, state);
+		answered.value = b.secretId;
 	};
 
 	let checking = null;
@@ -112,7 +122,10 @@ export const useRecoveryRoundsStore = defineStore('recoveryRounds', () => {
 		if (checking && !fresh) return checking;
 		const run = (checking ?? Promise.resolve())
 			.then(() => checkOnce(owner))
-			.catch((e) => console.warn('[recovery] round check failed:', e))
+			.catch((e) => {
+				console.warn('[recovery] round check failed:', e);
+				if ($userPQ.currentUserHash === owner) answered.value = null;
+			})
 			.finally(() => {
 				if (checking === run) checking = null;
 			});
@@ -187,6 +200,8 @@ export const useRecoveryRoundsStore = defineStore('recoveryRounds', () => {
 		() => $userPQ.currentUserHash,
 		(owner) => {
 			alert.value = null;
+			watched.value = null;
+			answered.value = null;
 			backup = null;
 			revoked.clear();
 			stopWatching();
@@ -198,5 +213,5 @@ export const useRecoveryRoundsStore = defineStore('recoveryRounds', () => {
 		{ immediate: true },
 	);
 
-	return { alert, shown, stopping, lastError, check, acknowledge, stop, stopWatching };
+	return { alert, watched, answered, ack, shown, stopping, lastError, check, acknowledge, stop, stopWatching };
 });

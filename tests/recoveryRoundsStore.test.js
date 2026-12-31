@@ -19,7 +19,7 @@ const calls = [];
 const backupStore = reactive({ run: null, reshare: null });
 
 vi.mock('@/store/userPQ.store', () => ({ userPQStore: () => user }));
-vi.mock('@/store/recoveryBackup.store', () => ({ BACKUP_SLOT: 'recovery_backup', useRecoveryBackupStore: () => backupStore }));
+vi.mock('@/store/recoveryBackup.store', () => ({ BACKUP_SLOT: 'recovery_backup', NODES_SLOT: 'recovery_nodes', useRecoveryBackupStore: () => backupStore }));
 vi.mock('@/libs/EncryptionManagerPQ', () => ({
 	EncryptionManagerPQ: {
 		getInstance: () => ({
@@ -73,6 +73,8 @@ beforeEach(() => {
 	H.chain.stateReads = 0;
 	calls.length = 0;
 	localStorage.clear();
+	// The servers' own alerts (recoveryAlertsScreen.test.ts): none answers here
+	vi.stubGlobal('fetch', async () => Promise.reject(new TypeError('Failed to fetch')));
 });
 afterEach(() => store?.stopWatching());
 
@@ -229,7 +231,8 @@ describe('the banner', () => {
 		expect(w.text()).toContain('Someone started recovering your account');
 		await w.findAll('button')[1].trigger('click');
 		await Promise.resolve();
-		expect(fire).toHaveBeenCalled();
+		// The app’s dialogs have no confirm button unless they ask for one
+		expect(fire).toHaveBeenCalledWith(expect.objectContaining({ showConfirmButton: true }));
 		expect(s.shown).not.toBeNull();
 		await w.findAll('button')[0].trigger('click');
 		await new Promise((r) => setTimeout(r, 0));
@@ -255,15 +258,16 @@ describe('the banner', () => {
 			store = useRecoveryRoundsStore();
 			await vi.advanceTimersByTimeAsync(0);
 			const w = mount(RecoveryAlertBanner, { global: { provide: { $swal: { fire: vi.fn() } } } });
-			expect(vi.getTimerCount()).toBe(1); // the store's poll, no countdown
+			await vi.advanceTimersByTimeAsync(0);
+			const idle = vi.getTimerCount(); // the stores' polls, no countdown
 			chainState = RoundState.Voting;
 			await store.check({ fresh: true });
 			await nextTick();
-			expect(vi.getTimerCount()).toBe(2);
+			expect(vi.getTimerCount()).toBe(idle + 1);
 			chainState = RoundState.None;
 			await store.check({ fresh: true });
 			await nextTick();
-			expect(vi.getTimerCount()).toBe(1);
+			expect(vi.getTimerCount()).toBe(idle);
 			w.unmount();
 		} finally {
 			vi.useRealTimers();

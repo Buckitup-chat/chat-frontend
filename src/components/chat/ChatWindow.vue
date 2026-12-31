@@ -22,19 +22,20 @@
             <span class="peer-id" data-test="peer-short-id">[{{ peerShortId }}]</span>
             <span v-if="peerStatus === 'confirmed'" class="peer-met-icon" role="img" aria-label="Met in person"><UiIcon name="shield" :size="20" /></span>
           </span>
-          <span v-if="peerStatus === 'confirmed'" class="peer-status _met" data-test="peer-status">Met in person</span>
+          <span v-if="serverAlerts" class="peer-status" data-test="peer-status">Recovery alerts from your server</span>
+          <span v-else-if="peerStatus === 'confirmed'" class="peer-status _met" data-test="peer-status">Met in person</span>
           <span v-else-if="peerStatus === 'stranger'" class="peer-status" data-test="peer-status">Not in your contacts</span>
           <!-- The handshake chip's line: the chip is a button of its own, laid over this space. -->
           <span v-else-if="peerStatus === 'contact'" class="peer-status _chip-slot" aria-hidden="true"></span>
         </span>
       </button>
       <!-- Saved without the in-person handshake: the way to do it, under the name but apart from the profile button. -->
-      <button v-if="peerStatus === 'contact'" type="button" class="handshake-chip" aria-label="Handshake not done. Scan to confirm"
+      <button v-if="peerStatus === 'contact' && !serverAlerts" type="button" class="handshake-chip" aria-label="Handshake not done. Scan to confirm"
         data-test="peer-handshake" @click="emit('confirmHandshake')">
         <UiIcon name="qr" :size="14" />Handshake not done<UiIcon name="chevronRight" :size="14" />
       </button>
       </div>
-      <button v-if="peerStatus === 'stranger'" type="button" class="peer-add" :disabled="addingContact" data-test="peer-add"
+      <button v-if="peerStatus === 'stranger' && !serverAlerts" type="button" class="peer-add" :disabled="addingContact" data-test="peer-add"
         :aria-label="`Add ${title} to contacts`" @click="emit('addContact')">
         <UiIcon name="personAdd" :size="18" />Add
       </button>
@@ -92,7 +93,7 @@
     <!-- Messages Area -->
     <div class="chat-body flex-grow-1 p-3 overflow-y-auto" :class="peerDialog ? `_peer _${peerStatus}` : ''" ref="messagesContainer">
       <!-- The other side's key was never checked in person. -->
-      <div v-if="peerDialog && peerStatus !== 'confirmed'" class="handshake-notice" role="note" data-test="handshake-notice">
+      <div v-if="peerDialog && peerStatus !== 'confirmed' && !serverAlerts" class="handshake-notice" role="note" data-test="handshake-notice">
         The counterparty is not confirmed by a handshake
       </div>
       <!-- A short dialog sits above the composer, under the notice. -->
@@ -555,6 +556,11 @@ const props = defineProps({
   peerShortId: {
     type: String,
     default: ''
+  },
+  /** The peer is the bot this server sends recovery alerts with: said instead of who it is to the account. */
+  serverAlerts: {
+    type: Boolean,
+    default: false
   },
   /** The peer is being added to contacts: the header's Add waits. */
   addingContact: {

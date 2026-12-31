@@ -1,0 +1,31 @@
+@import '@/scss/breakpoints.scss';
+
+// One card of the alerts' screen: a title line and what follows it.
+._card {
+	display: flex;
+	flex-direction: column;
+	gap: var(--space-3);
+	padding: var(--space-4);
+
+	@include media-breakpoint-up(md) {
+		padding: var(--space-5);
+	}
+
+	p { margin: 0; }
+}
+
+._head {
+	display: flex;
+	align-items: center;
+	gap: var(--space-2);
+
+	h2 {
+		flex: 1;
+		min-width: 0;
+		margin: 0;
+		overflow-wrap: anywhere;
+		font-size: var(--text-lg);
+		line-height: var(--leading-lg);
+		font-weight: var(--weight-medium);
+	}
+}

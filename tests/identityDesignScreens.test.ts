@@ -91,6 +91,17 @@ describe('a person\'s dialog header', () => {
 		expect(w.emitted('addContact')).toBeUndefined();
 	});
 
+	it('for this server’s alert bot: says what it is, and asks for no handshake', () => {
+		const w = render({ peerStatus: 'stranger', title: 'KeyWitnessBot_x', serverAlerts: true });
+		expect(w.get('[data-test="peer-status"]').text()).toBe('Recovery alerts from your server');
+		for (const part of ['handshake-notice', 'peer-add']) expect(w.find(`[data-test="${part}"]`).exists(), part).toBe(false);
+	});
+
+	it('for a bot that only has the name: the same as for anyone', () => {
+		const w = render({ peerStatus: 'stranger', title: 'KeyWitnessBot_x' });
+		expect(w.get('[data-test="peer-status"]').text()).toBe('Not in your contacts');
+	});
+
 	it('for someone outside the contacts: says so, and Add adds without confirming', async () => {
 		const w = render({ peerStatus: 'stranger' });
 		expect(w.get('[data-test="peer-status"]').text()).toBe('Not in your contacts');
