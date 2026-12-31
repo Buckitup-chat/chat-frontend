@@ -25,6 +25,7 @@ import {
 	nodeIdOf,
 	nodeIsUp,
 	currentNode,
+	withinBudget,
 	openRelease,
 	sealShare,
 	releaseMessage,
@@ -357,12 +358,51 @@ describe('a node behind two gateways', () => {
 		}
 	});
 
-	it('takes the node\u2019s own refusal from the first, and fails when no gateway reaches it', async () => {
-		const refusing = through({}, () => jsonOf(403, { error: 'canDecrypt=false' }));
+	it.each<[string, () => Response]>([
+		['a gateway that is switched off', () => jsonOf(404, { error: 'not_found' })],
+		['a gateway with too many requests', () => jsonOf(429, { error: 'rate_limited' })],
+		['another node', () => jsonOf(401, { error: 'recipient_mismatch' })],
+		['a forged refusal', () => jsonOf(403, { error: 'not_allowed' })],
+		['a release that does not open', () => jsonOf(200, { nodeId: NODE_ID, version: 4, share_ecies: SHARE_ECIES.replace(/.$/, '0') })],
+		['a release without its fields', () => jsonOf(200, { nodeId: NODE_ID })],
+	])('releases through the second when the first answers as %s', async (_name, first) => {
+		const g = through({ gw1: first }, holder);
+		expect(await requestRelease(behindGateways, SECRET_ID, RECIPIENT_PRIV, { fetch: g.fetch })).toEqual({ version: 4, share: SHARE });
+		expect(g.requests.map((r) => r.gateway)).toEqual(['gw1', 'gw2']);
+	});
+
+	it('deposits through the second when the first says who it is but takes no more requests', async () => {
+		let asked = 0;
+		// /info gets through at gw1, the deposit after it does not.
+		const g = through({ gw1: () => ((asked += 1) === 1 ? jsonOf(200, ENDORSED) : jsonOf(429, { error: 'rate_limited' })) }, holder);
+		expect(await depositShare(behindGateways, { id: SECRET_ID, version: 1, share: SHARE }, OWNER_PRIV, { fetch: g.fetch })).toEqual({ staged: false });
+		expect(g.requests.map((r) => `${r.gateway}${r.path}`)).toEqual(['gw1/info', 'gw1/shares', 'gw2/info', 'gw2/shares']);
+	});
+
+	it('reports the refusal when no URL succeeds, and that nothing answers when none refused', async () => {
+		const refusing = through({ gw2: stopped[1][1] }, () => jsonOf(403, { error: 'canDecrypt=false' }));
 		await expect(requestRelease(behindGateways, SECRET_ID, RECIPIENT_PRIV, { fetch: refusing.fetch })).rejects.toMatchObject({ status: 403 });
-		expect(refusing.requests).toHaveLength(1);
+		expect(refusing.requests).toHaveLength(2);
 		const none = through({ gw1: stopped[0][1], gw2: stopped[1][1] }, holder);
 		await expect(requestRelease(behindGateways, SECRET_ID, RECIPIENT_PRIV, { fetch: none.fetch })).rejects.toMatchObject({ status: 503 });
+	});
+
+	it('ends the search at once when the caller cancels', async () => {
+		const cancel = new AbortController();
+		const g = through({ gw1: () => (cancel.abort(new Error('user left')), Promise.reject(cancel.signal.reason)) }, holder);
+		await expect(requestRelease(behindGateways, SECRET_ID, RECIPIENT_PRIV, { fetch: g.fetch, signal: cancel.signal })).rejects.toThrow('user left');
+		expect(g.requests).toHaveLength(1);
+	});
+
+	it('tells another node at a URL from this one having lost the share', async () => {
+		const stranger = () => jsonOf(200, { nodeId: OTHER_ID });
+		const lost = (path: string) => (path === '/health' ? holder(path) : jsonOf(404, { error: 'no share for this id on this node' }));
+		// The node may still hold it behind the gateway that does not answer.
+		const unknown = through({ gw1: stranger, gw2: stopped[1][1] }, holder);
+		await expect(holdingOf(behindGateways, SECRET_ID, { fetch: unknown.fetch })).rejects.toBeInstanceOf(NodeError);
+		expect(await holdingOf(behindGateways, SECRET_ID, { fetch: through({ gw1: stranger }, lost).fetch })).toBeNull();
+		expect(await holdingOf(behindGateways, SECRET_ID, { fetch: through({ gw1: stranger, gw2: stranger }, holder).fetch })).toBeNull();
+		expect(await holdingOf(behindGateways, SECRET_ID, { fetch: through({ gw1: stranger }, holder).fetch })).toBe(3);
 	});
 
 	it('holds when any gateway shows it, is lost when one says so, and is unknown when none answers', async () => {
@@ -384,9 +424,45 @@ describe('a node a recovering device finds', () => {
 	it('is reached through the one committed URL still live, then at its newest URLs', async () => {
 		const g = through({ gw1: stopped[0][1] }, (path) => (path === '/info' ? jsonOf(200, signedMove) : holder(path)));
 		const now = await currentNode(behindGateways, deployment, { fetch: g.fetch });
-		expect(now).toEqual({ id: NODE_ID, urls: [...moved.urls, ...VIA] });
+		// The URL that answered first, then the descriptor's, then the committed.
+		expect(now).toEqual({ id: NODE_ID, urls: [VIA[1], ...moved.urls, VIA[0]] });
 		expect(await requestRelease(now, SECRET_ID, RECIPIENT_PRIV, { fetch: g.fetch })).toEqual({ version: 4, share: SHARE });
-		expect(g.requests.at(-1)!.gateway).toBe('gw3');
+		expect(g.requests.at(-1)!.gateway).toBe('gw2');
+		// Through the new URL once the committed ones are gone.
+		const gone = through({ gw1: stopped[0][1], gw2: stopped[0][1] }, holder);
+		expect(await requestRelease(now, SECRET_ID, RECIPIENT_PRIV, { fetch: gone.fetch })).toEqual({ version: 4, share: SHARE });
+		expect(gone.requests.at(-1)!.gateway).toBe('gw3');
+	});
+
+	it('is found without waiting for a URL that hangs, and is asked first where it answered', async () => {
+		const g = through({ gw1: () => new Promise<Response>(() => {}) }, holder);
+		const now = await currentNode(behindGateways, deployment, { fetch: g.fetch });
+		expect(now.urls[0]).toBe(VIA[1]);
+		expect(await requestRelease(now, SECRET_ID, RECIPIENT_PRIV, { fetch: g.fetch })).toEqual({ version: 4, share: SHARE });
+		expect(g.requests.filter((r) => r.path.endsWith('/release')).map((r) => r.gateway)).toEqual(['gw2']);
+	});
+
+	it('fails as not answering when its time runs out, but leaves a cancellation to the caller', async () => {
+		const hangs = ((...[, init]: Parameters<typeof fetch>) =>
+			new Promise((_resolve, reject) => init?.signal?.addEventListener('abort', () => reject(init.signal!.reason)))) as typeof fetch;
+		const release = (opts: { signal: AbortSignal }) =>
+			currentNode(behindGateways, deployment, { ...opts, fetch: hangs }).then((n) => requestRelease(n, SECRET_ID, RECIPIENT_PRIV, { ...opts, fetch: hangs }));
+		await expect(withinBudget(behindGateways, release, { budgetMs: 20 })).rejects.toMatchObject({ status: 0 });
+		const cancel = new AbortController();
+		const pending = withinBudget(behindGateways, release, { signal: cancel.signal });
+		cancel.abort(new Error('user left'));
+		await expect(pending).rejects.toThrow('user left');
+	});
+
+	it('is not taken from a descriptor with more URLs than a node may list', async () => {
+		const listing = (n: number) => {
+			const fields = { ...unsigned, urls: [URL_, ...Array.from({ length: n - 1 }, (_, i) => `https://gw${i}.example/recovery/via/${NODE_ID}`)] };
+			return { ...ENDORSED, ...fields, node_sig: '0x' + bytesToHex(secp.sign(sha3_256(descriptorBytes(fields)), hexToBytes(NODE_PRIV.slice(2))).toCompactRawBytes()) };
+		};
+		const serving = (d: unknown) => ({ fetch: fakeNode(() => ({ status: 200, body: d })).fetch });
+		expect((await currentNode(node, deployment, serving(listing(16)))).urls).toHaveLength(16);
+		expect(await currentNode(node, deployment, serving(listing(17)))).toEqual(node);
+		expect(verifyDescriptor(listing(17), { url: URL_, deployment }, operator)).toEqual({ ok: false, reason: 'malformed' });
 	});
 
 	it('keeps to the committed URLs when no descriptor of that node verifies', async () => {

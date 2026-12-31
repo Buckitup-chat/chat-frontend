@@ -157,7 +157,7 @@ const messages = computed(() =>
 			if (p.kind === 'gateway_cut') {
 				return {
 					key: `gw${p.gateway}`,
-					text: `${p.only.length} of these nodes can be reached only through the gateway ${p.gateway}. If it stops, ${p.reachable} can be reached and ${p.need} are needed. Add another operator's gateway to a node behind ${p.gateway}, or replace it with a node that does not depend on this gateway.`,
+					text: `${p.only.length} of these nodes can be reached only through the server ${p.gateway}: it is their gateway, or they run on it. If it stops, ${p.reachable} can be reached and ${p.need} are needed. Add another operator's gateway to a node that depends on ${p.gateway}, or replace it with a node that does not.`,
 				};
 			}
 			if (p.kind === 'threshold' && p.nodes < 2) return { key: 'thr', text: 'Pick at least 2 nodes.' };

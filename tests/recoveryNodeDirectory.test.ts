@@ -87,6 +87,18 @@ describe('checking a node by address', () => {
 		expect(out).toEqual({ nodes: [{ descriptor: newer, online: true }], refused: {} });
 	});
 
+	it('lists a node found through its second gateway, and does not refuse the first, which is down', async () => {
+		const via = (gw: string) => `https://${gw}.example/recovery/via/${ID}`;
+		const d = signed([via('gw1'), via('gw2')], 1);
+		const fetchImpl = (async (url: string) => {
+			if (url.startsWith(via('gw1'))) throw new TypeError('fetch failed');
+			return new Response(JSON.stringify(url.endsWith('/info') ? d : { nodeId: ID }), { status: 200 });
+		}) as unknown as typeof fetch;
+		expect(await knownNodes([via('gw1'), via('gw2')], deps({ fetch: fetchImpl }))).toEqual({ nodes: [{ descriptor: d, online: true }], refused: {} });
+		// Without the second, there is no node to list, and the address says why.
+		expect(await knownNodes([via('gw1')], deps({ fetch: fetchImpl }))).toEqual({ nodes: [], refused: { [via('gw1')]: { state: 'refused', reason: 'unreachable' } } });
+	});
+
 	it('refuses a node one of whose URLs no set may name', async () => {
 		for (const bad of ['https://192.168.1.24/recovery/node', `https://gw.example/recovery/via/n_${'0'.repeat(32)}`, 'https://a.example/x https://b.example/x']) {
 			const d = signed([URL_, bad], 1);

@@ -164,8 +164,18 @@ describe('a node set', () => {
 			// A route appended to it would land in the query or the fragment.
 			`n_${'0'.repeat(32)}@https://a.example/x?q=1`,
 			`n_${'0'.repeat(32)}@https://a.example/x#f`,
+			// More URLs than a node may list.
+			`n_${'0'.repeat(32)}@${Array.from({ length: 17 }, (_, i) => `https://a${i}.example/x`).join(' ')}`,
+			// A gateway under another name than the gateway rule knows it by.
+			`n_${'0'.repeat(32)}@https://gw1.example/recovery/%76ia/n_${'0'.repeat(32)}`,
+			`n_${'0'.repeat(32)}@https://gw1.example./recovery/via/n_${'0'.repeat(32)}`,
+			`n_${'0'.repeat(32)}@https://gw1.example/recovery/via/n_${'0'.repeat(32)}/x`,
+			`n_${'0'.repeat(32)}@https://gw1.example/recovery/via/n_${'1'.repeat(32)}/recovery/via/n_${'0'.repeat(32)}`,
 		]) {
-			expect(() => parseNodeEntry(bad)).toThrow(NodeSetError);
+			expect(() => parseNodeEntry(bad), bad).toThrow(NodeSetError);
+		}
+		for (const url of [`https://gw1.example/recovery/via/n_${'0'.repeat(32)}`, `https://gw1.example:8443/chat/recovery/via/n_${'0'.repeat(32)}`, 'https://a.example/any/path']) {
+			expect(parseNodeEntry(`n_${'0'.repeat(32)}@${url}`).urls).toEqual([url]);
 		}
 		expect(parseNodeEntry(nodes[0])).toEqual({ id: 'n_' + '0'.repeat(32), urls: ['https://a.example/recovery/node'] });
 		expect(parseNodeEntry(`n_${'0'.repeat(32)}@https://a.example/@x`).urls).toEqual(['https://a.example/@x']);

@@ -17,7 +17,7 @@ import { followPeersWhoWrote, peersWhoWrote } from '@/lib/data/inboundDialogs';
 import { RecoveryChain } from '@/lib/recovery/chain';
 import { deploymentNamespace, maybeRecoveryDeployment } from '@/lib/recovery/deployments';
 import { parseSecretRef } from '@/lib/recovery/holdings';
-import { currentNode, requestRelease } from '@/lib/recovery/nodeClient';
+import { currentNode, requestRelease, withinBudget } from '@/lib/recovery/nodeClient';
 import { fetchVault } from '@/lib/recovery/vault';
 import { bindingFor, canRestart, findSecretRef, setAsideGuardians } from '@/lib/recovery/restoring';
 import { newMemo, newProgress, restarted, restorePass, wrapKeyFrom } from '@/lib/recovery/restoreFlow';
@@ -117,7 +117,7 @@ export const useRecoveryRestoreStore = defineStore('recoveryRestore', () => {
 		},
 		chain: chainOf(),
 		// The set's URLs may be old: any that still reaches the node names its current ones.
-		release: async (node, id, key) => requestRelease(await currentNode(node, deployment), id, key),
+		release: (node, id, key) => withinBudget(node, async (opts) => requestRelease(await currentNode(node, deployment, opts), id, key, opts)),
 		save,
 		now: nowSec,
 	});

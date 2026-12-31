@@ -17,7 +17,7 @@ import type { VerifiedCard } from '@buckitup/pq-client/verifyCard';
 import { nodeShareDigest } from 'backitup-secret-recovery-sdk/lib/constants/messages';
 import type { Deployment } from './deployments';
 import { addressOf, personalSignHex } from './evmSign';
-import { NodeSetError, parseNodeUrl, reachesNode, type NodeRef } from './nodeSet';
+import { MAX_NODE_URLS, NodeSetError, parseNodeUrl, reachesNode, type NodeRef } from './nodeSet';
 
 export type { NodeRef };
 
@@ -68,6 +68,7 @@ const isDescriptor = (d: unknown): d is NodeDescriptor => {
 		['id', 'chain', 'contract', 'operator', 'node_pubkey', 'node_sig'].every((k) => typeof o[k] === 'string') &&
 		Array.isArray(o.urls) &&
 		o.urls.length > 0 &&
+		o.urls.length <= MAX_NODE_URLS &&
 		o.urls.every((u) => typeof u === 'string') &&
 		Number.isSafeInteger(o.issued_at) &&
 		(o.operator_sig === null || typeof o.operator_sig === 'string')
@@ -315,26 +316,31 @@ const answeredAs = (node: NodeRef, url: string, r: { status: number; body: any }
 	if (r.body?.nodeId !== node.id) throw new NodeError(url, 0, `answered as ${r.body?.nodeId}, not ${node.id}`);
 };
 
-/** The node was not reached at this URL: nothing answered, or a gateway without it, or something else than the node. */
-const notReached = (e: unknown): e is NodeError => e instanceof NodeError && [0, 503, 504].includes(e.status);
+/** Says nothing of what was asked: nothing answered, or something else than the node, or a gateway without it or too busy for it. */
+const notReached = (e: NodeError): boolean => [0, 429, 503, 504].includes(e.status);
 
 /**
  * `ask` at the node's URLs in order, until one reaches it (pq_recovery_node_gateway
  * § The client). `ask` builds its request anew each time, nonce included: one
- * that did arrive, through a gateway too slow to say so, is not repeated. The
- * node's own refusal is its answer at every URL, so it ends the search.
+ * that did arrive, through a gateway too slow to say so, is not repeated. A
+ * refusal moves on as well: nothing in it proves that it is the node's and not
+ * the gateway's, so it is final only when no URL is left. Then the first
+ * refusal is thrown, or, when no URL gave one, the last failure.
  */
 const throughUrls = async <T>(node: NodeRef, ask: (url: string) => Promise<T>): Promise<T> => {
-	let last: unknown;
+	let refusal: NodeError | null = null;
+	let last: NodeError | null = null;
 	for (const url of node.urls) {
 		try {
 			return await ask(url);
 		} catch (e) {
-			if (!notReached(e)) throw e;
+			// The caller's cancellation, or a fault of our own: no other URL helps.
+			if (!(e instanceof NodeError)) throw e;
 			last = e;
+			if (!notReached(e)) refusal ??= e;
 		}
 	}
-	throw last;
+	throw refusal ?? last;
 };
 
 /** The node's descriptor, unverified: `verifyDescriptor` decides what it is worth. */
@@ -347,19 +353,47 @@ export const fetchDescriptor = async (url: string, opts: NodeClientOptions = {})
 /**
  * `node` as it is reached now (pq_recovery_node_gateway § "node_set carries the
  * URLs"): those a set committed to are hints, and the descriptor any of them
- * serves, signed by the key the id commits to, names the current ones. The
- * committed stay behind them. Without a descriptor, `node` as it was.
+ * serves, signed by the key the id commits to, names the current ones. All are
+ * asked at once, and the first descriptor that verifies is taken: a URL that
+ * hangs holds up nothing. The URL that answered comes first, then the
+ * descriptor's, then the committed. Without a descriptor, `node` as it was.
  */
 export const currentNode = async (node: NodeRef, deployment: NodeDeployment, opts: NodeClientOptions = {}): Promise<NodeRef> => {
-	for (const url of node.urls) {
-		try {
-			const d = await fetchDescriptor(url, opts);
-			if (isDescriptor(d) && d.id === node.id && !nodeRefusal(d, deployment)) return { id: node.id, urls: [...new Set([...d.urls, ...node.urls])] };
-		} catch (e) {
-			if (!(e instanceof NodeError)) throw e;
-		}
+	const asked = node.urls.map(async (url) => {
+		const d = await fetchDescriptor(url, opts);
+		if (!isDescriptor(d) || d.id !== node.id || nodeRefusal(d, deployment)) throw new NodeError(url, 0, `serves no descriptor of ${node.id}`);
+		return { id: node.id, urls: [...new Set([url, ...d.urls, ...node.urls])] };
+	});
+	try {
+		return await Promise.any(asked);
+	} catch (e) {
+		const cancelled = (e as AggregateError).errors.find((reason) => !(reason instanceof NodeError));
+		if (cancelled) throw cancelled;
+		return node;
 	}
-	return node;
+};
+
+/** How long one node may take over everything asked of it, however many URLs it lists. */
+const NODE_BUDGET_MS = 45_000;
+
+/**
+ * `ask` with a total time for the node: when it runs out, the node fails as
+ * one that does not answer. The caller's own cancellation stays theirs.
+ */
+export const withinBudget = async <T>(
+	node: NodeRef,
+	ask: (opts: { signal: AbortSignal }) => Promise<T>,
+	{ signal, budgetMs = NODE_BUDGET_MS }: { signal?: AbortSignal; budgetMs?: number } = {},
+): Promise<T> => {
+	const limit = withTimeout(signal, budgetMs);
+	try {
+		return await ask({ signal: limit.signal });
+	} catch (e) {
+		if (e instanceof NodeError || signal?.aborted || !limit.signal.aborted) throw e;
+		throw new NodeError(node.urls[0], 0, `no URL of ${node.id} gave an answer in ${budgetMs} ms`);
+	} finally {
+		limit.done();
+	}
 };
 
 /** The key of the node at `url`, which must be `node`'s: the id is its hash. */
@@ -455,11 +489,14 @@ export const requestRelease = async (
 	});
 };
 
+/** What answers at a URL is a node, but not the one asked for. */
+const ANOTHER_NODE = Symbol('another node');
+
 /** What the node at `url` says it holds, as holdingOf reads it. */
-const holdingAt = async (url: string, node: NodeRef, id: string, opts: NodeClientOptions): Promise<number | null> => {
+const holdingAt = async (url: string, node: NodeRef, id: string, opts: NodeClientOptions): Promise<number | null | typeof ANOTHER_NODE> => {
 	const answering = await nodeAt(url, opts);
 	if (answering === null) throw new NodeError(url, 0, 'is not a node');
-	if (answering !== node.id) return null;
+	if (answering !== node.id) return ANOTHER_NODE;
 	const r = await call(url, `/shares/${id.toLowerCase()}`, {}, opts);
 	// The node's own 404 carries its JSON error; a proxy's, for a node that is
 	// not there, does not, and is no evidence the share is gone.
@@ -470,19 +507,21 @@ const holdingAt = async (url: string, node: NodeRef, id: string, opts: NodeClien
 
 /**
  * The version `node` holds for secret `id`, or null when it holds none — a
- * node that is up but wiped counts as lost, and so does a URL now answered by
- * another node: a node that loses its key loses its id with its shares.
- * One URL that shows it holds is enough; it is lost when none does and one
- * says so. Throws NodeError when nothing answers, which is not the same as
- * holding nothing. All URLs are asked at once: a stopped gateway must not use
- * up the time the others have.
+ * node that is up but wiped counts as lost. One URL that shows it holds is
+ * enough; it is lost when none does and one says so. Another node at a URL
+ * says nothing about this one while a further URL does not answer; at every
+ * URL it means lost: a node that loses its key loses its id with its shares.
+ * Throws NodeError otherwise, as not knowing is not holding nothing. All URLs
+ * are asked at once: a stopped gateway must not use up the time the others have.
  */
 export const holdingOf = async (node: NodeRef, id: string, opts: NodeClientOptions = {}): Promise<number | null> => {
 	const answers = await Promise.allSettled(node.urls.map((url) => holdingAt(url, node, id, opts)));
 	const failures = answers.flatMap((a) => (a.status === 'rejected' ? [a.reason] : []));
 	const cancelled = failures.find((e) => !(e instanceof NodeError));
 	if (cancelled) throw cancelled;
-	const versions = answers.flatMap((a) => (a.status === 'fulfilled' ? [a.value] : []));
-	if (versions.length === 0) throw failures[0];
-	return versions.find((v) => v !== null) ?? null;
+	const said = answers.flatMap((a) => (a.status === 'fulfilled' ? [a.value] : []));
+	const version = said.find((v) => typeof v === 'number');
+	if (version !== undefined) return version;
+	if (said.includes(null) || !failures.length) return null;
+	throw failures[0];
 };

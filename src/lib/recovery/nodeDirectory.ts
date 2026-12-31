@@ -45,7 +45,11 @@ export const checkNode = async (url: string, deps: DirectoryDeps): Promise<NodeC
 	return { state: 'ready', node: { descriptor: verdict.descriptor, online } };
 };
 
-/** Every address checked; those that verify, as known nodes: one that several addresses reach once, by its newest descriptor. */
+/**
+ * Every address checked; those that verify, as known nodes: one that several
+ * addresses reach once, by its newest descriptor. An address of such a node
+ * that does not answer is not refused: the node is listed.
+ */
 export const knownNodes = async (urls: readonly string[], deps: DirectoryDeps): Promise<{ nodes: KnownNode[]; refused: Record<string, NodeCheck> }> => {
 	const checks = await Promise.all([...new Set(urls)].map(async (url) => [url, await checkNode(url, deps)] as const));
 	const nodes = new Map<string, KnownNode>();
@@ -58,6 +62,10 @@ export const knownNodes = async (urls: readonly string[], deps: DirectoryDeps): 
 		const { descriptor, online } = check.node;
 		const known = nodes.get(descriptor.id);
 		nodes.set(descriptor.id, known ? { descriptor: newerDescriptor(known.descriptor, descriptor), online: known.online || online } : check.node);
+	}
+	for (const url of [...nodes.values()].flatMap((n) => n.descriptor.urls)) {
+		const check = refused[url];
+		if (check?.state === 'refused' && check.reason === 'unreachable') delete refused[url];
 	}
 	return { nodes: [...nodes.values()], refused };
 };

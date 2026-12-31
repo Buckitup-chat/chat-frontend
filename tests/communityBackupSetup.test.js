@@ -203,8 +203,8 @@ describe('Nodes', () => {
 		setup({ nodes: [a, b, c] });
 		const w = render(Screen_Nodes);
 		expect(w.findAll('[data-test="node-row"]')[0].text()).toContain('via gw1.example.org');
-		expect(at(w, 'node-problem').text()).toContain('2 of these nodes can be reached only through the gateway gw1.example.org. If it stops, 1 can be reached and 2 are needed.');
-		expect(at(w, 'node-problem').text()).toContain('replace it with a node that does not depend on this gateway');
+		expect(at(w, 'node-problem').text()).toContain('2 of these nodes can be reached only through the server gw1.example.org: it is their gateway, or they run on it. If it stops, 1 can be reached and 2 are needed.');
+		expect(at(w, 'node-problem').text()).toContain('replace it with a node that does not.');
 		expect(at(render(Screen_Guardians), 'next').attributes('disabled')).toBeDefined();
 	});
 

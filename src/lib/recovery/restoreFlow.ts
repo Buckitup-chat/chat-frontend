@@ -299,26 +299,30 @@ export const restorePass = async (progress: RestoreProgress, deps: RestoreDeps, 
 	const nodes = nodesOf(returns.nodeSet);
 	const usable = () => usableNodeShares(releasesFor(memo, ref.id, candidate, nodes, version).map((r) => r.share)).shares.length;
 	if (nodes.length && round.phase === 'window' && usable() < returns.nodeSet!.threshold && (await deps.chain.canDecrypt(candidate, ref.id))) {
-		// All of them, in the set's order, until the node threshold: the spares count.
-		for (const node of nodes) {
-			if (usable() >= returns.nodeSet!.threshold) break;
+		// All of them at once, the spares too: one that hangs must not hold up the others.
+		const askable = nodes.filter((node) => {
 			const key = releaseKey(ref.id, candidate, node);
-			if (memo.releases.has(key)) continue;
 			const failed = memo.nodeFailures.get(key);
-			if (failed && now - failed.at < NODE_RETRY_SEC) continue;
-			try {
-				const released = await deps.release(node, ref.id, p.candidateKey);
-				if (released.version !== version) {
-					memo.nodeFailures.set(key, { reason: `it holds version ${released.version}, not ${version}`, at: now });
-					continue;
+			return !memo.releases.has(key) && !(failed && now - failed.at < NODE_RETRY_SEC);
+		});
+		const asked = await Promise.allSettled(
+			askable.map(async (node) => {
+				const key = releaseKey(ref.id, candidate, node);
+				// Timed when the node failed, not when the pass began: a long pass would make it due again at once.
+				const fail = (reason: string) => memo.nodeFailures.set(key, { reason, at: deps.now() });
+				try {
+					const released = await deps.release(node, ref.id, p.candidateKey);
+					if (released.version !== version) return void fail(`it holds version ${released.version}, not ${version}`);
+					memo.releases.set(key, released);
+					memo.nodeFailures.delete(key);
+				} catch (e) {
+					if (!(e instanceof NodeError)) throw e;
+					fail(e.status === 0 ? 'it does not answer' : e.status === 403 ? 'not yet' : e.message);
 				}
-				memo.releases.set(key, released);
-				memo.nodeFailures.delete(key);
-			} catch (e) {
-				if (!(e instanceof NodeError)) throw e;
-				memo.nodeFailures.set(key, { reason: e.status === 0 ? 'it does not answer' : e.status === 403 ? 'not yet' : e.message, at: now });
-			}
-		}
+			}),
+		);
+		const broken = asked.find((a) => a.status === 'rejected');
+		if (broken) throw broken.reason;
 	}
 	view.nodes = nodes.map((node) => {
 		const key = releaseKey(ref.id, candidate, node);

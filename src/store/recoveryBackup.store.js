@@ -220,18 +220,23 @@ export const useRecoveryBackupStore = defineStore('recoveryBackup', () => {
 			return { userHash, signPkeyB64, name, deletedFlag: false };
 		},
 	});
+	/** The addresses to look for nodes at: the server's and the saved ones, and those only the finished backup's record names. */
 	const nodeUrls = () => {
 		const server = syncedServerNode(typeof ELECTRIC_API_URL !== 'undefined' ? ELECTRIC_API_URL : '/api', location.origin);
-		return [...(server ? [server] : []), ...savedNodeUrls.value];
+		const own = [...(server ? [server] : []), ...savedNodeUrls.value];
+		const finished = run.value?.step === 'done' && !run.value.revokedAt ? run.value.nodes ?? [] : [];
+		return { own, recorded: finished.flatMap((n) => n.urls).filter((url) => !own.includes(url)) };
 	};
 	/** Checks the nodes this account knows; calls made while a check runs share it. */
 	let nodesReading = null;
 	const refreshNodes = () =>
 		(nodesReading ??= (async () => {
 			if (!deployment) return;
-			const out = await knownNodes(nodeUrls(), directoryDeps());
+			const { own, recorded } = nodeUrls();
+			const out = await knownNodes([...own, ...recorded], directoryDeps());
 			nodes.value = out.nodes;
-			refusedNodes.value = out.refused;
+			// A recorded address gets no row of its own: the setup shows its node as not answering.
+			refusedNodes.value = Object.fromEntries(Object.entries(out.refused).filter(([url]) => !recorded.includes(url)));
 		})().finally(() => {
 			nodesReading = null;
 		}));
@@ -277,11 +282,11 @@ export const useRecoveryBackupStore = defineStore('recoveryBackup', () => {
 		});
 		return holdingsReading;
 	};
-	/** Checks `url` and, if it verifies, keeps it among this account's nodes. */
+	/** Checks `url` and, if it verifies, keeps it among this account's nodes, with the node's other URLs: any of them may be down later. */
 	const addNodeUrl = async (url) => {
 		const check = await checkNode(url, directoryDeps());
 		if (check.state === 'ready') {
-			const accepted = await em().patchSlotJson(NODES_SLOT, { urls: [...new Set([...savedNodeUrls.value, url])] });
+			const accepted = await em().patchSlotJson(NODES_SLOT, { urls: [...new Set([...savedNodeUrls.value, url, ...check.node.descriptor.urls])] });
 			savedNodeUrls.value = accepted?.urls ?? savedNodeUrls.value;
 			nodes.value = [...nodes.value.filter((n) => n.descriptor.id !== check.node.descriptor.id), check.node];
 		}
