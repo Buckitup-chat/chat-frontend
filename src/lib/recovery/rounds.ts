@@ -48,7 +48,7 @@ export const alertOf = (secretId: string, secret: SecretState | null, state: Rou
 	};
 };
 
-/** What the owner said is theirs, per secret: a round, and once quorum is reached the device it elected. */
+/** What the owner said is theirs, per secret (its id in lowercase, as servers write it): a round, and once quorum is reached the device it elected. */
 export interface RoundAck {
 	round: number;
 	/** The recipient acknowledged, lowercase; null when acknowledged while voting. */
@@ -65,7 +65,7 @@ export const ackOf = (alert: RoundAlert): RoundAck => ({ round: alert.round, rec
  * hands access to someone, so the owner can check it is their new device.
  */
 export const acknowledged = (alert: RoundAlert, ack: Record<string, RoundAck | undefined>): boolean => {
-	const a = ack[alert.secretId];
+	const a = ack[alert.secretId.toLowerCase()];
 	if (!a || typeof a !== 'object' || a.round !== alert.round) return false;
 	if (alert.phase === 'voting') return true;
 	return !!a.recipient && a.recipient === alert.recipient?.toLowerCase();

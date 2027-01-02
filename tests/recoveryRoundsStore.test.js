@@ -12,7 +12,7 @@ import { RoundState } from 'backitup-secret-recovery-sdk/lib/types';
 const OWNER = 'u_' + 'a'.repeat(128);
 const ID = '0x' + 'ab'.repeat(32);
 const user = { currentUserHash: OWNER };
-const H = vi.hoisted(() => ({ slotReads: 0, chain: { secretReads: 0, stateReads: 0 }, revoked: false, gate: null, recipient: '0x' + '00'.repeat(20) }));
+const H = vi.hoisted(() => ({ slotReads: 0, chain: { secretReads: 0, stateReads: 0 }, revoked: false, gate: null, relayerUrl: 'https://relay.example', recipient: '0x' + '00'.repeat(20) }));
 let slot = null;
 let chainState = RoundState.Voting;
 const calls = [];
@@ -28,7 +28,7 @@ vi.mock('@/libs/EncryptionManagerPQ', () => ({
 		}),
 	},
 }));
-vi.mock('@/lib/recovery/deployments', () => ({ maybeRecoveryDeployment: () => ({ chainId: 11155111, relayerUrl: 'https://relay.example' }) }));
+vi.mock('@/lib/recovery/deployments', () => ({ maybeRecoveryDeployment: () => ({ chainId: 11155111, secretRecovery: '0x' + '45'.repeat(20), relayerUrl: H.relayerUrl }) }));
 vi.mock('@/lib/recovery/chain', async (orig) => ({
 	...(await orig()),
 	RecoveryChain: class {
@@ -67,6 +67,7 @@ beforeEach(() => {
 	chainState = RoundState.Voting;
 	H.revoked = false;
 	H.gate = null;
+	H.relayerUrl = 'https://relay.example';
 	H.recipient = '0x' + '00'.repeat(20);
 	H.slotReads = 0;
 	H.chain.secretReads = 0;
@@ -158,6 +159,24 @@ describe('watching the owner’s backup', () => {
 		]);
 		expect(H.slotReads).toBe(1);
 		expect(s.shown).toBeNull();
+	});
+
+	it('stops a round without a record of its secret through the free service, or from the owner’s address where there is none', async () => {
+		const OTHER = '0x' + 'cd'.repeat(32);
+		slot = { run: { secretId: ID, step: 'done', fee: { kind: 'relayer', url: 'https://mine.example' } } };
+		const s = await started();
+		await s.stop({ secretId: OTHER, round: 1 });
+		// The record's own way to pay is for its own secret
+		expect(calls.at(-1)).toMatchObject({ via: 'relayer:https://relay.example', body: { id: OTHER } });
+
+		s.stopWatching();
+		setActivePinia(createPinia());
+		H.relayerUrl = null;
+		const without = await started();
+		await without.stop({ secretId: OTHER, round: 1 });
+		expect(calls.at(-1)).toMatchObject({ via: 'self', body: { id: OTHER } });
+		await without.stop({ secretId: ID, round: 1 });
+		expect(calls.at(-1)).toMatchObject({ via: 'relayer:https://mine.example' });
 	});
 
 	it('after a stop, checks afresh even while an older check is still in flight', async () => {
