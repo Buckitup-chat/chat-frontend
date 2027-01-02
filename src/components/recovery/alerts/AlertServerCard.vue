@@ -16,9 +16,9 @@
 			<button type="button" class="ui-btn _outline _sm" :disabled="!!busy" @click="remove(sub)">Remove</button>
 		</div>
 
-		<div v-if="secret" class="ui-notice" data-test="alert-secret">
-			<p>The receiving end checks each alert with this secret. It is shown only once: keep it now.</p>
-			<CopyField :value="secret" wrap />
+		<div v-for="made in secrets" :key="made.id" class="ui-notice" data-test="alert-secret">
+			<p>The receiving end at <span class="_address">{{ made.address }}</span> checks each alert with this secret. It is shown only once: keep it now.</p>
+			<CopyField :value="made.secret" wrap />
 		</div>
 
 		<div v-if="link" class="ui-notice" data-test="alert-telegram">
@@ -87,9 +87,12 @@ const act = async (name, work) => {
 
 const webhookOpen = ref(false);
 const webhookUrl = ref('');
-const secret = ref(null);
+/** The secrets of the webhooks added on this visit: { id, secret, address }. */
+const secrets = ref([]);
 const addWebhook = () => act('webhook', async () => {
-	secret.value = await store.addWebhook(base, webhookUrl.value.trim());
+	const address = webhookUrl.value.trim();
+	const { id, secret } = await store.addWebhook(base, address);
+	secrets.value = [...secrets.value, { id, secret, address }];
 	webhookUrl.value = '';
 	webhookOpen.value = false;
 });
@@ -109,7 +112,11 @@ const waitForChat = (known, expiresAt) => {
 	}, POLL_MS);
 };
 const addTelegram = () => act('telegram', async () => {
-	const known = new Set((entry.value?.list ?? []).map((s) => s.id));
+	// Read now: a chat missing from an older list would pass for the one that opens the link
+	const list = await store.readSubs(base);
+	if (left) return;
+	if (!list) throw new Error(`${props.server.host} did not list the subscriptions.`);
+	const known = new Set(list.map((s) => s.id));
 	const bought = await store.buyTelegramLink(base);
 	if (left) return;
 	link.value = { state: 'waiting', url: bought.url };
@@ -134,7 +141,7 @@ const remove = async (sub) => {
 	if (!answer?.isConfirmed) return;
 	await act('remove', async () => {
 		await store.remove(base, sub.id);
-		if (sub.kind === 'webhook') secret.value = null;
+		secrets.value = secrets.value.filter((made) => made.id !== sub.id);
 	});
 };
 const forget = () => act('forget', () => store.forgetServer(base));
@@ -169,6 +176,8 @@ const forget = () => act('forget', () => store.forgetServer(base));
 
 	input { flex: 1; min-width: 0; }
 }
+
+._address { overflow-wrap: anywhere; }
 
 ._skel { height: 44px; }
 </style>
