@@ -4885,6 +4885,12 @@ export class EncryptionManagerPQ extends EventTarget {
     return this.#afterContactAccess(issuerHash, await requestContactAccess(subjectHash, granted, this.#contactAccessSession(issuerHash), deviceId));
   }
 
+  /** The open account's session for the owner's screen of its custodian node: vouches and the endorsement are signed with it. */
+  custodianSession(userHash) {
+    if (!userHash || this.#currentUserHash !== userHash || !this.#signSkey) return null;
+    return this.#contactAccessSession(userHash);
+  }
+
   #contactAccessRetry = null;
   #contactAccessRetryDelay = CONTACT_ACCESS_RETRY_MS;
 

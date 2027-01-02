@@ -28,7 +28,7 @@
 </template>
 
 <script setup>
-import { computed, inject, onMounted } from 'vue';
+import { computed, inject, onMounted, ref } from 'vue';
 import Avatar from 'vue-boring-avatars';
 import UiRow from '@/components/ui/UiRow.vue';
 import { useMenu } from '@/composables/useMenu';
@@ -38,6 +38,7 @@ import { useDialogsStore } from '@/store/dialogs.store';
 import { useStorageStatusStore } from '@/store/storageStatus.store';
 import { STORAGE_STATUS_TEXT } from '@/lib/storageStatus';
 import { shortUserId } from '@/lib/shortUserId';
+import { readDeviceIdentity } from '@/lib/data/deviceOwner';
 
 const $route = inject('$route');
 const $dialogs = useDialogsStore();
@@ -49,6 +50,14 @@ const storage = useStorageStatusStore();
 
 // The storage page's status line in a few words; read each time the Account section opens.
 onMounted(() => storage.refresh());
+
+// The server's owner alone runs its custodian node; read with the section too.
+const serverOwner = ref(null);
+onMounted(async () => {
+	const device = await readDeviceIdentity();
+	if (device.kind === 'identity') serverOwner.value = device.identity.adminHash;
+});
+const ownsServer = computed(() => !!serverOwner.value && serverOwner.value === $userPQ.currentUserHash);
 
 const me = computed(() => $userPQ.currentUser ?? {});
 const avatarSrc = computed(() => (typeof me.value.avatar === 'string' ? me.value.avatar : ''));
@@ -71,6 +80,9 @@ const groups = computed(() => [
 		label: 'Security',
 		items: [{ title: 'Backup Center', sub: 'Backup file and guardians', icon: 'backups', to: { name: 'account_backups' } }],
 	},
+	...(ownsServer.value
+		? [{ label: 'Your server', items: [{ title: 'Custodian node', sub: "Keeps pieces of people's backups", icon: 'backups', to: { name: 'account_custodian' } }] }]
+		: []),
 	{
 		label: 'App',
 		items: [
