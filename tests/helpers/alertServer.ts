@@ -15,8 +15,8 @@ export const alertServer = (host: string) => ({
 	subs: [] as Stored[],
 	links: 0,
 	linkTtlMs: 600_000,
-	/** Rows of `GET /api/alerts`, or null while the index catches up. */
-	alerts: [] as Record<string, unknown>[] | null,
+	/** Rows of `GET /api/alerts`, null while the index catches up, or a refusal. */
+	alerts: [] as Record<string, unknown>[] | [number, string] | null,
 	refusal: null as [number, string, string?] | null,
 	requests: [] as string[],
 	/** The `auth` of the last `buckitup` subscription. */
@@ -42,7 +42,8 @@ export const alertServer = (host: string) => ({
 
 		if (method === 'GET' && path === '/alerts') {
 			if (!signed('Backitup notifications read')) return denied;
-			return this.alerts ? Response.json(this.alerts) : refuse(503, 'The index is catching up');
+			if (!this.alerts) return refuse(503, 'The index is catching up');
+			return typeof this.alerts[0] === 'number' ? refuse(...(this.alerts as [number, string])) : Response.json(this.alerts);
 		}
 		if (method === 'GET' && path === '/notifications/subscriptions') {
 			if (!signed('Backitup notifications read')) return denied;
@@ -53,7 +54,7 @@ export const alertServer = (host: string) => ({
 			if (!signed('Backitup notifications subscribe', `channel: ${body.kind}`, `target: ${body.target}`)) return denied;
 			if (body.kind === 'buckitup') this.auth = body.auth;
 			const { id, kind } = this.add(body.kind, body.target);
-			return Response.json({ id, kind, secret: kind === 'webhook' ? 'whsec_once' : null }, { status: 201 });
+			return Response.json({ id, kind, secret: kind === 'webhook' ? `whsec_once_${new URL(body.target).pathname.slice(1)}` : null }, { status: 201 });
 		}
 		if (method === 'POST' && path === '/notifications/telegram/link') {
 			if (!signed('Backitup notifications link', 'channel: telegram')) return denied;

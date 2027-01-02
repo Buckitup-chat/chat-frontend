@@ -23,6 +23,16 @@ export interface ServerRound extends RoundAlert {
 	eventId: string;
 }
 
+/** The id every server gives the event behind `round` on `deployment`'s contract. */
+const eventIdOf = ({ chainId, secretRecovery }: Pick<Deployment, 'chainId' | 'secretRecovery'>, { secretId, round }: { secretId: string; round: number }, type: ServerAlertType): string =>
+	`${chainId}:${secretRecovery.toLowerCase()}:${secretId.toLowerCase()}:${round}:${type}`;
+
+/** `alert`, read from the chain by this app, as a round named like the servers name it. */
+export const namedRound = (alert: RoundAlert, deployment: Pick<Deployment, 'chainId' | 'secretRecovery'>): ServerRound => ({
+	...alert,
+	eventId: eventIdOf(deployment, alert, alert.phase === 'voting' ? 'RECOVERY_STARTED' : 'QUORUM_REACHED'),
+});
+
 const SECRET_ID = /^0x[0-9a-f]{64}$/;
 const isTime = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) > 0;
 
@@ -41,7 +51,7 @@ export const readAlert = (row: unknown, deployment: Pick<Deployment, 'chainId' |
 	if (type !== 'RECOVERY_STARTED' && type !== 'QUORUM_REACHED') return null;
 	if (type === 'QUORUM_REACHED' && !(isTime(executeAfter) && isTime(expiresAt))) return null;
 	return {
-		eventId: `${chainId}:${ours}:${secretId}:${round}:${type}`,
+		eventId: eventIdOf(deployment, { secretId, round: round as number }, type),
 		secretId,
 		round: round as number,
 		type,
@@ -50,18 +60,44 @@ export const readAlert = (row: unknown, deployment: Pick<Deployment, 'chainId' |
 	};
 };
 
-/** Every event once, whichever servers reported it. */
-export const mergeAlerts = (answers: readonly (readonly ServerAlert[])[]): ServerAlert[] =>
-	[...new Map(answers.flat().map((a) => [a.eventId, a])).values()];
+/**
+ * The alerts in one server's answer. A round it says reached quorum is not
+ * voting any more, also once its window has ended.
+ */
+export const readAnswer = (rows: readonly unknown[], deployment: Pick<Deployment, 'chainId' | 'secretRecovery'>): ServerAlert[] => {
+	const alerts = rows.map((row) => readAlert(row, deployment)).filter((a): a is ServerAlert => !!a);
+	const decided = new Set(alerts.filter((a) => a.type === 'QUORUM_REACHED').map((a) => `${a.secretId}:${a.round}`));
+	return alerts.filter((a) => a.type === 'QUORUM_REACHED' || !decided.has(`${a.secretId}:${a.round}`));
+};
 
-/** Each secret's newest round in `alerts` that is not over at `now`, once. */
+/** `alerts` without those about secrets past the first `limit`; the secret `watched` is never counted. */
+export const withinLimit = (alerts: readonly ServerAlert[], limit: number, watched: string | null): ServerAlert[] => {
+	const own = watched?.toLowerCase();
+	const secrets = new Set([...new Set(alerts.map((a) => a.secretId))].filter((id) => id !== own).slice(0, limit));
+	return alerts.filter((a) => a.secretId === own || secrets.has(a.secretId));
+};
+
+/** When `a` stops counting; a round still voting has no end yet. */
+const endOf = (a: ServerAlert) => a.expiresAt || Infinity;
+
+/** Every event once, whichever servers reported it: where they differ on its times, the one that ends last, so no server ends a round for the others. */
+export const mergeAlerts = (answers: readonly (readonly ServerAlert[])[]): ServerAlert[] => {
+	const byEvent = new Map<string, ServerAlert>();
+	for (const a of answers.flat()) {
+		const known = byEvent.get(a.eventId);
+		if (!known || endOf(a) > endOf(known)) byEvent.set(a.eventId, a);
+	}
+	return [...byEvent.values()];
+};
+
+/** Each secret's newest round in `alerts` among those not over at `now`, once. */
 export const roundsOf = (alerts: readonly ServerAlert[], now: number): ServerRound[] => {
 	const bySecret = new Map<string, ServerAlert>();
-	for (const a of alerts) {
+	for (const a of alerts.filter((x) => endOf(x) > now)) {
 		const known = bySecret.get(a.secretId);
 		if (!known || a.round > known.round || (a.round === known.round && a.type === 'QUORUM_REACHED')) bySecret.set(a.secretId, a);
 	}
-	return [...bySecret.values()].filter((a) => !a.expiresAt || a.expiresAt > now).map((a) => ({
+	return [...bySecret.values()].map((a) => ({
 		eventId: a.eventId,
 		secretId: a.secretId,
 		round: a.round,
@@ -93,9 +129,12 @@ export const coveredByChain = (round: ServerRound, chain: ChainView): boolean =>
 	return a.round > round.round || a.phase !== 'voting' || round.phase === 'voting';
 };
 
+/** Whether `round` is newer than what the chain last showed: a round it did not have, or a quorum since then. */
+export const newerThanChain = (round: ServerRound, alert: RoundAlert | null): boolean => !coveredByChain(round, { answered: null, alert });
+
 /** Whether the owner said `round` is theirs: this very event, or the round as the chain showed it (rounds.ts, `acknowledged`; a round elects one device). */
 export const seenByOwner = (round: ServerRound, seen: readonly string[], ack: Record<string, RoundAck | undefined>): boolean => {
 	if (seen.includes(round.eventId)) return true;
-	const a = Object.entries(ack).find(([id]) => id.toLowerCase() === round.secretId)?.[1];
+	const a = ack[round.secretId.toLowerCase()];
 	return a?.round === round.round && (round.phase === 'voting' || !!a.recipient);
 };

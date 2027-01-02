@@ -1,8 +1,8 @@
 // Alerts of live rounds from several servers beside this app's own reading of
 // the chain: one warning per round, none for a round that is over.
 import { describe, expect, it } from 'vitest';
-import { coveredByChain, mergeAlerts, readAlert, roundsOf, seenByOwner, type ServerAlert, type ServerRound } from '@/lib/recovery/liveAlerts';
-import { alertBaseOf, isCatchingUp, knownServers, serverOriginOf, troubleOf } from '@/lib/recovery/alertServers';
+import { coveredByChain, mergeAlerts, namedRound, newerThanChain, readAlert, readAnswer, roundsOf, seenByOwner, withinLimit, type ServerAlert, type ServerRound } from '@/lib/recovery/liveAlerts';
+import { alertBaseOf, isCatchingUp, knownServers, mayPass, serverOriginOf, troubleOf } from '@/lib/recovery/alertServers';
 import { AlertsError } from '@/lib/recovery/alerts';
 import type { RoundAlert } from '@/lib/recovery/rounds';
 
@@ -47,7 +47,47 @@ describe('rounds', () => {
 	});
 });
 
+describe('one faulty server', () => {
+	it('does not hide a live round with a newer one that is over', () => {
+		const over = alert({ ...QUORUM, round: 3, expiresAt: NOW - 1 });
+		expect(roundsOf([over, alert()], NOW).map((r) => [r.round, r.phase])).toEqual([[2, 'voting']]);
+	});
+
+	it('does not end an event another one still has live, in either order', () => {
+		const [dead, alive] = [alert({ ...QUORUM, expiresAt: NOW - 1 }), alert(QUORUM)];
+		expect(mergeAlerts([[alive], [dead]])).toEqual([alive]);
+		expect(mergeAlerts([[dead], [alive]])).toEqual([alive]);
+		const ended = alert({ expiresAt: NOW - 1 });
+		expect(mergeAlerts([[alert()], [ended]])).toEqual([alert()]);
+		expect(mergeAlerts([[ended], [alert()]])).toEqual([alert()]);
+	});
+
+	it('has only its first secrets looked at, the watched one always', () => {
+		const ids = ['1', '2', '3', '4'].map((n) => `0x${n.repeat(64)}`);
+		const rows = ids.map((secretId) => alert({ secretId }));
+		expect(withinLimit(rows, 2, null).map((a) => a.secretId)).toEqual(ids.slice(0, 2));
+		expect(withinLimit(rows, 2, ids[3]).map((a) => a.secretId)).toEqual([ids[0], ids[1], ids[3]]);
+	});
+});
+
+it('a round one server says reached quorum is not voting once its window ends', () => {
+	expect(roundsOf(readAnswer([row(), row(QUORUM), null], deployment), NOW + 1000)).toEqual([]);
+});
+
 describe('beside the chain', () => {
+	it('the chain’s round has the id the servers give it', () => {
+		expect(namedRound(chainRound({ secretId: ID.toUpperCase().replace('0X', '0x') }), deployment).eventId).toBe(round().eventId);
+		expect(namedRound(chainRound({ phase: 'window' }), deployment).eventId).toBe(round(QUORUM).eventId);
+	});
+
+	it('a round it did not show, and a quorum since then, are newer than it', () => {
+		expect(newerThanChain(round(), null)).toBe(true);
+		expect(newerThanChain(round({ round: 3 }), chainRound())).toBe(true);
+		expect(newerThanChain(round(QUORUM), chainRound())).toBe(true);
+		expect(newerThanChain(round(), chainRound())).toBe(false);
+		expect(newerThanChain(round({ round: 1 }), chainRound())).toBe(false);
+	});
+
 	it('a server adds nothing about a secret the chain answered about', () => {
 		expect(coveredByChain(round(), { answered: ID, alert: null })).toBe(true);
 		expect(coveredByChain(round(), { answered: `0x${'cd'.repeat(32)}`, alert: null })).toBe(false);
@@ -93,5 +133,10 @@ describe('the servers', () => {
 		expect(troubleOf(new AlertsError(401, 'stale proof'))).toBe('refused');
 		expect(isCatchingUp(new AlertsError(503, 'The index is catching up'))).toBe(true);
 		expect(isCatchingUp(new AlertsError(503, 'No recovery contracts configured'))).toBe(false);
+	});
+
+	it('are asked again only after a failure that can pass', () => {
+		for (const e of [new TypeError('Failed to fetch'), new AlertsError(502, ''), new AlertsError(503, 'Not indexed yet'), new AlertsError(503, 'The index is catching up')]) expect(mayPass(e), e.message).toBe(true);
+		for (const e of [new AlertsError(404, ''), new AlertsError(503, 'No recovery contracts configured')]) expect(mayPass(e), e.message).toBe(false);
 	});
 });

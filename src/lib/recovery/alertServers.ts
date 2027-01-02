@@ -55,6 +55,14 @@ export const troubleOf = (error: unknown): ServerTrouble => {
 	return error.status >= 500 ? 'no_answer' : 'refused';
 };
 
+/**
+ * Whether a failed reading of a server's live rounds may pass by itself: it did
+ * not answer, or cannot now. A server without notifications, or without
+ * recovery contracts, has given its answer.
+ */
+export const mayPass = (error: unknown): boolean =>
+	!(error instanceof AlertsError) || (error.status >= 500 && !/no recovery contracts/i.test(error.message));
+
 /** Whether `error` says the server cannot tell yet which rounds are live. */
 export const isCatchingUp = (error: unknown): boolean =>
 	error instanceof AlertsError && error.status === 503 && /catching up|not indexed yet/i.test(error.message);

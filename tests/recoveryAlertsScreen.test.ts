@@ -7,6 +7,7 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import * as harness from './helpers/twoClients';
 import type { Client } from './helpers/twoClients';
 import { alertServer } from './helpers/alertServer';
+import { chain } from './helpers/fakeChain';
 
 vi.mock('@lo-fi/local-vault', async () => (await import('./helpers/twoClients')).vaultModule);
 vi.mock('@lo-fi/local-vault/adapter/idb', () => ({}));
@@ -14,6 +15,8 @@ vi.mock('@lo-fi/local-data-lock', () => ({ removeLocalAccount: async () => {} })
 vi.mock('@/lib/data/turnCredentials', () => ({ prefetchRelay: async () => {}, relayIceServers: async () => [], clearRelayCredentials: () => {} }));
 const CONTRACT = `0x${'45'.repeat(20)}`;
 vi.mock('@/lib/recovery/deployments', async (orig) => ({ ...(await orig<object>()), maybeRecoveryDeployment: () => ({ chainId: 10, secretRecovery: CONTRACT }) }));
+
+vi.mock('@/lib/recovery/chain', async (orig) => ({ ...(await orig<object>()), RecoveryChain: (await import('./helpers/fakeChain')).FakeChain }));
 
 const SECRET = `0x${'ab'.repeat(32)}`;
 const row = (over: Record<string, unknown> = {}) => ({
@@ -47,6 +50,7 @@ beforeEach(async () => {
 	vi.spyOn(console, 'warn').mockImplementation(() => {});
 	harness.server.reset();
 	harness.net.mode = 'online';
+	chain.reset();
 	home = alertServer(location.host);
 	second = alertServer('second.example');
 	harness.server.route = (url: string, init?: RequestInit) => home.route(url, init) ?? second.route(url, init);
@@ -83,6 +87,57 @@ describe('subscriptions', () => {
 		expect(swal.fire.mock.calls[0][0]).toMatchObject({ showConfirmButton: true, text: expect.stringContaining('your last one') });
 		expect(inCard(home.host, 'alert-secret').exists()).toBe(false);
 		expect(home.subs).toEqual([]);
+	});
+
+	const addWebhook = async (url: string) => {
+		await inCard(home.host, 'alert-add-webhook').trigger('click');
+		await card(home.host).find('input').setValue(url);
+		await card(home.host).find('form').trigger('submit');
+		await until(() => expect(card(home.host).text()).toContain(url));
+	};
+	const removeSub = async (target: string) => {
+		const at = home.subs.findIndex((s) => s.target === target);
+		await all('alert-sub')[at].find('button').trigger('click');
+		await until(() => expect(home.subs.some((s) => s.target === target)).toBe(false));
+		await flushPromises();
+	};
+
+	it('each webhook added keeps its own secret until that webhook is removed', async () => {
+		home.add('webhook', 'https://old.example/old');
+		await openScreen();
+		await until(() => expect(all('alert-sub')).toHaveLength(1));
+		await addWebhook('https://hook.example/one');
+		await addWebhook('https://hook.example/two');
+		expect(all('alert-secret').map((s) => s.text())).toEqual([expect.stringContaining('whsec_once_one'), expect.stringContaining('whsec_once_two')]);
+		expect(all('alert-secret')[0].text()).toContain('https://hook.example/one');
+
+		await removeSub('https://old.example/old');
+		await until(() => expect(all('alert-sub')).toHaveLength(2));
+		expect(all('alert-secret')).toHaveLength(2);
+		await removeSub('https://hook.example/one');
+		await until(() => expect(all('alert-secret')).toHaveLength(1));
+		expect(all('alert-secret')[0].text()).toContain('whsec_once_two');
+	});
+
+	it('a Telegram chat the server had before is not the one that opens the link', async () => {
+		home.add('telegram', '41');
+		home.down = true;
+		await openScreen();
+		await until(() => expect(inCard(home.host, 'alert-trouble').exists()).toBe(true));
+		await inCard(home.host, 'alert-add-telegram').trigger('click');
+		await until(() => expect(inCard(home.host, 'alert-error').text()).toContain('did not answer'));
+		home.down = false;
+		expect(home.links).toBe(0);
+
+		vi.useFakeTimers({ shouldAdvanceTime: true });
+		await inCard(home.host, 'alert-add-telegram').trigger('click');
+		await until(() => expect(inCard(home.host, 'alert-telegram').exists()).toBe(true));
+		await vi.advanceTimersByTimeAsync(4_000);
+		await flushPromises();
+		expect(inCard(home.host, 'alert-telegram').find('a').exists()).toBe(true);
+		home.add('telegram', '42');
+		await vi.advanceTimersByTimeAsync(4_000);
+		await until(() => expect(inCard(home.host, 'alert-telegram').exists()).toBe(false));
 	});
 
 	it('a BuckitUp message is signed by the wallet and proven by the account', async () => {
