@@ -3,7 +3,7 @@
         <ChatWindow ref="chatWindowRef" :title="chatName" :avatarUrl="avatarUrl" :avatarHash="avatarHash" :messages="displayMessages"
             :showAuthorName="false" :my-hash="selfHash" :peer-hash="peerHash" :reactions="displayReactions"
             :capabilities="capabilities" :avatar-icon="isNote ? 'notes' : ''" :draft-key="draftKey" :acting-as="actingAs"
-            :peer-status="peerStatus" :peer-short-id="peerShortId" :adding-contact="!!addingContact"
+            :peer-status="peerStatus" :peer-short-id="peerShortId" :server-alerts="serverAlerts" :adding-contact="!!addingContact"
             @open-profile="openPeerProfile" @add-contact="addPeerToContacts" @confirm-handshake="openHandshake"
             :version-counts="versionCountByMsgId"
             :downloads="downloadsByKey" :images="imagesByKey"
@@ -65,6 +65,7 @@ import { useRoute, useRouter } from 'vue-router';
 import ChatWindow from '@/components/chat/ChatWindow.vue';
 import { useActingAs } from '@/composables/useIdentitySwitcher';
 import { useAddContact } from '@/composables/useAddContact';
+import { useServerWitness } from '@/composables/useServerWitness';
 import { userPQStore } from '@/store/userPQ.store';
 import { useDialogsStore } from '@/store/dialogs.store';
 import { useTransfersStore } from '@/store/transfers.store';
@@ -181,6 +182,10 @@ const peerStatus = computed(() => {
     return peerContact.value.confirmed === true ? 'confirmed' : 'contact';
 });
 const peerShortId = computed(() => (peerHash.value ? peerHash.value.slice(2, 7) : ''));
+
+// The server's own recovery alerts, by the hash it names its bot with and never by the card's name.
+const serverWitness = useServerWitness();
+const serverAlerts = computed(() => !!peerHash.value && peerHash.value === serverWitness.value);
 
 const { adding: addingContact, addContact } = useAddContact();
 const addPeerToContacts = () => addContact(peerHash.value, chatName.value === peerHash.value ? '' : chatName.value);

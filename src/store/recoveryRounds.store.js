@@ -13,7 +13,7 @@ import { EncryptionManagerPQ } from '@/libs/EncryptionManagerPQ';
 import { ChainUnavailableError, RecoveryChain } from '@/lib/recovery/chain';
 import { maybeRecoveryDeployment } from '@/lib/recovery/deployments';
 import { gatewayOf } from '@/lib/recovery/gateway';
-import { ownerKeyOf } from '@/lib/recovery/evmSign';
+import { addressOf, ownerKeyOf } from '@/lib/recovery/evmSign';
 import { signBound } from '@/lib/recovery/typedData';
 import { registeredSecretOf } from '@/lib/recovery/backupRun';
 import { ackOf, acknowledged, alertOf, roundIsLive } from '@/lib/recovery/rounds';
@@ -35,6 +35,10 @@ export const useRecoveryRoundsStore = defineStore('recoveryRounds', () => {
 
 	/** The live round on the account's backup, or null. */
 	const alert = ref(null);
+	/** The account's registered secret, as last read from its slot, or null. */
+	const watched = ref(null);
+	/** The secret the last check got the chain's answer about; null when it got none. */
+	const answered = ref(null);
 	const ack = ref({});
 	const stopping = ref(null);
 	const lastError = ref(null);
@@ -69,8 +73,10 @@ export const useRecoveryRoundsStore = defineStore('recoveryRounds', () => {
 		lastCheckAt = Date.now();
 		const b = await readBackup(owner);
 		if ($userPQ.currentUserHash !== owner) return;
+		watched.value = b?.secretId ?? null;
 		if (!b?.secretId) {
 			alert.value = null;
+			answered.value = null;
 			return;
 		}
 		const c = chainOf();
@@ -82,11 +88,13 @@ export const useRecoveryRoundsStore = defineStore('recoveryRounds', () => {
 			// The chain refused the question: no such secret now. Read the slot again next time.
 			backup = null;
 			alert.value = null;
+			answered.value = null;
 			return;
 		}
 		if ($userPQ.currentUserHash !== owner) return;
 		if (!roundIsLive(state)) {
 			alert.value = null;
+			answered.value = b.secretId;
 			return;
 		}
 		const secret = await c.readSecret(b.secretId);
@@ -95,9 +103,24 @@ export const useRecoveryRoundsStore = defineStore('recoveryRounds', () => {
 			if (secret?.revoked) revoked.add(b.secretId);
 			backup = null;
 			alert.value = null;
+			answered.value = secret ? b.secretId : null;
 			return;
 		}
 		alert.value = alertOf(b.secretId, secret, state);
+		answered.value = b.secretId;
+	};
+
+	/**
+	 * The live round on any secret of this account's wallet, or null: no such
+	 * secret, another wallet's, revoked, or no live round. Throws when the
+	 * chain does not answer.
+	 */
+	const readRound = async (secretId) => {
+		const wallet = addressOf(await ownerKeyOf(em()));
+		const c = chainOf();
+		const secret = await c.readSecret(secretId);
+		if (!secret || secret.revoked || secret.owner.toLowerCase() !== wallet) return null;
+		return alertOf(secretId, secret, await c.roundState(secretId));
 	};
 
 	let checking = null;
@@ -112,7 +135,10 @@ export const useRecoveryRoundsStore = defineStore('recoveryRounds', () => {
 		if (checking && !fresh) return checking;
 		const run = (checking ?? Promise.resolve())
 			.then(() => checkOnce(owner))
-			.catch((e) => console.warn('[recovery] round check failed:', e))
+			.catch((e) => {
+				console.warn('[recovery] round check failed:', e);
+				if ($userPQ.currentUserHash === owner) answered.value = null;
+			})
 			.finally(() => {
 				if (checking === run) checking = null;
 			});
@@ -123,17 +149,28 @@ export const useRecoveryRoundsStore = defineStore('recoveryRounds', () => {
 	/** "This is me": hides this round's banner on this device, for the device it elected if any; a later round, or one electing another device, shows again. */
 	const acknowledge = (a) => {
 		const owner = $userPQ.currentUserHash;
-		ack.value = { ...ack.value, [a.secretId]: ackOf(a) };
+		ack.value = { ...ack.value, [a.secretId.toLowerCase()]: ackOf(a) };
 		localStorage.setItem(ackKey(owner), JSON.stringify(ack.value));
 	};
 
-	/** The veto: cancels the live round, through the free service or from the owner's own address, as the backup pays. */
+	/** How the backup with secret `secretId` pays, or null when this device has no record of it. */
+	const feeOf = async (secretId, owner) => {
+		const same = (b) => b?.secretId.toLowerCase() === secretId.toLowerCase();
+		const b = same(backup) ? backup : await readBackup(owner);
+		return same(b) ? (b.fee ?? null) : null;
+	};
+
+	/**
+	 * The veto: cancels the live round, through the free service or from the
+	 * owner's own address, as the backup pays. With no record of how, on a
+	 * network without a free service, the owner's address pays.
+	 */
 	const stop = async (a) => {
 		const owner = $userPQ.currentUserHash;
 		stopping.value = a.secretId;
 		lastError.value = null;
 		try {
-			const fee = backup?.secretId === a.secretId ? backup.fee : (await readBackup(owner))?.fee;
+			const fee = (await feeOf(a.secretId, owner)) ?? (deployment.relayerUrl ? null : { kind: 'self' });
 			const key = await ownerKeyOf(em());
 			if ($userPQ.currentUserHash !== owner) return;
 			const c = chainOf();
@@ -187,6 +224,8 @@ export const useRecoveryRoundsStore = defineStore('recoveryRounds', () => {
 		() => $userPQ.currentUserHash,
 		(owner) => {
 			alert.value = null;
+			watched.value = null;
+			answered.value = null;
 			backup = null;
 			revoked.clear();
 			stopWatching();
@@ -198,5 +237,5 @@ export const useRecoveryRoundsStore = defineStore('recoveryRounds', () => {
 		{ immediate: true },
 	);
 
-	return { alert, shown, stopping, lastError, check, acknowledge, stop, stopWatching };
+	return { alert, watched, answered, ack, shown, stopping, lastError, check, readRound, acknowledge, stop, stopWatching };
 });

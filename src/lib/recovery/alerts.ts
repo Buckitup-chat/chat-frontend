@@ -1,11 +1,12 @@
 // Alert channels outside the app: subscriptions on a notification server,
 // owned by the secret owner's wallet (backitup-recovery-backend
-// docs/INTEGRATION.md § 9.5). The owner is told when a recovery of their
+// docs/INTEGRATION.md § 9.5; a chat server answers the same under /recovery,
+// chat repo pq_recovery_services § External channels). The owner is told when a recovery of their
 // secret starts and when it reaches quorum — the veto path, so a backup is not
 // finished without a channel or an explicit skip (plan § 7.2).
 import { addressOf, personalSignHex } from './evmSign';
 
-export type AlertKind = 'telegram' | 'webhook';
+export type AlertKind = 'telegram' | 'webhook' | 'buckitup';
 
 export interface Subscription {
 	id: string;
@@ -17,6 +18,8 @@ export class AlertsError extends Error {
 	constructor(
 		readonly status: number,
 		message: string,
+		/** The server's code for the refusal, where it names one. */
+		readonly reason: string | null = null,
 	) {
 		super(message);
 	}
@@ -40,39 +43,80 @@ const call = async (url: string, init: Parameters<typeof fetch>[1] = {}, fetchIm
 	} catch {
 		// not JSON
 	}
-	if (!res.ok) throw new AlertsError(res.status, body?.error ?? body?.message ?? (text || `answered ${res.status}`));
+	// `error` is only the status in words where `message` says what is wrong
+	if (!res.ok) throw new AlertsError(res.status, [body?.message ?? body?.error ?? (text || `answered ${res.status}`)].flat().join('; '), body?.reason ?? null);
 	return body;
 };
 
 /** `path` on the notification server at `base`. */
 const endpoint = (base: string, path: string) => `${base.replace(/\/+$/, '')}/api/notifications${path}`;
 
-/** A read of the wallet's own records at `path`, signed with the read message; `extra` joins the query. */
-const signedGet = async (base: string, ownerKey: string, path: string, extra: Record<string, string> = {}, fetchImpl?: typeof fetch) => {
+/** A read of the wallet's own records at `url`, signed with the read message; `extra` joins the query. */
+const signedGet = async (url: string, ownerKey: string, extra: Record<string, string> = {}, fetchImpl?: typeof fetch) => {
 	const wallet = walletOf(ownerKey);
 	const ts = nowSec();
 	const sig = personalSignHex(ownerKey, readMessage(wallet, ts));
 	const q = new URLSearchParams({ wallet, ts: String(ts), sig, ...extra });
-	return (await call(`${endpoint(base, path)}?${q}`, {}, fetchImpl)) ?? [];
+	return call(`${url}?${q}`, {}, fetchImpl);
+};
+
+/** A list the server answered. Anything else — a page, for one — is no notification server, not one with nothing. */
+const listed = (body: unknown): any[] => {
+	if (!Array.isArray(body)) throw new AlertsError(404, 'There is no notification server at this address.');
+	return body;
 };
 
 /** The wallet's subscriptions on the server at `base` — kinds only, never targets. */
-export const listSubscriptions = (base: string, ownerKey: string, fetchImpl?: typeof fetch): Promise<Subscription[]> =>
-	signedGet(base, ownerKey, '/subscriptions', {}, fetchImpl);
+export const listSubscriptions = async (base: string, ownerKey: string, fetchImpl?: typeof fetch): Promise<Subscription[]> =>
+	listed(await signedGet(endpoint(base, '/subscriptions'), ownerKey, {}, fetchImpl));
+
+/** The alerts of the live rounds on the wallet's secrets, as the chat server at `base` answers them: liveAlerts.ts checks each. */
+export const readAlerts = async (base: string, ownerKey: string, fetchImpl?: typeof fetch): Promise<unknown[]> =>
+	listed(await signedGet(`${base.replace(/\/+$/, '')}/api/alerts`, ownerKey, {}, fetchImpl));
+
+const post = (url: string, body: unknown, fetchImpl?: typeof fetch) =>
+	call(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }, fetchImpl);
+
+/** The body that subscribes the wallet to `target`, signed over that channel and target. */
+const subscription = (ownerKey: string, kind: AlertKind, target: string) => {
+	const wallet = walletOf(ownerKey);
+	const ts = nowSec();
+	return { wallet, kind, target, ts, sig: personalSignHex(ownerKey, subscribeMessage(wallet, kind, target, ts)) };
+};
 
 /**
  * Subscribes a webhook. Resolves to its signing secret, which the server shows
  * once: the receiving end checks each alert with it.
  */
-export const subscribeWebhook = async (base: string, ownerKey: string, target: string, fetchImpl?: typeof fetch): Promise<{ id: string; secret: string }> => {
+export const subscribeWebhook = async (base: string, ownerKey: string, target: string, fetchImpl?: typeof fetch): Promise<{ id: string; secret: string }> =>
+	post(endpoint(base, '/subscriptions'), subscription(ownerKey, 'webhook', target), fetchImpl);
+
+/** An account's proof to its server, as a write carries it (the SDK's `transport.prove`). */
+export interface AccountProof {
+	challenge_id: string;
+	signature: string;
+}
+
+/** Subscribes the account `userHash` to messages from the server's KeyWitnessBot: the wallet signs the subscription, the account proves itself. */
+export const subscribeAccount = async (base: string, ownerKey: string, userHash: string, auth: AccountProof, fetchImpl?: typeof fetch): Promise<{ id: string }> =>
+	post(endpoint(base, '/subscriptions'), { ...subscription(ownerKey, 'buckitup', userHash), auth }, fetchImpl);
+
+const linkMessage = (wallet: string, ts: number) => ['Backitup notifications link', `wallet: ${wallet.toLowerCase()}`, 'channel: telegram', `ts: ${ts}`].join('\n');
+
+export interface TelegramLink {
+	url: string;
+	/** Unix milliseconds. */
+	expiresAt: number;
+}
+
+/** A one-time link to the server's bot: the chat that opens it and presses Start gets the wallet's alerts. */
+export const telegramLink = async (base: string, ownerKey: string, fetchImpl?: typeof fetch): Promise<TelegramLink> => {
 	const wallet = walletOf(ownerKey);
 	const ts = nowSec();
-	const sig = personalSignHex(ownerKey, subscribeMessage(wallet, 'webhook', target, ts));
-	return call(
-		endpoint(base, '/subscriptions'),
-		{ method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ wallet, kind: 'webhook', target, ts, sig }) },
-		fetchImpl,
-	);
+	const body = await post(endpoint(base, '/telegram/link'), { wallet, ts, sig: personalSignHex(ownerKey, linkMessage(wallet, ts)) }, fetchImpl);
+	const expiresAt = Date.parse(body?.expiresAt);
+	if (typeof body?.url !== 'string' || !body.url.startsWith('https://t.me/') || Number.isNaN(expiresAt)) throw new AlertsError(0, 'The server gave no Telegram link.');
+	return { url: body.url, expiresAt };
 };
 
 /**
@@ -109,8 +153,8 @@ export const unsubscribe = async (base: string, ownerKey: string, id: string, fe
 };
 
 /** The wallet's alert history, newest first as the server keeps it. */
-export const alertHistory = (base: string, ownerKey: string, limit = 50, fetchImpl?: typeof fetch): Promise<unknown[]> =>
-	signedGet(base, ownerKey, '', { limit: String(limit) }, fetchImpl);
+export const alertHistory = async (base: string, ownerKey: string, limit = 50, fetchImpl?: typeof fetch): Promise<unknown[]> =>
+	(await signedGet(endpoint(base, ''), ownerKey, { limit: String(limit) }, fetchImpl)) ?? [];
 
 /** The wallet address the bot is sent first. */
 export const alertWallet = walletOf;

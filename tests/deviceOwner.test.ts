@@ -15,12 +15,12 @@ beforeEach(() => vi.clearAllMocks());
 describe('readDeviceIdentity', () => {
 	it('reads the device id and its owner', async () => {
 		api.getDeviceIdentity.mockResolvedValue({ device_id: 'BK-001', admin: { user_hash: ME } });
-		expect(await readDeviceIdentity()).toEqual({ kind: 'identity', identity: { deviceId: 'BK-001', adminHash: ME } });
+		expect(await readDeviceIdentity()).toEqual({ kind: 'identity', identity: { deviceId: 'BK-001', adminHash: ME, witnessHash: null } });
 	});
 
 	it('reads a device with no owner yet', async () => {
 		api.getDeviceIdentity.mockResolvedValue({ device_id: 'BK-001', admin: null });
-		expect(await readDeviceIdentity()).toEqual({ kind: 'identity', identity: { deviceId: 'BK-001', adminHash: null } });
+		expect(await readDeviceIdentity()).toEqual({ kind: 'identity', identity: { deviceId: 'BK-001', adminHash: null, witnessHash: null } });
 	});
 
 	it('tells a request that got no answer from a server that answered with no identity', async () => {

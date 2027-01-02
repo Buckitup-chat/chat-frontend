@@ -43,6 +43,8 @@
 						<router-link :to="{ name: 'account_backups' }" class="ui-btn _outline _block">Open Backup Center</router-link>
 					</template>
 				</section>
+
+				<AlertServers v-if="store.deployment" :key="$userPQ.currentUserHash" />
 			</div>
 		</template>
 	</FullContentBlock>
@@ -53,6 +55,9 @@
 @import '@/scss/breakpoints.scss';
 
 ._page {
+	display: flex;
+	flex-direction: column;
+	gap: var(--space-4);
 	width: 100%;
 	max-width: 30rem;
 
@@ -97,6 +102,7 @@
 <script setup>
 import { computed, inject, onMounted, ref } from 'vue';
 import FullContentBlock from '@/components/FullContentBlock.vue';
+import AlertServers from '@/components/recovery/alerts/AlertServers.vue';
 import { userPQStore } from '@/store/userPQ.store';
 import { useRecoveryBackupStore } from '@/store/recoveryBackup.store';
 import { alertsText, hasOutsideAlerts, isLiveBackup } from '@/components/recovery/backup/backupFlow';

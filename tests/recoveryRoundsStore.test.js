@@ -12,14 +12,14 @@ import { RoundState } from 'backitup-secret-recovery-sdk/lib/types';
 const OWNER = 'u_' + 'a'.repeat(128);
 const ID = '0x' + 'ab'.repeat(32);
 const user = { currentUserHash: OWNER };
-const H = vi.hoisted(() => ({ slotReads: 0, chain: { secretReads: 0, stateReads: 0 }, revoked: false, gate: null, recipient: '0x' + '00'.repeat(20) }));
+const H = vi.hoisted(() => ({ slotReads: 0, chain: { secretReads: 0, stateReads: 0 }, revoked: false, gate: null, relayerUrl: 'https://relay.example', recipient: '0x' + '00'.repeat(20) }));
 let slot = null;
 let chainState = RoundState.Voting;
 const calls = [];
 const backupStore = reactive({ run: null, reshare: null });
 
 vi.mock('@/store/userPQ.store', () => ({ userPQStore: () => user }));
-vi.mock('@/store/recoveryBackup.store', () => ({ BACKUP_SLOT: 'recovery_backup', useRecoveryBackupStore: () => backupStore }));
+vi.mock('@/store/recoveryBackup.store', () => ({ BACKUP_SLOT: 'recovery_backup', NODES_SLOT: 'recovery_nodes', useRecoveryBackupStore: () => backupStore }));
 vi.mock('@/libs/EncryptionManagerPQ', () => ({
 	EncryptionManagerPQ: {
 		getInstance: () => ({
@@ -28,7 +28,7 @@ vi.mock('@/libs/EncryptionManagerPQ', () => ({
 		}),
 	},
 }));
-vi.mock('@/lib/recovery/deployments', () => ({ maybeRecoveryDeployment: () => ({ chainId: 11155111, relayerUrl: 'https://relay.example' }) }));
+vi.mock('@/lib/recovery/deployments', () => ({ maybeRecoveryDeployment: () => ({ chainId: 11155111, secretRecovery: '0x' + '45'.repeat(20), relayerUrl: H.relayerUrl }) }));
 vi.mock('@/lib/recovery/chain', async (orig) => ({
 	...(await orig()),
 	RecoveryChain: class {
@@ -67,12 +67,15 @@ beforeEach(() => {
 	chainState = RoundState.Voting;
 	H.revoked = false;
 	H.gate = null;
+	H.relayerUrl = 'https://relay.example';
 	H.recipient = '0x' + '00'.repeat(20);
 	H.slotReads = 0;
 	H.chain.secretReads = 0;
 	H.chain.stateReads = 0;
 	calls.length = 0;
 	localStorage.clear();
+	// The servers' own alerts (recoveryAlertsScreen.test.ts): none answers here
+	vi.stubGlobal('fetch', async () => Promise.reject(new TypeError('Failed to fetch')));
 });
 afterEach(() => store?.stopWatching());
 
@@ -158,6 +161,24 @@ describe('watching the owner’s backup', () => {
 		expect(s.shown).toBeNull();
 	});
 
+	it('stops a round without a record of its secret through the free service, or from the owner’s address where there is none', async () => {
+		const OTHER = '0x' + 'cd'.repeat(32);
+		slot = { run: { secretId: ID, step: 'done', fee: { kind: 'relayer', url: 'https://mine.example' } } };
+		const s = await started();
+		await s.stop({ secretId: OTHER, round: 1 });
+		// The record's own way to pay is for its own secret
+		expect(calls.at(-1)).toMatchObject({ via: 'relayer:https://relay.example', body: { id: OTHER } });
+
+		s.stopWatching();
+		setActivePinia(createPinia());
+		H.relayerUrl = null;
+		const without = await started();
+		await without.stop({ secretId: OTHER, round: 1 });
+		expect(calls.at(-1)).toMatchObject({ via: 'self', body: { id: OTHER } });
+		await without.stop({ secretId: ID, round: 1 });
+		expect(calls.at(-1)).toMatchObject({ via: 'relayer:https://mine.example' });
+	});
+
 	it('after a stop, checks afresh even while an older check is still in flight', async () => {
 		const s = await started();
 		let release;
@@ -229,7 +250,8 @@ describe('the banner', () => {
 		expect(w.text()).toContain('Someone started recovering your account');
 		await w.findAll('button')[1].trigger('click');
 		await Promise.resolve();
-		expect(fire).toHaveBeenCalled();
+		// The app’s dialogs have no confirm button unless they ask for one
+		expect(fire).toHaveBeenCalledWith(expect.objectContaining({ showConfirmButton: true }));
 		expect(s.shown).not.toBeNull();
 		await w.findAll('button')[0].trigger('click');
 		await new Promise((r) => setTimeout(r, 0));
@@ -255,15 +277,16 @@ describe('the banner', () => {
 			store = useRecoveryRoundsStore();
 			await vi.advanceTimersByTimeAsync(0);
 			const w = mount(RecoveryAlertBanner, { global: { provide: { $swal: { fire: vi.fn() } } } });
-			expect(vi.getTimerCount()).toBe(1); // the store's poll, no countdown
+			await vi.advanceTimersByTimeAsync(0);
+			const idle = vi.getTimerCount(); // the stores' polls, no countdown
 			chainState = RoundState.Voting;
 			await store.check({ fresh: true });
 			await nextTick();
-			expect(vi.getTimerCount()).toBe(2);
+			expect(vi.getTimerCount()).toBe(idle + 1);
 			chainState = RoundState.None;
 			await store.check({ fresh: true });
 			await nextTick();
-			expect(vi.getTimerCount()).toBe(1);
+			expect(vi.getTimerCount()).toBe(idle);
 			w.unmount();
 		} finally {
 			vi.useRealTimers();

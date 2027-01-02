@@ -14,6 +14,8 @@ const DEVICE_ID = /^[^.\s]+$/;
 export interface DeviceIdentity {
 	deviceId: string;
 	adminHash: string | null;
+	/** The bot that sends this server's recovery alerts (KeyWitnessBot), or null when it names none. */
+	witnessHash: string | null;
 }
 
 export type DeviceIdentityRead =
@@ -37,10 +39,11 @@ export async function readDeviceIdentity(): Promise<DeviceIdentityRead> {
 /** The device identity in a /device_identity answer, or null for one that is not. */
 function parseDeviceIdentity(body: unknown): DeviceIdentity | null {
 	if (!body || typeof body !== 'object') return null;
-	const { device_id: deviceId, admin } = body as { device_id?: unknown; admin?: { user_hash?: unknown } | null };
+	const { device_id: deviceId, admin, key_witness_bot: witness } = body as { device_id?: unknown; admin?: { user_hash?: unknown } | null; key_witness_bot?: { user_hash?: unknown } | null };
 	if (typeof deviceId !== 'string' || !DEVICE_ID.test(deviceId)) return null;
-	if (admin === null || admin === undefined) return { deviceId, adminHash: null };
+	const witnessHash = typeof witness?.user_hash === 'string' && USER_HASH.test(witness.user_hash) ? witness.user_hash : null;
+	if (admin === null || admin === undefined) return { deviceId, adminHash: null, witnessHash };
 	const adminHash = admin.user_hash;
 	if (typeof adminHash !== 'string' || !USER_HASH.test(adminHash)) return null;
-	return { deviceId, adminHash };
+	return { deviceId, adminHash, witnessHash };
 }
