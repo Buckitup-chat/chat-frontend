@@ -14,12 +14,12 @@ export const candidate = (name, status = 'agreed', c = name[0].toLowerCase()) =>
 });
 
 let nodeSeq = 0;
-export const node = ({ operator, online = true, url } = {}) => {
+export const node = ({ operator, online = true, urls } = {}) => {
 	nodeSeq += 1;
 	return {
 		descriptor: {
 			id: `node-${nodeSeq}`,
-			url: url ?? `https://node${nodeSeq}.example.org/recovery/node`,
+			urls: urls ?? [`https://node${nodeSeq}.example.org/recovery/node`],
 			chain: 'eip155:11155111',
 			contract: '0x' + '1'.repeat(40),
 			operator: operator ?? hash(String.fromCharCode(0x6b + (nodeSeq % 10))),
@@ -42,9 +42,9 @@ export const makeRun = (over = {}) => ({
 	guardians: [hash('a'), hash('b'), hash('c')].map((userHash) => ({ userHash, metaAddress: 'st:eth:0x00' })),
 	settings: settings(),
 	nodes: [
-		{ id: 'n1', url: 'https://n1.example.org/recovery/node' },
-		{ id: 'n2', url: 'https://n2.example.org/recovery/node' },
-		{ id: 'n3', url: 'https://n3.example.org/recovery/node' },
+		{ id: 'n1', urls: ['https://n1.example.org/recovery/node'] },
+		{ id: 'n2', urls: ['https://n2.example.org/recovery/node'] },
+		{ id: 'n3', urls: ['https://n3.example.org/recovery/node'] },
 	],
 	step: 'prepared',
 	wrapKey: '00',

@@ -28,7 +28,7 @@ import type { RecoverySharePart } from '@buckitup/pq-client/content';
 
 const keysOf = (n: number) => metaKeysOf(new Uint8Array(32).fill(n));
 const GUARDIANS = [1, 2, 3, 4].map((n) => ({ userHash: 'u_' + String(n).repeat(128), metaAddress: keysOf(n).metaAddress, keys: keysOf(n) }));
-const NODES = ['a', 'b', 'c', 'd', 'e'].map((c) => ({ id: 'n_' + c.repeat(32), url: `https://${c}.example/recovery/node` }));
+const NODES = ['a', 'b', 'c', 'd', 'e'].map((c) => ({ id: 'n_' + c.repeat(32), urls: [`https://${c}.example/recovery/node`] }));
 const OWNER = '0x' + '77'.repeat(20);
 const ACCOUNT = { identity: { user_hash: 'u_' + 'o'.repeat(128) }, keys: { sign_skey: 'k' } };
 

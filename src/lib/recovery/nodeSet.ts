@@ -12,20 +12,36 @@ export type { NodeSet };
 export class NodeSetError extends Error {}
 
 const MAX_NODES = 16;
+/** URLs one node may list: the backend's `@max_urls` (Custodian.Descriptor). */
+export const MAX_NODE_URLS = 16;
 /** An entry's length is hashed as a u16. */
 const MAX_ENTRY_BYTES = 0xffff;
 /** `n_` + 16 bytes of the node key's SHA3-256, lowercase hex. */
 const NODE_ID = /^n_[0-9a-f]{32}$/;
 
-/** The id and URL of one entry; throws NodeSetError unless both are well formed. */
-export const parseNodeEntry = (entry: string): { id: string; url: string } => {
+const VIA = '/recovery/via/';
+/** A gateway URL: the pair once, the node id last. */
+const VIA_URL = /^(?:(?!\/recovery\/via\/).)*\/recovery\/via\/([^/]+)$/;
+
+/** One node of a set: its id, and the URLs it is reached at, in its operator's order of preference. */
+export interface NodeRef {
+	id: string;
+	urls: string[];
+}
+
+/** `<id>@<url_1> <url_2> …`; a URL contains no space. */
+export const nodeEntry = (node: NodeRef): string => `${node.id}@${node.urls.join(' ')}`;
+
+/** The id and URLs of one entry; throws NodeSetError unless all are well formed. */
+export const parseNodeEntry = (entry: string): NodeRef => {
 	if (new TextEncoder().encode(entry).length > MAX_ENTRY_BYTES) throw new NodeSetError('a node entry is longer than its length field holds');
 	const at = entry.indexOf('@');
 	const id = entry.slice(0, at);
-	const url = entry.slice(at + 1);
+	const urls = entry.slice(at + 1).split(' ');
 	if (at < 0 || !NODE_ID.test(id)) throw new NodeSetError(`not a node id: ${entry}`);
-	parseNodeUrl(url);
-	return { id, url };
+	if (urls.length > MAX_NODE_URLS) throw new NodeSetError(`a node lists at most ${MAX_NODE_URLS} URLs`);
+	urls.forEach(parseNodeUrl);
+	return { id, urls };
 };
 
 /** A node's base URL, parsed; throws NodeSetError unless it is one a set may name and a client may call. */
@@ -45,8 +61,21 @@ export const parseNodeUrl = (url: string): URL => {
 	// Routes are appended to it (`<url>/info`): a query or fragment, even an
 	// empty one, would swallow them, and a trailing slash would double it.
 	if (/[?#]/.test(url) || url.endsWith('/')) throw new NodeSetError(`a node URL has no query, fragment or trailing slash: ${url}`);
+	// A server decodes the path and drops the root dot, so these would name a
+	// gateway in a form the gateway rule does not recognise.
+	if (url.includes('%') || parsed.hostname.endsWith('.')) throw new NodeSetError(`a node URL has no percent-encoding, and no dot after its host: ${url}`);
+	if (url.includes(VIA) && !NODE_ID.test(viaIdOf(url) ?? '')) throw new NodeSetError(`a gateway URL ends in ${VIA}<node id>: ${url}`);
 	return parsed;
 };
+
+/** The node id `url` names when it reaches the node through a gateway (`…/recovery/via/<id>`), else null. */
+const viaIdOf = (url: string): string | null => VIA_URL.exec(url)?.[1] ?? null;
+
+/** The host of the gateway `url` goes through, or null for a node's own URL. */
+export const gatewayOf = (url: string): string | null => (viaIdOf(url) === null ? null : new URL(url).hostname);
+
+/** Whether `url` reaches node `id`: at an address of its own, or at a gateway under its id. */
+export const reachesNode = (url: string, id: string): boolean => [null, id].includes(viaIdOf(url));
 
 /** Throws NodeSetError unless `set` obeys the wire rules (07 § recovery_share, node_set). */
 export const checkNodeSet = (set: NodeSet): void => {

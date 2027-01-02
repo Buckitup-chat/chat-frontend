@@ -48,7 +48,7 @@ const record = (over = {}) => {
 		version: 2,
 		guardians,
 		settings: settings({ threshold: 3, approvals: 3, spares: 2, delaySec: 2 * 86400, windowSec: 5 * 86400, nodeThreshold: 2 }),
-		nodes: NODES.map((n) => ({ id: n.descriptor.id, url: n.descriptor.url })),
+		nodes: NODES.map((n) => ({ id: n.descriptor.id, urls: n.descriptor.urls })),
 		nodeOutcomes: Object.fromEntries(NODES.map((n) => [n.descriptor.id, { state: 'held' }])),
 		shares: [null, null, null, null, 'U1A1', 'U1A2'],
 		sent: Object.fromEntries(guardians.map((g, i) => [g.userHash, { messageId: `m${i}`, shareIndex: i + 1 }])),
@@ -107,7 +107,7 @@ describe('the roster', () => {
 		await at(w, 'reshare-prompt-cta').trigger('click');
 		expect(draft.state.reshare).toEqual({
 			guardians: [DARIA, MILO, VITALII, IVAN].map((c) => c.userHash),
-			nodes: NODES.map((n) => ({ id: n.descriptor.id, url: n.descriptor.url })),
+			nodes: NODES.map((n) => ({ id: n.descriptor.id, urls: n.descriptor.urls })),
 		});
 		expect(nav.go).toHaveBeenCalledWith('guardians');
 	});
@@ -598,21 +598,21 @@ describe('review fixes', () => {
 		draft.state.nodesLoading = true;
 		expect(draft.blockReason.value).toBe('Looking for nodes…');
 		const loading = render(Screen_Nodes);
-		expect(all(loading, 'node-row').find((r) => r.text().includes(new URL(gone.descriptor.url).host)).text()).toContain('checking…');
+		expect(all(loading, 'node-row').find((r) => r.text().includes(new URL(gone.descriptor.urls[0]).host)).text()).toContain('checking…');
 
 		draft.state.nodesLoading = false;
 		expect(draft.blockReason.value).toBe('The nodes need attention: open Change settings, then Nodes.');
 		const w = render(Screen_Nodes);
-		const row = all(w, 'node-row').find((r) => r.text().includes(new URL(gone.descriptor.url).host));
+		const row = all(w, 'node-row').find((r) => r.text().includes(new URL(gone.descriptor.urls[0]).host));
 		expect(row.text()).toContain('not answering now');
 		expect(all(w, 'node-problem').map((p) => p.text())).toEqual([expect.stringContaining('is not answering now. Remove it, or wait until it answers.')]);
 
 		await row.trigger('click');
-		await all(w, 'node-row').find((r) => r.text().includes(new URL(SPARE_NODE.descriptor.url).host)).trigger('click');
+		await all(w, 'node-row').find((r) => r.text().includes(new URL(SPARE_NODE.descriptor.urls[0]).host)).trigger('click');
 		expect(draft.blockReason.value).toBeNull();
 		const r = render(Screen_Review);
-		expect(at(r, 'nodes-leaving').text()).toBe(`Nodes leaving: ${new URL(gone.descriptor.url).host}`);
-		expect(at(r, 'nodes-joining').text()).toBe(`Nodes joining: ${new URL(SPARE_NODE.descriptor.url).host}`);
+		expect(at(r, 'nodes-leaving').text()).toBe(`Nodes leaving: ${new URL(gone.descriptor.urls[0]).host}`);
+		expect(at(r, 'nodes-joining').text()).toBe(`Nodes joining: ${new URL(SPARE_NODE.descriptor.urls[0]).host}`);
 	});
 
 	it('a reshare does not judge the waiting period it keeps', async () => {

@@ -115,6 +115,10 @@ message:
   BuckitUp: "These nodes belong to too few people: N of them are run by ….".
 - **A node run by one of the chosen guardians is not allowed**: "Ivan is a
   guardian and also runs this node. One person would hold both halves."
+- **One gateway cannot cut off too many nodes** (a node behind a home router is
+  reached through a gateway): "N of these nodes can be reached only through the
+  gateway …", with what to do: add another operator's gateway to a node, or
+  replace it.
 - **A node must have a stable https address.** Local network addresses (a
   device at home reachable only over Wi-Fi) are refused, because the backup has
   to work for years and from anywhere.

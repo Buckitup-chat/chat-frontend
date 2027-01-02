@@ -10,8 +10,7 @@ import type { RecoveryBindingPart, RecoveryShareReturnPart } from '@buckitup/pq-
 import { canonicalCandidate, signBinding } from './recoveryBinding';
 import { addressOf } from './evmSign';
 import { checkReturn, type CheckedReturn, type ExpectedReturn } from './recovering';
-import { parseNodeEntry, type NodeSet } from './nodeSet';
-import type { NodeRef } from './nodeClient';
+import { parseNodeEntry, type NodeRef, type NodeSet } from './nodeSet';
 import type { SecretState } from './chain';
 
 /** A canonical `secret_ref` anywhere in a text (07 § recovery_share: decimal chain id, lowercase hex). */

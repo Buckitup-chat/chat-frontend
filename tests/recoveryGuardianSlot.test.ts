@@ -14,7 +14,7 @@ const run = prepareRun({
 	owner: '0x' + '77'.repeat(20),
 	guardians: keys.map((k, i) => ({ userHash: 'u_' + String(i + 1).repeat(128), metaAddress: k.metaAddress })),
 	settings: defaultSettings(3, 3),
-	nodes: ['a', 'b', 'c'].map((c) => ({ id: 'n_' + c.repeat(32), url: `https://${c}.example/recovery/node` })),
+	nodes: ['a', 'b', 'c'].map((c) => ({ id: 'n_' + c.repeat(32), urls: [`https://${c}.example/recovery/node`] })),
 	device: 'd',
 	now: 1,
 });

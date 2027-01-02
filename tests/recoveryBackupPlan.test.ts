@@ -67,7 +67,7 @@ describe('the health line', () => {
 const node = (id: string, operator: string, over: Partial<NodeDescriptor> = {}, online = true): KnownNode => ({
 	descriptor: {
 		id,
-		url: `https://${id}.example/recovery/node`,
+		urls: [`https://${id}.example/recovery/node`],
 		chain: 'eip155:11155111',
 		contract: '0xd9ffd20f2db9c774b9f0237c4837f52dcbd937a7',
 		operator,
@@ -144,6 +144,89 @@ describe('choosing nodes', () => {
 		expect(threshold).toBe(3);
 		expect(missingOperators).toBe(0);
 		expect(setProblems(nodes, threshold, [U('9')], BU)).toEqual([]);
+	});
+
+	const via = (id: string, ...gateways: string[]) => ({ urls: gateways.map((g) => `https://${g}.example/recovery/via/${id}`) });
+
+	it('refuses a set one gateway operator cuts below the threshold, and names the gateway', () => {
+		const set = [node('n1', U('1'), via('n1', 'gw1')), node('n2', U('2'), via('n2', 'gw1')), node('n3', U('3'))];
+		expect(setProblems(set, 2, [], BU)).toEqual([{ kind: 'gateway_cut', gateway: 'gw1.example', only: ['n1', 'n2'], reachable: 1, need: 2 }]);
+		// A second gateway for one of them, another gateway, or an address of its own: any one of these is enough.
+		for (const n2 of [via('n2', 'gw1', 'gw2'), via('n2', 'gw2'), { urls: [...via('n2', 'gw1').urls, 'https://n2.example/recovery/node'] }]) {
+			expect(setProblems([set[0], node('n2', U('2'), n2), set[2]], 2, [], BU)).toEqual([]);
+		}
+	});
+
+	it('counts one gateway host once, whatever its port or its URLs', () => {
+		const twoPorts = (id: string) => ({ urls: [`https://gw1.example/recovery/via/${id}`, `https://gw1.example:8443/recovery/via/${id}`] });
+		const set = [node('n1', U('1'), twoPorts('n1')), node('n2', U('2'), twoPorts('n2')), node('n3', U('3'))];
+		expect(setProblems(set, 2, [], BU)).toMatchObject([{ kind: 'gateway_cut', gateway: 'gw1.example' }]);
+	});
+
+	it('suggests nodes whose gateways differ, and a smaller set rather than one a gateway cuts', () => {
+		const apart = defaultNodeSet(
+			[node('a', U('1'), via('a', 'gw1')), node('b1', U('2'), { ...via('b1', 'gw1'), issued_at: 9 }), node('b2', U('2'), via('b2', 'gw2')), node('c', U('3'))],
+			[],
+			BU,
+		);
+		expect(apart.nodes.map((n) => n.descriptor.id)).toEqual(['a', 'b2', 'c']);
+		expect(setProblems(apart.nodes, apart.threshold, [], BU)).toEqual([]);
+
+		// Five would need three without gw1, and only two are.
+		const five = ['a', 'b', 'c'].map((id, i) => node(id, U(String(i + 1)), via(id, 'gw1'))).concat(node('d', U('4')), node('e', U('5')));
+		const smaller = defaultNodeSet(five, [], BU);
+		expect(smaller.nodes.map((n) => n.descriptor.id)).toEqual(['a', 'd', 'e']);
+		expect(setProblems(smaller.nodes, smaller.threshold, [], BU)).toEqual([]);
+	});
+
+	it('counts a node on the gateway\u2019s own server as lost with it', () => {
+		const onServer = node('s', U('1'), { urls: ['https://gw1.example/recovery/node'] });
+		const elsewhere = node('x', U('3'), { urls: ['https://x.example/recovery/node'] });
+		const set = [onServer, node('n', U('2'), via('n', 'gw1')), elsewhere];
+		expect(setProblems(set, 2, [], BU)).toEqual([{ kind: 'gateway_cut', gateway: 'gw1.example', only: ['s', 'n'], reachable: 1, need: 2 }]);
+		expect(setProblems([onServer, node('n', U('2'), via('n', 'gw1', 'gw2')), elsewhere], 2, [], BU)).toEqual([]);
+
+		const other = node('y', U('4'), { urls: ['https://y.example/recovery/node'] });
+		const suggested = defaultNodeSet([...set, other], [], BU);
+		expect(suggested.nodes.map((n) => n.descriptor.id)).toEqual(['s', 'x', 'y']);
+		expect(setProblems(suggested.nodes, suggested.threshold, [], BU)).toEqual([]);
+	});
+
+	it('finds a set no gateway cuts whatever order the nodes are known in', () => {
+		const known = [node('a', U('1'), via('a', 'gw1', 'gw2')), node('b', U('2'), via('b', 'gw1')), node('d', U('4'), via('d', 'gw1')), node('c', U('3'), via('c', 'gw2'))];
+		for (const order of [[0, 1, 2, 3], [3, 2, 1, 0], [1, 2, 0, 3], [2, 0, 3, 1]]) {
+			const { nodes, threshold } = defaultNodeSet(order.map((i) => known[i]), [], BU);
+			expect(nodes).toHaveLength(3);
+			expect(setProblems(nodes, threshold, [], BU)).toEqual([]);
+		}
+	});
+
+	it('takes an operator\u2019s older node when only it gives such a set', () => {
+		// a and b need a third behind neither of their gateways; c's newest is behind both.
+		const known = [
+			node('a', U('1'), via('a', 'gw1')),
+			node('b', U('2'), via('b', 'gw2')),
+			node('new', U('3'), { ...via('new', 'gw1'), issued_at: 9 }),
+			node('old', U('3'), { ...via('old', 'gw1', 'gw2'), issued_at: 1 }),
+		];
+		const { nodes, threshold } = defaultNodeSet(known, [], BU);
+		expect(nodes.map((n) => n.descriptor.id).sort()).toEqual(['a', 'b', 'old']);
+		expect(setProblems(nodes, threshold, [], BU)).toEqual([]);
+	});
+
+	it('suggests a cut set when there is no other, so that its gateway is named', () => {
+		const known = ['a', 'b', 'c', 'd'].map((id, i) => node(id, U(String(i + 1)), via(id, 'gw1')));
+		const { nodes, threshold, missingOperators } = defaultNodeSet(known, [], BU);
+		expect(nodes).toHaveLength(4);
+		expect(missingOperators).toBe(0);
+		expect(setProblems(nodes, threshold, [], BU)).toMatchObject([{ kind: 'gateway_cut', gateway: 'gw1.example' }]);
+	});
+
+	it('stays quick with a long list that has no such set', () => {
+		const known = Array.from({ length: 60 }, (_, i) => node(`x${i}`, `u_${String(i % 20).padStart(128, '0')}`, via(`x${i}`, 'gw1')));
+		const started = performance.now();
+		expect(defaultNodeSet(known, [], BU).nodes).toHaveLength(5);
+		expect(performance.now() - started).toBeLessThan(2000);
 	});
 
 	it('says how many operators are missing', () => {

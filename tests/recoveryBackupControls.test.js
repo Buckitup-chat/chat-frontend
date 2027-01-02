@@ -62,7 +62,7 @@ const { defaultSettings } = await import('@/lib/recovery/backupPlan');
 const guardians = [U('1'), U('2'), U('3')].map((userHash) => ({ userHash, metaAddress: 'st:eth:0x00' }));
 const done = (over = {}) => ({
 	runId: 'r1', label: 'bu-1', owner: '0x' + '2'.repeat(40), guardians, settings: defaultSettings(3, 3),
-	nodes: ['a', 'b', 'c'].map((c) => ({ id: 'n_' + c.repeat(32), url: `https://${c}.example/recovery/node` })),
+	nodes: ['a', 'b', 'c'].map((c) => ({ id: 'n_' + c.repeat(32), urls: [`https://${c}.example/recovery/node`] })),
 	step: 'done', wrapKey: '00'.repeat(32), splitId: '11'.repeat(16), shares: [null, null, null, 'U1BBUkU0', 'U1BBUkU1'], leaves: ['a', 'b', 'c', 'd', 'e'],
 	root: '00'.repeat(64), nodeShares: [], nodeOutcomes: {}, skippedNodes: [], sent: {}, startedAt: 1, updatedAt: 1, device: 'd',
 	secretId: ID, version: 2, fee: { kind: 'relayer' }, ...over,
@@ -362,13 +362,13 @@ describe('alert channels', () => {
 describe('the nodes’ holdings', () => {
 	it('are each node’s answer: the backup’s version holds, none or another is lost, no answer is not answering', async () => {
 		const record = done({ skippedNodes: ['n_' + 'd'.repeat(32)] });
-		record.nodes.push({ id: 'n_' + 'd'.repeat(32), url: 'https://d.example/recovery/node' });
+		record.nodes.push({ id: 'n_' + 'd'.repeat(32), urls: ['https://d.example/recovery/node'] });
 		const store = await loaded(record);
 		const asked = [];
 		H.holdingOf = async (node, id) => {
 			asked.push([node.id, id]);
-			if (node.url.startsWith('https://a.')) return 2;
-			if (node.url.startsWith('https://b.')) return 1;
+			if (node.urls[0].startsWith('https://a.')) return 2;
+			if (node.urls[0].startsWith('https://b.')) return 1;
 			throw new Error('does not answer');
 		};
 		await store.checkHoldings();
@@ -387,7 +387,7 @@ describe('the nodes’ holdings', () => {
 		slots.recovery_backup = { run: done(), reshare: resharing() };
 		const store = useRecoveryBackupStore();
 		await store.load();
-		H.holdingOf = async (node) => (node.url.startsWith('https://a.') ? 3 : node.url.startsWith('https://b.') ? 1 : null);
+		H.holdingOf = async (node) => (node.urls[0].startsWith('https://a.') ? 3 : node.urls[0].startsWith('https://b.') ? 1 : null);
 		await store.checkHoldings();
 		expect(Object.values(store.holdings.byNode)).toEqual(['holds', 'changing', 'changing']);
 	});

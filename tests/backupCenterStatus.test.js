@@ -59,7 +59,7 @@ describe('Backup Center status', () => {
 	});
 
 	it('does not count a backup file alone as protection, and shows its date', () => {
-		rememberBackupFileSaved(ME, Math.floor(Date.UTC(2026, 9, 12, 12) / 1000));
+		rememberBackupFileSaved(ME, Math.floor(Date.UTC(new Date().getFullYear(), 9, 12, 12) / 1000));
 		const w = render();
 		expect(status(w).text()).toContain('Account not protected');
 		expect(status(w).text()).toContain('A backup file alone can be lost');

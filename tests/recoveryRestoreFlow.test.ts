@@ -4,10 +4,10 @@
 // the nodes only once it may decrypt — with its candidate key — and starts
 // over with a fresh key after the window closes. The world keeps the contract
 // of each party (tests/helpers/recoveryWorld).
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { bytesToHex } from '@noble/hashes/utils';
 import type { RecoveryBindingPart } from '@buckitup/pq-client/content';
-import { requestRelease } from '@/lib/recovery/nodeClient';
+import { NodeError, requestRelease } from '@/lib/recovery/nodeClient';
 import { returnOf } from '@/lib/recovery/recovering';
 import { checkBinding, recoveryWords } from '@/lib/recovery/recoveryBinding';
 import { candidateOf, helpRequestText } from '@/lib/recovery/restoring';
@@ -88,17 +88,14 @@ describe('the temporary account', () => {
 		view = await pass();
 		expect(view.round!.phase).toBe('window');
 		expect(view.returns).toMatchObject({ distinct: 2, threshold: 2, setAside: [] });
-		// The node set is the verified shares': asked in order until the threshold, by the candidate.
-		expect(w.nodeCalls).toEqual([
-			{ node: w.nodes[0].id, recipient: candidate },
-			{ node: w.nodes[1].id, recipient: candidate },
-		]);
-		expect(view.nodes.map((n) => n.state)).toEqual(['released', 'released', 'waiting']);
+		// The node set is the verified shares': all asked at once, the spare too, by the candidate.
+		expect(w.nodeCalls).toEqual(w.nodes.map((n) => ({ node: n.id, recipient: candidate })));
+		expect(view.nodes.map((n) => n.state)).toEqual(['released', 'released', 'released']);
 		expect(view.ready).toBe(true);
 		expect(bytesToHex(wrapKeyFrom(view, memo))).toBe(w.run.wrapKey);
 		// Nothing is asked again once enough came back.
 		await pass();
-		expect(w.nodeCalls).toHaveLength(2);
+		expect(w.nodeCalls).toHaveLength(w.nodes.length);
 	});
 
 	it('asks no node before the window, and none for a device the round did not elect', async () => {
@@ -167,7 +164,7 @@ describe('the temporary account', () => {
 		await pass();
 		const view = await toWindow();
 		expect(view.secretRef).toBe(w.secretRef);
-		expect(w.nodeCalls).toHaveLength(2);
+		expect(w.nodeCalls).toHaveLength(w.nodes.length);
 		expect(bytesToHex(wrapKeyFrom(view, memo))).toBe(w.run.wrapKey);
 	});
 
@@ -233,6 +230,48 @@ describe('the temporary account', () => {
 		expect(view.nodes.map((n) => n.state)).toEqual(['failed', 'released', 'released']);
 		expect(view.nodes[0].detail).toMatch(/version 7/);
 		expect(bytesToHex(wrapKeyFrom(view, memo))).toBe(w.run.wrapKey);
+	});
+
+	it('asks the nodes at once: two that hang ahead of the others do not hold up their releases', async () => {
+		w.send(w.guardians[0].userHash, TEMP, [{ kind: 'text', text: helpRequestText(w.secretRef) }]);
+		await pass();
+		const candidate = candidateOf(progress.candidateKey);
+		vote(0, candidate, true);
+		vote(1, candidate);
+		w.clock.now += 601;
+		giveBack(0, candidate);
+		giveBack(1, candidate);
+		const asked: string[] = [];
+		const hung: (() => void)[] = [];
+		const release: RestoreDeps['release'] = (node, id, key) => {
+			asked.push(node.id);
+			if (asked.length > 2) return requestRelease(node, id, key, { fetch: w.nodeFetch });
+			return new Promise((_resolve, reject) => hung.push(() => reject(new NodeError(node.urls[0], 0, 'does not answer'))));
+		};
+		const running = restorePass(progress, { ...deps(), release }, memo);
+		await vi.waitFor(() => expect(memo.releases.size).toBe(w.nodes.length - 2));
+		expect(asked).toEqual(w.nodes.map((n) => n.id));
+
+		// They fail long after the pass began, and are due again a full retry time after that.
+		w.clock.now += 100;
+		hung.forEach((giveUp) => giveUp());
+		const { view } = await running;
+		expect(view.nodes.map((n) => n.state)).toEqual(['failed', 'failed', 'released']);
+		asked.length = 0;
+		await restorePass(progress, { ...deps(), release }, memo);
+		expect(asked).toEqual([]);
+	});
+
+	it('fails the pass on an error that is not a node\u2019s', async () => {
+		w.send(w.guardians[0].userHash, TEMP, [{ kind: 'text', text: helpRequestText(w.secretRef) }]);
+		await pass();
+		const candidate = candidateOf(progress.candidateKey);
+		vote(0, candidate, true);
+		vote(1, candidate);
+		w.clock.now += 601;
+		giveBack(0, candidate);
+		giveBack(1, candidate);
+		await expect(restorePass(progress, { ...deps(), release: async () => Promise.reject(new Error('locked')) }, memo)).rejects.toThrow('locked');
 	});
 
 	it('after a veto or an expired window starts over with a fresh key: every guardian is answered again, old returns no longer count', async () => {

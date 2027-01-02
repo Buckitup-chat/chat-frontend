@@ -23,7 +23,7 @@ const REF = `${NS}/${ID}`;
 const OWNER = 'u_' + 'o'.repeat(128);
 const seeds = [1, 2, 3].map((n) => new Uint8Array(32).fill(n));
 const guardians = seeds.map((seed, i) => ({ userHash: 'u_' + String(i + 1).repeat(128), metaAddress: metaKeysOf(seed).metaAddress }));
-const nodes = ['a', 'b', 'c'].map((c) => ({ id: 'n_' + c.repeat(32), url: `https://${c}.example/recovery/node` }));
+const nodes = ['a', 'b', 'c'].map((c) => ({ id: 'n_' + c.repeat(32), urls: [`https://${c}.example/recovery/node`] }));
 const runAt = (version: number, gs = guardians) => ({
 	...prepareRun({ deployment: NS, owner: '0x' + '77'.repeat(20), guardians: gs, settings: defaultSettings(gs.length, 3), nodes, device: 'd', now: 1 }),
 	version,

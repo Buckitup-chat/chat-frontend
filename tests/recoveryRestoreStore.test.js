@@ -90,7 +90,11 @@ vi.mock('@/lib/recovery/chain', async (orig) => ({
 }));
 vi.mock('@/lib/recovery/nodeClient', async (orig) => {
 	const real = await orig();
-	return { ...real, requestRelease: (node, id, key) => real.requestRelease(node, id, key, { fetch: H.world.nodeFetch }) };
+	return {
+		...real,
+		currentNode: async (node, deployment) => H.currentNode?.(node, deployment) ?? node,
+		requestRelease: (node, id, key) => real.requestRelease(node, id, key, { fetch: H.world.nodeFetch }),
+	};
 });
 vi.mock('@/lib/recovery/vault', () => ({
 	// The vault opens with S and nothing else: here, the backup's own S.
@@ -110,6 +114,7 @@ let store;
 beforeEach(async () => {
 	w = makeWorld();
 	H.world = w;
+	H.currentNode = null;
 	H.vault = new Map();
 	H.kem = ml_kem1024.keygen();
 	H.imported = [];
@@ -180,6 +185,19 @@ describe('a recovery through the dialogs', () => {
 			temporaryGone: true,
 		});
 		expect(H.acks).toEqual([{ secretId: w.id, round: Number(w.state.round), recipient: elected }]);
+	});
+
+	it('asks the nodes at the URLs they have now, not only at those the shares name', async () => {
+		// Nothing answers at the committed URLs any more, except to say where each node is.
+		w.nodes.forEach((n, i) => (n.urls = [`https://moved${i}.example/recovery/node`]));
+		H.currentNode = vi.fn(async (node) => w.nodes.find((n) => n.id === node.id));
+		ask(0);
+		await store.check();
+		quorumAndWindow();
+		for (const i of [0, 2]) w.send(w.guardians[i].userHash, TEMP, [returnOf(w.shareOf(i), Number(w.state.round), candidate(), w.clock.now)]);
+		await store.check();
+		expect(store.view.ready).toBe(true);
+		expect(H.currentNode).toHaveBeenCalledWith(expect.objectContaining({ urls: [expect.stringContaining('.nodes.example')] }), DEPLOYMENT);
 	});
 
 	it('stops looking on its own beat once enough pieces are here', async () => {

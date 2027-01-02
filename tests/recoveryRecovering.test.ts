@@ -13,7 +13,7 @@ const run = { ...prepareRun({
 	owner: '0x' + '77'.repeat(20),
 	guardians: [1, 2, 3, 4].map((n) => ({ userHash: 'u_' + String(n).repeat(128), metaAddress: metaKeysOf(new Uint8Array(32).fill(n)).metaAddress })),
 	settings: defaultSettings(4, 3),
-	nodes: ['a', 'b', 'c'].map((c) => ({ id: 'n_' + c.repeat(32), url: `https://${c}.example/recovery/node` })),
+	nodes: ['a', 'b', 'c'].map((c) => ({ id: 'n_' + c.repeat(32), urls: [`https://${c}.example/recovery/node`] })),
 	device: 'd',
 	now: 1,
 }), version: 2 };

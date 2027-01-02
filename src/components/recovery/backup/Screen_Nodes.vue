@@ -63,7 +63,7 @@ import { plural } from '@/lib/recovery/backupPlan';
 import ScreenHeader from './ScreenHeader.vue';
 import Stepper from './Stepper.vue';
 import Check from './Check.vue';
-import { DRAFT, NAV, guardianName, hostOf, nodeOwnerName, refusedNodeStatus } from './backupFlow';
+import { DRAFT, NAV, guardianName, hostOf, nodeAddress, nodeOwnerName, refusedNodeStatus } from './backupFlow';
 
 const draft = inject(DRAFT);
 const nav = inject(NAV);
@@ -82,7 +82,7 @@ const rows = computed(() => {
 			key: n.descriptor.id,
 			id: n.descriptor.id,
 			operator: nameOf(n),
-			host: hostOf(n.descriptor.url),
+			host: nodeAddress(n.descriptor),
 			picked: ids.includes(n.descriptor.id),
 			// An offline node is not offered, as one that is not ready.
 			selectable: n.online,
@@ -96,8 +96,8 @@ const rows = computed(() => {
 		.map((n) => ({
 			key: n.descriptor.id,
 			id: n.descriptor.id,
-			operator: hostOf(n.descriptor.url),
-			host: n.descriptor.url,
+			operator: nodeAddress(n.descriptor),
+			host: n.descriptor.urls.join(' '),
 			picked: true,
 			selectable: true,
 			status: draft.state.nodesLoading ? 'checking…' : 'not answering now',
@@ -129,7 +129,7 @@ const messages = computed(() =>
 				const node = picked.value.find((n) => n.descriptor.id === p.nodeId);
 				if (!node) return null;
 				if (node.unlisted) {
-					const at = hostOf(node.descriptor.url);
+					const at = nodeAddress(node.descriptor);
 					return { key: `u${p.nodeId}`, text: draft.state.nodesLoading ? `Checking the node at ${at}…` : `The node at ${at} is not answering now. Remove it, or wait until it answers.`, removeNode: p.nodeId };
 				}
 				const name = nameOf(node);
@@ -142,7 +142,7 @@ const messages = computed(() =>
 						removeGuardian: { userHash: p.guardian, name: who },
 					};
 				}
-				return { key: `o${p.nodeId}`, text: `${name}'s node at ${hostOf(node.descriptor.url)} is offline.`, removeNode: p.nodeId };
+				return { key: `o${p.nodeId}`, text: `${name}'s node at ${nodeAddress(node.descriptor)} is offline.`, removeNode: p.nodeId };
 			}
 			if (p.kind === 'too_few_operators') {
 				return {
@@ -153,6 +153,12 @@ const messages = computed(() =>
 			if (p.kind === 'dominant_operator') {
 				const theirs = picked.value.filter((n) => operatorOf(n.descriptor.operator) === p.operator);
 				return { key: 'dom', text: `These nodes belong to too few people: ${theirs.length} of them are run by ${theirs[0] ? nameOf(theirs[0]) : 'one operator'}.` };
+			}
+			if (p.kind === 'gateway_cut') {
+				return {
+					key: `gw${p.gateway}`,
+					text: `${p.only.length} of these nodes can be reached only through the server ${p.gateway}: it is their gateway, or they run on it. If it stops, ${p.reachable} can be reached and ${p.need} are needed. Add another operator's gateway to a node that depends on ${p.gateway}, or replace it with a node that does not.`,
+				};
 			}
 			if (p.kind === 'threshold' && p.nodes < 2) return { key: 'thr', text: 'Pick at least 2 nodes.' };
 			return null;

@@ -29,13 +29,23 @@ vi.mock('@/store/userPQ.store', () => ({ userPQStore: () => user }));
 vi.mock('@/store/dialogs.store', () => ({ useDialogsStore: () => ({ sendMessage: vi.fn() }) }));
 vi.mock('@/store/recoveryInvites.store', () => ({ useRecoveryInvitesStore: () => ({ roster: {}, deployment: null, load: async () => {} }) }));
 
+/** The descriptors served, by URL: signatures are the directory's own tests' matter. */
+let served = {};
+vi.mock('@/lib/recovery/nodeClient', async (orig) => ({
+	...(await orig()),
+	fetchDescriptor: async (url) => served[url] ?? Promise.reject(new Error('does not answer')),
+	verifyDescriptor: (descriptor) => ({ ok: true, descriptor }),
+	nodeIsUp: async () => true,
+}));
+vi.mock('@/lib/data/cardRegistry', () => ({ getVerifiedSignPkey: async () => null }));
+
 const { useRecoveryBackupStore, recordLockName } = await import('@/store/recoveryBackup.store');
 const { defaultSettings } = await import('@/lib/recovery/backupPlan');
 
 const node = (tag, operator) => {
 	const id = 'n_' + tag.repeat(32);
 	return {
-		descriptor: { id, url: `https://node${tag}.example.org/recovery/node`, chain: 'eip155:11155111', contract: '0x', operator, issued_at: 1, node_pubkey: '', node_sig: '', operator_sig: 's' },
+		descriptor: { id, urls: [`https://node${tag}.example.org/recovery/node`], chain: 'eip155:11155111', contract: '0x', operator, issued_at: 1, node_pubkey: '', node_sig: '', operator_sig: 's' },
 		online: true,
 	};
 };
@@ -69,7 +79,7 @@ const savedRun = (over = {}) => ({
 	owner: '0x' + '2'.repeat(40),
 	guardians,
 	settings: defaultSettings(3, 3),
-	nodes: nodes.map((n) => ({ id: n.descriptor.id, url: n.descriptor.url })),
+	nodes: nodes.map((n) => ({ id: n.descriptor.id, urls: n.descriptor.urls })),
 	step: 'prepared',
 	wrapKey: '00'.repeat(32),
 	shares: [],
@@ -108,10 +118,42 @@ describe('starting a backup', () => {
 		const store = useRecoveryBackupStore();
 		await store.start(input());
 		expect(slots.recovery_backup.run).toMatchObject({ step: 'prepared', fee: { kind: 'relayer' }, alerts: { channels: ['app', 'telegram'], skipped: false } });
-		expect(slots.recovery_backup.run.nodes).toEqual(nodes.map((n) => ({ id: n.descriptor.id, url: n.descriptor.url })));
+		expect(slots.recovery_backup.run.nodes).toEqual(nodes.map((n) => ({ id: n.descriptor.id, urls: n.descriptor.urls })));
 		expect(store.run.runId).toBe(slots.recovery_backup.run.runId);
 		expect(store.running).toBe(true);
 		await expect(store.start(input())).rejects.toThrow('A backup is already being created.');
+	});
+});
+
+describe('the nodes this account knows', () => {
+	const ID = node('1', U('7')).descriptor.id;
+	const [GW1, GW2] = ['gw1', 'gw2'].map((gw) => `https://${gw}.example.org/recovery/via/${ID}`);
+	const descriptor = { ...node('1', U('7')).descriptor, urls: [GW1, GW2] };
+	/** The node answers at its URLs, but those that are down. */
+	const answering = (...down) => {
+		served = Object.fromEntries(descriptor.urls.filter((url) => !down.includes(url)).map((url) => [url, descriptor]));
+	};
+
+	it('keeps every URL of an added node, and still lists it when the one typed stops', async () => {
+		answering();
+		const store = useRecoveryBackupStore();
+		await store.addNodeUrl(GW1);
+		expect(slots.recovery_nodes).toEqual({ urls: [GW1, GW2] });
+		answering(GW1);
+		await store.refreshNodes();
+		expect(store.nodes.map((n) => n.descriptor.id)).toEqual([ID]);
+		expect(Object.keys(store.refusedNodes)).not.toContain(GW1);
+	});
+
+	it('finds the nodes of a finished backup by its record, with nothing saved, and gives its dead addresses no row', async () => {
+		answering(GW1);
+		const dead = 'https://dead.example.org/recovery/node';
+		slots.recovery_backup = { run: savedRun({ step: 'done', secretId: SECRET, version: 1, nodes: [{ id: ID, urls: [GW1, GW2] }, { id: node('2', U('8')).descriptor.id, urls: [dead] }] }) };
+		const store = useRecoveryBackupStore();
+		await store.load();
+		await store.refreshNodes();
+		expect(store.nodes.map((n) => n.descriptor.id)).toEqual([ID]);
+		expect(Object.keys(store.refusedNodes)).not.toContain(dead);
 	});
 });
 

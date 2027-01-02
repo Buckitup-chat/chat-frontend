@@ -2,8 +2,8 @@
 // § Choosing nodes): the server it syncs with, and any address the owner typed
 // in. Each is asked for its descriptor, which must verify — the node key, the
 // URL it was fetched from, the deployment, the operator's endorsement under
-// their verified card — and for its health.
-import { fetchDescriptor, isPrivateHost, isStableNodeUrl, nodeIsUp, verifyDescriptor, type DescriptorVerdict } from './nodeClient';
+// their verified card — and for its health, at any of its URLs.
+import { fetchDescriptor, isPrivateHost, isStableNodeUrl, newerDescriptor, nodeIsUp, verifyDescriptor, type DescriptorVerdict } from './nodeClient';
 import type { KnownNode } from './nodeChoice';
 import type { Deployment } from './deployments';
 import type { VerifiedCard } from '@buckitup/pq-client/verifyCard';
@@ -41,20 +41,33 @@ export const checkNode = async (url: string, deps: DirectoryDeps): Promise<NodeC
 	const card = typeof operator === 'string' ? await deps.operatorCard(operator) : null;
 	const verdict = verifyDescriptor(descriptor, { url, deployment: deps.deployment }, card);
 	if (!verdict.ok) return { state: 'refused', reason: verdict.reason };
-	const online = await nodeIsUp({ id: verdict.descriptor.id, url }, { fetch: deps.fetch });
+	const online = await nodeIsUp(verdict.descriptor, { fetch: deps.fetch });
 	return { state: 'ready', node: { descriptor: verdict.descriptor, online } };
 };
 
-/** Every address checked; those that verify, as known nodes. */
+/**
+ * Every address checked; those that verify, as known nodes: one that several
+ * addresses reach once, by its newest descriptor. An address of such a node
+ * that does not answer is not refused: the node is listed.
+ */
 export const knownNodes = async (urls: readonly string[], deps: DirectoryDeps): Promise<{ nodes: KnownNode[]; refused: Record<string, NodeCheck> }> => {
 	const checks = await Promise.all([...new Set(urls)].map(async (url) => [url, await checkNode(url, deps)] as const));
-	const nodes: KnownNode[] = [];
+	const nodes = new Map<string, KnownNode>();
 	const refused: Record<string, NodeCheck> = {};
 	for (const [url, check] of checks) {
-		if (check.state === 'ready') nodes.push(check.node);
-		else refused[url] = check;
+		if (check.state === 'refused') {
+			refused[url] = check;
+			continue;
+		}
+		const { descriptor, online } = check.node;
+		const known = nodes.get(descriptor.id);
+		nodes.set(descriptor.id, known ? { descriptor: newerDescriptor(known.descriptor, descriptor), online: known.online || online } : check.node);
 	}
-	return { nodes, refused };
+	for (const url of [...nodes.values()].flatMap((n) => n.descriptor.urls)) {
+		const check = refused[url];
+		if (check?.state === 'refused' && check.reason === 'unreachable') delete refused[url];
+	}
+	return { nodes: [...nodes.values()], refused };
 };
 
 /** The node path on the server this client syncs with, as node_set would list it. */

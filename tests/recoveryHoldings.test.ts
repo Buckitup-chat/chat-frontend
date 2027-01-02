@@ -12,7 +12,7 @@ const NS = 'eip155:11155111:0xd9ffd20f2db9c774b9f0237c4837f52dcbd937a7';
 const ID = '0x' + 'ab'.repeat(32);
 const OWNER = 'u_' + 'o'.repeat(128);
 const guardians = [1, 2, 3].map((n) => ({ userHash: 'u_' + String(n).repeat(128), metaAddress: metaKeysOf(new Uint8Array(32).fill(n)).metaAddress }));
-const nodes = ['a', 'b', 'c'].map((c) => ({ id: 'n_' + c.repeat(32), url: `https://${c}.example/recovery/node` }));
+const nodes = ['a', 'b', 'c'].map((c) => ({ id: 'n_' + c.repeat(32), urls: [`https://${c}.example/recovery/node`] }));
 const run = { ...prepareRun({ deployment: NS, owner: '0x' + '77'.repeat(20), guardians, settings: defaultSettings(3, 3), nodes, device: 'd', now: 1 }), version: 1 };
 const slots = shareInputsOf(run).map((s) => hexToBytes(s.shareEncrypted.slice(2)));
 const { kind: _kind, ...share } = sharePartOf(run, 0, `${NS}/${ID}`, 1);

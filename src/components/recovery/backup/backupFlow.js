@@ -5,6 +5,7 @@
 import { computed, reactive, watch } from 'vue';
 import { defaultSettings, settingsProblems, neededGuardians, relayerCanTake, healthOf, durationText, plural } from '@/lib/recovery/backupPlan';
 import { defaultNodeSet, setProblems, operatorOf, BUCKITUP } from '@/lib/recovery/nodeChoice';
+import { gatewayOf } from '@/lib/recovery/nodeSet';
 import { nodeHolds, unfinished } from '@/lib/recovery/backupRun';
 import { LOST_DELIVERIES } from '@/lib/recovery/receipts';
 
@@ -32,6 +33,12 @@ export const hostOf = (url) => {
 	} catch {
 		return url;
 	}
+};
+
+/** Where a node ({ id, urls }) is, for a person: its own host, else the gateway it is behind, with the node's id to tell it from the others there. */
+export const nodeAddress = ({ id, urls }) => {
+	const own = urls.find((url) => !gatewayOf(url));
+	return own ? hostOf(own) : `${id.slice(0, 8)}… via ${hostOf(urls[0])}`;
 };
 
 /** An https address with a dotted host: what a service or a webhook is typed as. */
@@ -63,13 +70,13 @@ export const nodeOwnerName = (descriptor, $userPQ) => {
 	const operator = descriptor.operator;
 	if (operatorOf(operator) === BUCKITUP) return 'BuckitUp';
 	if ($userPQ?.currentUserHash && operator === $userPQ.currentUserHash) return 'You';
-	return $userPQ?.contactsMap?.[operator]?.name || hostOf(descriptor.url);
+	return $userPQ?.contactsMap?.[operator]?.name || nodeAddress(descriptor);
 };
 
-/** A node of a backup's record ({ id, url }), named by its operator when this device knows it, else by its address. */
+/** A node of a backup's record ({ id, urls }), named by its operator when this device knows it, else by its address. */
 export const nodeRefName = (ref, known, $userPQ) => {
 	const node = known?.find((n) => n.descriptor.id === ref.id);
-	return node ? nodeOwnerName(node.descriptor, $userPQ) : hostOf(ref.url);
+	return node ? nodeOwnerName(node.descriptor, $userPQ) : nodeAddress(ref);
 };
 
 /** An account's name, as this device knows it: a contact's, else its card's, else the start of its user_hash. */
@@ -246,7 +253,7 @@ export const rosterView = (run, receipts = {}, receiptDetails = {}, nameOf = () 
  * once a node lost its part: every loss eats into the spare, and below the
  * threshold the node half cannot be rebuilt. `nameOf(ref)` names a node.
  */
-export const nodesView = (run, holdings, nameOf = (ref) => hostOf(ref.url)) => {
+export const nodesView = (run, holdings, nameOf = nodeAddress) => {
 	const checked = holdings?.runId && holdings.runId === run?.runId ? holdings.byNode : {};
 	const rows = (run?.nodes ?? []).map((n) => {
 		let state = 'waiting';
@@ -263,7 +270,7 @@ export const nodesView = (run, holdings, nameOf = (ref) => hostOf(ref.url)) => {
 			failed: ['did not take its part', 'cb-status-warn'],
 			waiting: ['waiting', 'cb-status-off'],
 		}[state];
-		return { id: n.id, name: nameOf(n), host: hostOf(n.url), state, text, cls };
+		return { id: n.id, name: nameOf(n), host: nodeAddress(n), state, text, cls };
 	});
 	const holding = rows.filter((r) => r.state === 'holds').length;
 	const lost = rows.filter((r) => r.state === 'lost').length;
@@ -366,7 +373,7 @@ export const createBackupDraft = (store) => {
 	 * until the owner removes it, refused like an offline node until it
 	 * answers; its operator is unknown, so it counts as one of its own.
 	 */
-	const unlistedNode = (ref) => ({ descriptor: { id: ref.id, url: ref.url, operator: `unlisted:${ref.id}` }, online: false, unlisted: true });
+	const unlistedNode = (ref) => ({ descriptor: { id: ref.id, urls: ref.urls, operator: `unlisted:${ref.id}` }, online: false, unlisted: true });
 	const nodes = computed(() => {
 		if (state.nodeIds === null) return suggested.value.nodes;
 		const kept = state.reshare?.nodes ?? [];
@@ -450,7 +457,7 @@ export const createBackupDraft = (store) => {
 		const s = record.settings;
 		const sameGuardians = hashes.every((h) => pickable.includes(h));
 		Object.assign(state, {
-			reshare: { guardians: hashes, nodes: record.nodes.map((n) => ({ id: n.id, url: n.url })) },
+			reshare: { guardians: hashes, nodes: record.nodes.map((n) => ({ id: n.id, urls: [...n.urls] })) },
 			selected: hashes.filter((h) => pickable.includes(h)),
 			touched: true,
 			twoAck: hashes.length === 2,
@@ -468,9 +475,9 @@ export const createBackupDraft = (store) => {
 	/** A reshare's guardians who are not in the backup now, and the backup's who are not picked: userHashes. */
 	const joining = computed(() => (state.reshare ? guardianHashes.value.filter((h) => !state.reshare.guardians.includes(h)) : []));
 	const leaving = computed(() => (state.reshare ? state.reshare.guardians.filter((h) => !guardianHashes.value.includes(h)) : []));
-	/** A reshare's nodes that are new, and the backup's that are not kept: refs ({ id, url }). */
+	/** A reshare's nodes that are new, and the backup's that are not kept: refs ({ id, urls }). */
 	const nodesJoining = computed(() =>
-		state.reshare ? nodes.value.filter((n) => !state.reshare.nodes.some((r) => r.id === n.descriptor.id)).map((n) => ({ id: n.descriptor.id, url: n.descriptor.url })) : [],
+		state.reshare ? nodes.value.filter((n) => !state.reshare.nodes.some((r) => r.id === n.descriptor.id)).map((n) => ({ id: n.descriptor.id, urls: n.descriptor.urls })) : [],
 	);
 	const nodesLeaving = computed(() => (state.reshare ? state.reshare.nodes.filter((r) => !nodes.value.some((n) => n.descriptor.id === r.id)) : []));
 
